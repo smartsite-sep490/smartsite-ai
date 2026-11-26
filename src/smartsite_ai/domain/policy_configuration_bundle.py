@@ -47,6 +47,12 @@ _JS_WHITESPACE = "".join(
 )
 
 
+def _validate_unique_ppe_items[ItemT: str](value: tuple[ItemT, ...]) -> tuple[ItemT, ...]:
+    if len(value) != len(set(value)):
+        raise ValueError("requiredPpe items must be unique")
+    return value
+
+
 class ExplicitPpePolicy(_StrictFrozenModel):
     mode: Literal["EXPLICIT"]
     required_ppe: tuple[PpeItem, ...] = Field(
@@ -56,9 +62,7 @@ class ExplicitPpePolicy(_StrictFrozenModel):
     @field_validator("required_ppe")
     @classmethod
     def unique_items(cls, value: tuple[PpeItem, ...]) -> tuple[PpeItem, ...]:
-        if len(value) != len(set(value)):
-            raise ValueError("requiredPpe items must be unique")
-        return value
+        return _validate_unique_ppe_items(value)
 
 
 class DisabledPpePolicy(_StrictFrozenModel):
@@ -104,10 +108,9 @@ class ResolvedLocationPpePolicy:
     contributions: tuple[PpePolicyContribution, ...]
 
 
-class CameraPolicyConfigurationBundleRegion(CameraObservationRegionConfiguration):
+class _BaseCameraPolicyBundleRegion(CameraObservationRegionConfiguration):
     zone_id: str = Field(alias="zoneId")
     policy_revision: JsonInteger = Field(alias="policyRevision", ge=1, le=MAX_SAFE_INTEGER)
-    ppe_policy: RegionPpePolicy = Field(alias="ppePolicy")
 
     @field_validator("region_id")
     @classmethod
@@ -120,10 +123,58 @@ class CameraPolicyConfigurationBundleRegion(CameraObservationRegionConfiguration
         return CameraConfigurationBundleRegion.validate_zone_id(value)
 
 
-class CameraPolicyConfigurationBundle(_StrictFrozenModel):
-    """V2 transport only. Parsing does not apply policy or authorize a change."""
+class CameraPolicyConfigurationBundleRegion(_BaseCameraPolicyBundleRegion):
+    ppe_policy: RegionPpePolicy = Field(alias="ppePolicy")
 
-    schema_version: Literal["2.0.0"] = Field(alias="schemaVersion")
+
+def _resolve_location_ppe_policy(
+    *,
+    camera_ppe_policy: object,
+    regions: tuple[_BaseCameraPolicyBundleRegion, ...],
+    containing_region_ids: tuple[str, ...],
+    explicit_mode: str = "EXPLICIT",
+) -> tuple[
+    Literal["CAMERA", "REGIONS"],
+    tuple[str, ...],
+    tuple[tuple[str | None, Literal["CAMERA_DEFAULT", "REGION"], str, tuple[str, ...]], ...],
+]:
+    if (
+        not isinstance(containing_region_ids, tuple)
+        or len(containing_region_ids) > MAX_CAMERA_CONFIGURATION_BUNDLE_REGIONS
+        or not all(isinstance(region_id, str) for region_id in containing_region_ids)
+        or len(set(containing_region_ids)) != len(containing_region_ids)
+    ):
+        raise ValueError("Invalid containing Region selection")
+    policies = {region.region_id: region.ppe_policy for region in regions}  # type: ignore[attr-defined]
+    if any(region_id not in policies for region_id in containing_region_ids):
+        raise ValueError("Unknown Region in the configuration snapshot")
+    selected = (
+        [(region_id, policies[region_id]) for region_id in containing_region_ids]
+        if containing_region_ids
+        else [(None, camera_ppe_policy)]
+    )
+    contributions: list[
+        tuple[str | None, Literal["CAMERA_DEFAULT", "REGION"], str, tuple[str, ...]]
+    ] = []
+    for region_id, policy in selected:
+        if region_id is None or isinstance(policy, InheritPpePolicy):
+            effective = camera_ppe_policy
+            source: Literal["CAMERA_DEFAULT", "REGION"] = "CAMERA_DEFAULT"
+        else:
+            effective = policy
+            source = "REGION"
+        items: tuple[str, ...] = (
+            effective.required_ppe  # type: ignore[attr-defined]
+            if getattr(effective, "mode", None) == explicit_mode
+            else ()
+        )
+        contributions.append((region_id, source, policy.mode, items))  # type: ignore[attr-defined]
+    required = tuple(sorted({item for entry in contributions for item in entry[3]}))
+    scope: Literal["CAMERA", "REGIONS"] = "REGIONS" if containing_region_ids else "CAMERA"
+    return scope, required, tuple(contributions)
+
+
+class _BaseCameraPolicyConfigurationBundle(_StrictFrozenModel):
     camera_id: str = Field(alias="cameraId")
     camera_external_id: str = Field(alias="cameraExternalId", min_length=1, max_length=128)
     configuration_version: JsonInteger = Field(
@@ -132,8 +183,7 @@ class CameraPolicyConfigurationBundle(_StrictFrozenModel):
     view_revision: JsonInteger = Field(alias="viewRevision", ge=1, le=MAX_SAFE_INTEGER)
     issued_at: str = Field(alias="issuedAt")
     bundle_sha256: str = Field(alias="bundleSha256")
-    camera_ppe_policy: CameraPpePolicy = Field(alias="cameraPpePolicy")
-    regions: tuple[CameraPolicyConfigurationBundleRegion, ...] = Field(
+    regions: tuple[_BaseCameraPolicyBundleRegion, ...] = Field(
         max_length=MAX_CAMERA_CONFIGURATION_BUNDLE_REGIONS
     )
 
@@ -167,40 +217,6 @@ class CameraPolicyConfigurationBundle(_StrictFrozenModel):
             raise ValueError("bundleSha256 does not match canonical bundle content")
         return self
 
-    def resolve_ppe_policy(
-        self, containing_region_ids: tuple[str, ...]
-    ) -> ResolvedLocationPpePolicy:
-        """Resolve supplied containing Regions; this does not prove geometry or wearing."""
-        if (
-            not isinstance(containing_region_ids, tuple)
-            or len(containing_region_ids) > MAX_CAMERA_CONFIGURATION_BUNDLE_REGIONS
-            or not all(isinstance(region_id, str) for region_id in containing_region_ids)
-            or len(set(containing_region_ids)) != len(containing_region_ids)
-        ):
-            raise ValueError("Invalid containing Region selection")
-        policies = {region.region_id: region.ppe_policy for region in self.regions}
-        if any(region_id not in policies for region_id in containing_region_ids):
-            raise ValueError("Unknown Region in the configuration snapshot")
-        selected: list[tuple[str | None, RegionPpePolicy]] = (
-            [(region_id, policies[region_id]) for region_id in containing_region_ids]
-            if containing_region_ids
-            else [(None, self.camera_ppe_policy)]
-        )
-        contributions = []
-        for region_id, policy in selected:
-            if region_id is None or isinstance(policy, InheritPpePolicy):
-                effective = self.camera_ppe_policy
-                source = "CAMERA_DEFAULT"
-            else:
-                effective = policy
-                source = "REGION"
-            items = effective.required_ppe if isinstance(effective, ExplicitPpePolicy) else ()
-            contributions.append(PpePolicyContribution(region_id, source, policy.mode, items))
-        required = tuple(sorted({item for entry in contributions for item in entry.required_ppe}))
-        return ResolvedLocationPpePolicy(
-            "REGIONS" if containing_region_ids else "CAMERA", required, tuple(contributions)
-        )
-
     def to_region_configuration(self) -> CameraRegionConfiguration:
         """Geometry view only; consumers must retain this bundle for PPE policy."""
         return CameraRegionConfiguration(
@@ -225,8 +241,40 @@ class CameraPolicyConfigurationBundle(_StrictFrozenModel):
         if len(payload) > MAX_CAMERA_CONFIGURATION_BUNDLE_BYTES:
             raise ValueError("Camera policy bundle exceeds the wire byte limit")
         raw = json.loads(payload.decode("utf-8"), object_pairs_hook=_reject_duplicate_json_keys)
+        if not isinstance(raw, dict):
+            raise ValueError("Camera policy bundle payload must be a JSON object")
         bundle = cls.model_validate_json(payload, strict=True)
         content = {key: value for key, value in raw.items() if key != "bundleSha256"}
         if compute_canonical_payload_hash(content) != bundle.bundle_sha256:
             raise ValueError("bundleSha256 does not match unmodified wire content")
         return bundle
+
+
+class CameraPolicyConfigurationBundle(_BaseCameraPolicyConfigurationBundle):
+    """V2 transport only. Parsing does not apply policy or authorize a change."""
+
+    schema_version: Literal["2.0.0"] = Field(alias="schemaVersion")
+    camera_ppe_policy: CameraPpePolicy = Field(alias="cameraPpePolicy")
+    regions: tuple[CameraPolicyConfigurationBundleRegion, ...] = Field(
+        max_length=MAX_CAMERA_CONFIGURATION_BUNDLE_REGIONS
+    )
+
+    def resolve_ppe_policy(
+        self, containing_region_ids: tuple[str, ...]
+    ) -> ResolvedLocationPpePolicy:
+        """Resolve supplied containing Regions; this does not prove geometry or wearing."""
+        scope, required, entries = _resolve_location_ppe_policy(
+            camera_ppe_policy=self.camera_ppe_policy,
+            regions=self.regions,
+            containing_region_ids=containing_region_ids,
+        )
+        contributions = tuple(
+            PpePolicyContribution(
+                region_id=region_id,
+                source=source,
+                mode=mode,  # type: ignore[arg-type]
+                required_ppe=items,  # type: ignore[arg-type]
+            )
+            for region_id, source, mode, items in entries
+        )
+        return ResolvedLocationPpePolicy(scope, required, contributions)  # type: ignore[arg-type]

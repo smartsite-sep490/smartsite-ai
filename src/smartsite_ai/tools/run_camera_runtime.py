@@ -23,6 +23,7 @@ from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.ingestion.opencv_source import OpenCvFrameSource
 from smartsite_ai.integrations.backend_client import BackendClient
 from smartsite_ai.integrations.backend_configuration_client import BackendConfigurationClient
+from smartsite_ai.integrations.worker_generation import load_worker_generation
 from smartsite_ai.runtime.assembly import (
     CameraPlan,
     assemble_sessions,
@@ -266,6 +267,15 @@ async def _run_manifest_report(
             manifest, generation_credential_file, expected_camera_id, expected_outbox
         )
     bound = bind_manifest(manifest, os.environ)
+    if browser_assignment is not None:
+        camera = bound.cameras[0].entry
+        if camera.generation_credential_file is None:
+            raise CameraRuntimeError("Browser webcam requires a generation credential")
+        generation_override = load_worker_generation(
+            Path(camera.generation_credential_file), camera.camera_id, now=datetime.now(UTC)
+        )
+        if generation_override.stream_session_id != str(browser_assignment.lease_id):
+            raise CameraRuntimeError("Browser reader lease does not match the worker generation")
     plans: list[CameraPlan] = []
     backend_clients: list[BackendClient] = []
     runner: UltralyticsYoloRunner | None = None
@@ -282,17 +292,12 @@ async def _run_manifest_report(
                 runtime_settings, policy_v2=True
             ),
             generation_override=generation_override,
+            **(
+                {"browser_capture_lease": browser_assignment.lease_id} if browser_assignment else {}
+            ),
             **({"check_only": True} if check_only else {}),
         )
         plans.extend(prepared)
-        if failure is None and browser_assignment is not None:
-            generation = prepared[0].generation
-            if generation is None or generation.stream_session_id != str(
-                browser_assignment.lease_id
-            ):
-                raise CameraRuntimeError(
-                    "Browser reader lease does not match the worker generation"
-                )
         if failure is None and expected_resume is not None:
             if len(prepared) != 1:
                 raise CameraRuntimeError("Resume must bind exactly one tracked LIVE camera")

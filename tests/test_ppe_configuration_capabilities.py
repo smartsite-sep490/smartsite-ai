@@ -41,6 +41,7 @@ def test_runtime_preflight_matches_requested_ppe_to_selected_profile(profile, it
                 camera_id=UUID(current.camera_id),
                 ppe_region_id=UUID(current.regions[0].region_id),
                 generation_credential_file=None,
+                source=SimpleNamespace(kind="webcam"),
                 tracked_v17=None,
                 partitioned_frame_delivery=True,
             ),

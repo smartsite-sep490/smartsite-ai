@@ -199,7 +199,7 @@ raise SystemExit(asyncio.run(main()))
             )
             assert [
                 row[1] for row in connection.execute("PRAGMA table_info(worker_session_claim)")
-            ] == ["generation_id", "session_id", "camera_id", "claimed_at"]
+            ] == ["generation_id", "session_id", "camera_id", "claimed_at", "browser_capture"]
 
     asyncio.run(scenario())
 
@@ -324,5 +324,43 @@ def test_single_cli_consumes_claim_before_mocked_model_failure(tmp_path: Path, m
         with pytest.raises(RuntimeError, match="already consumed"):
             await cli.run_worker(args, settings=SimpleNamespace())
         assert calls == ["model-boundary"]
+
+    asyncio.run(scenario())
+
+
+def test_browser_replacement_preserves_consumed_generations_and_physical_claims(tmp_path: Path):
+    async def scenario():
+        path = tmp_path / "portable-outbox.sqlite3"
+        previous_generation, physical_session = uuid4(), uuid4()
+        with sqlite3.connect(path) as database:
+            database.execute(
+                "CREATE TABLE worker_session_claim (generation_id TEXT PRIMARY KEY, "
+                "session_id TEXT NOT NULL UNIQUE, camera_id TEXT NOT NULL, "
+                "claimed_at REAL NOT NULL) STRICT"
+            )
+            database.execute(
+                "INSERT INTO worker_session_claim VALUES (?, ?, ?, ?)",
+                (str(previous_generation), str(physical_session), str(CAMERA), 1.0),
+            )
+        first, replacement, capture = uuid4(), uuid4(), uuid4()
+        outbox = SqliteEventOutbox(path)
+        with pytest.raises(RuntimeError, match="already consumed"):
+            await outbox.claim_worker_session(
+                CAMERA, uuid4(), physical_session, browser_capture=True
+            )
+        await outbox.claim_worker_session(CAMERA, first, capture, browser_capture=True)
+        restarted = SqliteEventOutbox(path)
+        await restarted.claim_worker_session(CAMERA, replacement, capture, browser_capture=True)
+        for generation in (first, replacement, previous_generation):
+            with pytest.raises(RuntimeError, match="already consumed"):
+                await restarted.claim_worker_session(
+                    CAMERA, generation, uuid4(), browser_capture=True
+                )
+        with pytest.raises(RuntimeError, match="already consumed"):
+            await restarted.claim_worker_session(uuid4(), uuid4(), capture, browser_capture=True)
+        with pytest.raises(RuntimeError, match="already consumed"):
+            await restarted.claim_worker_session(CAMERA, uuid4(), capture)
+        with sqlite3.connect(path) as database:
+            assert database.execute("SELECT count(*) FROM worker_session_claim").fetchone() == (3,)
 
     asyncio.run(scenario())

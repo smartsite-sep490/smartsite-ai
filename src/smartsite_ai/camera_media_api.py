@@ -12,7 +12,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import SecretStr
-from starlette.types import Receive, Scope, Send
+from starlette.types import Message, Receive, Scope, Send
 
 from smartsite_ai.runtime.media_preview import CameraPreviewObserver
 
@@ -31,10 +31,23 @@ class _DeadlineStreamingResponse(StreamingResponse):
         self._duration = duration
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        headers_sent = False
+        body_finished = False
+
+        async def send_and_record(message: Message) -> None:
+            nonlocal headers_sent, body_finished
+            await send(message)
+            if message["type"] == "http.response.start":
+                headers_sent = True
+            elif message["type"] == "http.response.body" and not message.get("more_body", False):
+                body_finished = True
+
         try:
             async with asyncio.timeout(self._duration):
-                await super().__call__(scope, receive, send)
+                await super().__call__(scope, receive, send_and_record)
         except TimeoutError:
+            if not headers_sent or body_finished:
+                return
             # A stalled viewer must release its dependency slot, not keep the
             # camera observer or other viewers alive indefinitely.
             with suppress(TimeoutError, OSError):

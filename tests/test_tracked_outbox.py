@@ -63,6 +63,32 @@ async def enqueue(outbox, parts=None, refs=None, **options):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("expires_while_connecting", [False, True])
+async def test_expired_frame_deadline_never_stages_a_pending_row(
+    tmp_path, monkeypatch, expires_while_connecting
+):
+    deadline = NOW + timedelta(seconds=30)
+    now = NOW if expires_while_connecting else deadline
+    outbox = SqliteEventOutbox(tmp_path / "expiry.sqlite", clock=lambda: now)
+    await outbox.initialize()
+    if expires_while_connecting:
+        connect = outbox._connect
+
+        def connect_after_deadline():
+            nonlocal now
+            connection = connect()
+            now = deadline
+            return connection
+
+        monkeypatch.setattr(outbox, "_connect", connect_after_deadline)
+
+    with pytest.raises(TimeoutError, match="Tracked frame lookup deadline has expired"):
+        await enqueue(outbox)
+    _, _, credential, _ = frame_parts()
+    assert not await outbox.has_pending_tracked_frame(credential)
+
+
+@pytest.mark.anyio
 async def test_delivery_exposes_an_immediately_admitted_frame_before_next_tick(tmp_path):
     _, context, credential, refs = frame_parts()
     outbox = SqliteEventOutbox(tmp_path / "outbox.sqlite", clock=lambda: NOW)

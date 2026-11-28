@@ -524,26 +524,18 @@ class SqliteEventOutbox:
         max_pending: int,
         delivery_json: str | None = None,
     ) -> None:
-        now = _require_aware_utc(self._clock())
         expiry = _require_aware_utc(expires_at)
-        credential.ensure_current(now)
-        if not now < expiry <= datetime.fromisoformat(credential.expires_at):
+        if expiry > datetime.fromisoformat(credential.expires_at):
             raise ValueError("Tracked frame lookup deadline is outside the credential lease")
         if type(max_pending) is not int or max_pending < 1:
             raise ValueError("Tracked frame capacity must be a positive integer")
-        source = (
-            credential.camera_id,
-            credential.worker_generation_id,
-            credential.stream_session_id,
-        )
         await self.initialize()
         async with self._lock:
             await asyncio.to_thread(
                 self._stage_tracked_frame_sync,
-                source,
+                credential,
                 frame_id,
                 references_json,
-                now.timestamp(),
                 expiry.timestamp(),
                 max_pending,
                 delivery_json,
@@ -551,16 +543,26 @@ class SqliteEventOutbox:
 
     def _stage_tracked_frame_sync(
         self,
-        source: tuple[str, str, str],
+        credential: WorkerGenerationCredential,
         frame_id: str,
         references_json: str,
-        now: float,
         expiry: float,
         max_pending: int,
         delivery_json: str | None,
     ) -> None:
+        source = (
+            credential.camera_id,
+            credential.worker_generation_id,
+            credential.stream_session_id,
+        )
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            # Opening the database or waiting for its write lock can consume the remaining lease.
+            current = _require_aware_utc(self._clock())
+            credential.ensure_current(current)
+            now = current.timestamp()
+            if expiry <= now:
+                raise TimeoutError("Tracked frame lookup deadline has expired")
             row = connection.execute(
                 """SELECT references_json, expires_at, delivery_json FROM tracked_frame_pending
                 WHERE camera_id = ? AND generation_id = ? AND session_id = ? AND frame_id = ?""",

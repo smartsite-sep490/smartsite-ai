@@ -216,6 +216,11 @@ hung native provider still requires process-level recovery.
 
 ### Explicit tracked Camera/Region PPE producer
 
+The explicit `MaskTrackedObservationEvent` reader validates the vendored v1.8
+Camera PPE contract and its original PERSON, scope, and continuity constraints.
+The existing runtime still emits v1.5–v1.7. Enabling v1.8 emission requires a
+compatible Backend admission/storage path and a qualified Mask model profile.
+
 The multi-camera `smartsite-ai-camera-runtime` manifest has an optional per-camera
 `trackedV17` object. This selects policy-bundle v2, tracked event v1.7 and the tracked
 part/result endpoints together. Defaults and the existing `partitionedFrameDelivery`

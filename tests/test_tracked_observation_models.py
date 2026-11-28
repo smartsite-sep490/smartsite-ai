@@ -37,6 +37,46 @@ def test_canonical_camera_event_retains_original_values_without_legacy_admission
         TechnicalObservationEvent.model_validate(event)
 
 
+def mask_golden():
+    directory = ROOT / "contracts/schemas/v1.8/examples"
+    event = json.loads((directory / "mask-camera-observation.json").read_text(encoding="utf-8"))
+    digest = json.loads((directory / "mask-contract-hashes.json").read_text(encoding="utf-8"))
+    return event, digest["eventSha256"]
+
+
+def test_mask_camera_event_has_an_explicit_versioned_reader(model):
+    from smartsite_ai.domain import tracked_observations
+
+    event, expected_hash = mask_golden()
+    decoded = tracked_observations.MaskTrackedObservationEvent.model_validate(event)
+    assert decoded.to_wire_dict() == event
+    assert decoded.compute_payload_hash() == expected_hash
+    with pytest.raises(ValueError):
+        model.model_validate(event)
+    with pytest.raises(ValueError):
+        tracked_observations.MaskTrackedObservationEvent.model_validate(golden())
+
+
+@pytest.mark.parametrize("case", ["other-track", "unpositioned", "harness", "mixed-scope"])
+def test_mask_camera_reader_enforces_subject_and_scope(case):
+    from smartsite_ai.domain import tracked_observations
+
+    event, _ = mask_golden()
+    person, mask = event["observations"]
+    if case == "other-track":
+        mask["trackId"] = 1
+    elif case == "unpositioned":
+        person.pop("boundingBox")
+    elif case == "harness":
+        mask["ppeItem"] = "FULL_BODY_HARNESS"
+    else:
+        regional = {key: value for key, value in mask.items() if key != "scope"}
+        regional.update(regionId="11111111-1111-4111-8111-111111111111", geometryVersion=1)
+        event["observations"].append(regional)
+    with pytest.raises(ValueError):
+        tracked_observations.MaskTrackedObservationEvent.model_validate(event)
+
+
 @pytest.mark.parametrize(
     "case",
     [

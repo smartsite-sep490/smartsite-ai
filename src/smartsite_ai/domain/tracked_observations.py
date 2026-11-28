@@ -110,6 +110,10 @@ class CameraPpeObservation(StrictWireModel):
     bounding_box: BoundingBox | None = Field(default=None, alias="boundingBox")
 
 
+class MaskCameraPpeObservation(CameraPpeObservation):
+    ppe_item: Literal["MASK"] = Field(alias="ppeItem")
+
+
 class RegionalSupplementalPpeObservation(StrictWireModel):
     """Existing v1.4 regional semantics; never widen CAMERA or legacy DTOs."""
 
@@ -211,8 +215,8 @@ class TrackedObservationEvent(TechnicalObservationEvent):
         }
         for item in self.observations:
             if isinstance(item, CameraPpeObservation):
-                if self.schema_version != "1.7.0":
-                    raise ValueError("Camera PPE requires explicit wire v1.7")
+                if self.schema_version not in ("1.7.0", "1.8.0"):
+                    raise ValueError("Camera PPE requires explicit wire v1.7 or v1.8")
                 if item.track_id not in positioned or item.track_id in regional:
                     raise ValueError("Camera PPE requires positioned PERSON and unmixed scope")
             if isinstance(item, ZoneEntryObservation):
@@ -226,3 +230,12 @@ class TrackedObservationEvent(TechnicalObservationEvent):
                 ):
                     raise ValueError("Observed crossing requires complete continuing subject")
         return self
+
+
+class MaskTrackedObservationEvent(TrackedObservationEvent):
+    """Explicit v1.8 event reader with the same subject and continuity constraints."""
+
+    schema_version: Literal["1.8.0"] = Field(alias="schemaVersion")
+    observations: list[TrackedObservation | MaskCameraPpeObservation] = Field(
+        min_length=0, max_length=256
+    )

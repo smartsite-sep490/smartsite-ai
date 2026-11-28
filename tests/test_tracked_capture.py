@@ -5,15 +5,19 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
+import httpx
 import pytest
 from test_tracked_encoder import frame
 from test_tracked_transport import packet
 
+from smartsite_ai.core.canonical_hash import compute_canonical_payload_hash
 from smartsite_ai.evidence.local_publisher import LocalEvidencePublisher
 from smartsite_ai.ingestion.envelope import FrameEnvelope
-from smartsite_ai.integrations.outbox import SqliteEventOutbox
+from smartsite_ai.integrations.backend_client import BackendClient
+from smartsite_ai.integrations.outbox import OutboxDispatcher, SqliteEventOutbox
 from smartsite_ai.integrations.tracked_capture import stage_tracked_capture
 from smartsite_ai.pipelines.ppe_temporal import TemporalPpeCandidateGate
+from smartsite_ai.tracking.models import SubjectSegment
 
 NOW = datetime(2026, 11, 17, tzinfo=UTC)
 SITE = "00000000-0000-4000-8000-000000000077"
@@ -111,6 +115,77 @@ async def test_cancellation_waits_for_owned_persistence_before_reporting_commit(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert staged == [1]
+
+
+@pytest.mark.anyio
+async def test_predecessor_receipt_resumes_staging_before_next_poll(tmp_path):
+    outbox = SqliteEventOutbox(tmp_path / "outbox.sqlite", clock=lambda: NOW)
+    refs = await stage(outbox)
+    _, context, credential, *_ = packet()
+    first, _ = observed()
+    next_frame = replace(
+        first,
+        event_id="00000000-0000-4000-8000-000000000202",
+        captured_at=(NOW + timedelta(seconds=1)).isoformat(),
+        source_sequence_number=1,
+        subject_segments=(
+            SubjectSegment(
+                track_id=1,
+                segment_id=first.subject_segments[0].segment_id,
+                previous_sequence_number=0,
+                reason=None,
+            ),
+        ),
+    )
+    waiting = asyncio.Event()
+
+    async def check_scope():
+        waiting.set()
+
+    def backend(request):
+        if request.method == "GET":
+            return httpx.Response(
+                200, json={"kind": "ADMITTED_TRACKED_FRAME", **refs.model_dump(by_alias=True)}
+            )
+        event = json.loads(request.content)["event"]
+        digest = compute_canonical_payload_hash(event)
+        return httpx.Response(
+            200,
+            json={
+                "kind": "RAW_STORED",
+                "eventId": event["eventId"],
+                "payloadHash": digest,
+                "bindingHash": context.binding_hash(digest),
+            },
+        )
+
+    async with BackendClient(
+        "https://backend.example", "synthetic-service", transport=httpx.MockTransport(backend)
+    ) as client:
+        dispatcher = OutboxDispatcher(outbox, client, generation_credential=credential)
+        assert await dispatcher.drain_tracked_once(limit=1) == 1
+        async with asyncio.TaskGroup() as tasks:
+            next_refs = tasks.create_task(
+                stage_tracked_capture(
+                    outbox,
+                    next_frame,
+                    context,
+                    credential,
+                    site_id=SITE,
+                    profile_sha256="b" * 64,
+                    confirmed_ppe_candidates=(),
+                    expires_at=NOW + timedelta(seconds=30),
+                    max_pending=2,
+                    max_bytes=100_000,
+                    predecessor_wait_seconds=2,
+                    poll_interval_seconds=30,
+                    before_enqueue=check_scope,
+                )
+            )
+            await asyncio.wait_for(waiting.wait(), timeout=1)
+            assert not next_refs.done()
+            assert await outbox.reconcile_tracked_frames(client, credential, limit=1) == 1
+        assert next_refs.result().sequence_number == "1"
 
 
 @pytest.mark.anyio

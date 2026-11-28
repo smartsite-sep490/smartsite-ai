@@ -114,13 +114,12 @@ async def stage_tracked_capture(
                 raise TimeoutError("Timed out waiting for the tracked predecessor")
             try:
                 async with asyncio.timeout(wait_limit):
-                    while predecessor is None:
-                        if before_enqueue is not None:
-                            await before_enqueue()
-                        await asyncio.sleep(poll_interval_seconds)
-                        predecessor = await outbox.read_tracked_predecessor(
-                            scope_sha256, str(previous_sequence)
-                        )
+                    predecessor = await outbox.await_tracked_predecessor(
+                        scope_sha256,
+                        str(previous_sequence),
+                        poll_interval_seconds=poll_interval_seconds,
+                        before_retry=before_enqueue,
+                    )
             except TimeoutError:
                 raise_if_lease_expired("Timed out waiting for the tracked predecessor")
                 raise TimeoutError("Timed out waiting for the tracked predecessor") from None

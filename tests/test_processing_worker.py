@@ -201,6 +201,59 @@ async def test_worker_runs_without_browser_and_delivers_deterministic_events(
 
 
 @pytest.mark.anyio
+async def test_worker_dispatches_new_event_while_source_is_still_open(tmp_path: Path) -> None:
+    idle = asyncio.Event()
+    delivered = asyncio.Event()
+
+    class HeldOpenStream(FakeStream):
+        async def get_frame(self) -> FrameEnvelope:
+            await idle.wait()
+            if not self.frames:
+                await delivered.wait()
+            return await super().get_frame()
+
+    class ObservedDispatcher(OutboxDispatcher):
+        async def drain_once(self, *, limit: int = 32) -> int:
+            result = await super().drain_once(limit=limit)
+            if stream.started:
+                idle.set()
+            return result
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        delivered.set()
+        return httpx.Response(
+            202,
+            json={
+                "eventId": json.loads(request.content)["eventId"],
+                "status": "PROCESSED",
+                "alertIds": [],
+            },
+        )
+
+    stream = HeldOpenStream([_frame(0)])
+    store = RegionConfigurationStore()
+    await store.apply(_configuration())
+    outbox = SqliteEventOutbox(tmp_path / "outbox.sqlite3")
+    async with BackendClient(
+        "http://backend:3000", "token", transport=httpx.MockTransport(handler)
+    ) as backend:
+        worker = HeadlessCameraProcessingWorker(
+            stream=stream,  # type: ignore[arg-type]
+            detector=FakeDetector(),
+            pipeline=RecordingPipeline(),
+            ppe_region_id=REGION_ID,
+            configurations=store,
+            outbox=outbox,
+            dispatcher=ObservedDispatcher(outbox, backend),
+            delivery_interval_seconds=30,
+        )
+        result = await asyncio.wait_for(worker.run(), timeout=5)
+
+    assert result.outbox.delivered == 1
+    assert result.outbox.pending == 0
+
+
+@pytest.mark.anyio
 async def test_worker_replays_crash_surviving_event_before_new_source_session(
     tmp_path: Path,
 ) -> None:

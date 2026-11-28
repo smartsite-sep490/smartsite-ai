@@ -204,6 +204,7 @@ class HeadlessCameraProcessingWorker:
         self._live_staged_entries: deque[_LiveStagedEntry] = deque()
         self._current_frame_snapshot: _WorkerStateSnapshot | None = None
         self._stop_delivery = asyncio.Event()
+        self._delivery_wakeup = asyncio.Event()
         self._current_session_id: UUID | None = None
         self._current_ppe_geometry_version: int | None = None
         self._temporal_gate = self._new_temporal_gate()
@@ -294,6 +295,7 @@ class HeadlessCameraProcessingWorker:
                 self._restore_first_uncommitted_live_state()
                 self._live_staging_queue = None
                 self._stop_delivery.set()
+                self._delivery_wakeup.set()
                 try:
                     if not normal_source_completion and delivery_task is not None:
                         if not delivery_task.done():
@@ -323,10 +325,12 @@ class HeadlessCameraProcessingWorker:
 
     async def _delivery_loop(self) -> None:
         while not self._stop_delivery.is_set():
+            # Clear before scanning so a commit during dispatch schedules another pass.
+            self._delivery_wakeup.clear()
             await self._dispatcher.drain_once()
             try:
                 await asyncio.wait_for(
-                    self._stop_delivery.wait(),
+                    self._delivery_wakeup.wait(),
                     timeout=self._delivery_interval_seconds,
                 )
             except TimeoutError:
@@ -700,6 +704,7 @@ class HeadlessCameraProcessingWorker:
                     )
 
             def on_staged(parts: int) -> None:
+                self._delivery_wakeup.set()
                 if staging_queue is not None:
                     if staged_entry is not None:
                         staged_entry.committed = True
@@ -821,6 +826,7 @@ class HeadlessCameraProcessingWorker:
         self._durably_committed = True
         self._last_frame_enqueued = True
         self._last_frame_event_count = len(prepared_events)
+        self._delivery_wakeup.set()
         if cancellation is not None:
             raise cancellation
 

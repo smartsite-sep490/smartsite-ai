@@ -101,6 +101,7 @@ class SqliteEventOutbox:
         self._path = path
         self._clock = clock
         self._lock = asyncio.Lock()
+        self._tracked_head_changed = asyncio.Event()
         self._initialized = False
 
     @property
@@ -666,9 +667,14 @@ class SqliteEventOutbox:
                 retired_segment_ids=set(references.retired_segment_ids),
             )
             async with self._lock:
-                resolved += await asyncio.to_thread(
+                finished = await asyncio.to_thread(
                     self._finish_tracked_lookup_sync, source, row, result
                 )
+                if finished:
+                    changed = self._tracked_head_changed
+                    self._tracked_head_changed = asyncio.Event()
+                    changed.set()
+                    resolved += finished
         return resolved
 
     def _ready_tracked_frames_sync(
@@ -743,6 +749,29 @@ class SqliteEventOutbox:
             return await asyncio.to_thread(
                 self._read_tracked_predecessor_sync, scope_sha256, expected_sequence_number
             )
+
+    async def await_tracked_predecessor(
+        self,
+        scope_sha256: str,
+        expected_sequence_number: str,
+        *,
+        poll_interval_seconds: float,
+        before_retry: Callable[[], Awaitable[None]] | None,
+    ) -> TrackedFrameResult:
+        """Wake on local receipts and still poll for a seal committed by another process."""
+        while True:
+            changed = self._tracked_head_changed
+            predecessor = await self.read_tracked_predecessor(
+                scope_sha256, expected_sequence_number
+            )
+            if predecessor is not None:
+                return predecessor
+            if before_retry is not None:
+                await before_retry()
+            try:
+                await asyncio.wait_for(changed.wait(), timeout=poll_interval_seconds)
+            except TimeoutError:
+                continue
 
     def _read_tracked_predecessor_sync(
         self, scope_sha256: str, expected_sequence_number: str

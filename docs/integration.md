@@ -11,6 +11,17 @@ issued generation. The runtime requests frames through Backend over HTTPS
 responsible for issuing and renewing the grant. A valid grant controls frame
 reads. Tracked event authorization still uses the worker generation.
 
+A trusted replacement can use the same browser capture lease with a newly
+issued generation. Backend fences the old reader and sets the sequence floor
+for the replacement. The local outbox retains every consumed generation and
+continues to reject a physical source or another camera claiming that lease.
+Historical outbox claims without a source type remain single-use. Begin a new
+browser capture when upgrading an active legacy claim. The SQLite claim
+migration is atomic and preserves queued events. Older runtimes expect the
+previous table shape, so validate a compatible outbox recovery plan before
+rolling back binaries. Preserve both outbox copies until pending evidence has
+been reconciled.
+
 ## Typed regional PPE evidence
 
 The tracked v1.5–v1.7 DTO accepts the existing canonical regional Mask,

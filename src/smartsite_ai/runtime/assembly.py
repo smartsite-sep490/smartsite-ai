@@ -68,6 +68,7 @@ async def preflight_manifest(
     configuration_client_factory: ConfigurationClientFactory,
     policy_v2_client_factory: ConfigurationClientFactory | None = None,
     generation_override: WorkerGenerationCredential | None = None,
+    browser_capture_lease: UUID | None = None,
     check_only: bool = False,
 ) -> tuple[tuple[CameraOutcome, ...] | None, tuple[CameraPlan, ...]]:
     """Confirm every camera region before a model or source is opened."""
@@ -76,7 +77,7 @@ async def preflight_manifest(
     identities = [(camera.stream_id, camera.camera_external_id) for camera in bound.cameras]
     try:
         if generation_override is not None:
-            # Only the explicit source-control child supplies this private value.
+            # Only a trusted source-control or browser launch supplies this private value.
             # Revalidate even model_construct/model_copy instances before using it.
             generation_override = WorkerGenerationCredential.model_validate(
                 generation_override.model_dump(by_alias=True)
@@ -103,11 +104,23 @@ async def preflight_manifest(
                         camera.entry.camera_id,
                         now=datetime.now(UTC),
                     )
+                is_browser = camera.entry.source.kind == "browser"
+                if is_browser != (browser_capture_lease is not None) or (
+                    is_browser
+                    and (
+                        generation is None
+                        or generation.stream_session_id != str(browser_capture_lease)
+                    )
+                ):
+                    raise CameraRuntimeError(
+                        "Browser reader lease does not match the worker generation"
+                    )
                 if generation is not None and not check_only:
                     await SqliteEventOutbox(camera.outbox).claim_worker_session(
                         camera.entry.camera_id,
                         UUID(generation.worker_generation_id),
                         UUID(generation.stream_session_id),
+                        browser_capture=is_browser,
                     )
                 profile = experimental_ppe_profile(bound.manifest.experimental_model_profile)
                 store = RegionConfigurationStore(

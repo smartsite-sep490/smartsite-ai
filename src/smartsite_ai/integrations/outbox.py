@@ -140,13 +140,33 @@ class SqliteEventOutbox:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.execute("PRAGMA synchronous = FULL")
             connection.execute("BEGIN IMMEDIATE")
+            create_claims = """CREATE TABLE IF NOT EXISTS worker_session_claim (
+                generation_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                camera_id TEXT NOT NULL,
+                claimed_at REAL NOT NULL,
+                browser_capture INTEGER NOT NULL DEFAULT 0 CHECK(browser_capture IN (0, 1))
+            ) STRICT"""
+            connection.execute(create_claims)
+            if not any(
+                row["name"] == "browser_capture"
+                for row in connection.execute("PRAGMA table_info(worker_session_claim)")
+            ):
+                connection.execute(
+                    "ALTER TABLE worker_session_claim RENAME TO legacy_worker_session_claim"
+                )
+                connection.execute(create_claims)
+                # Older rows do not record provenance; keep their session single-use.
+                connection.execute(
+                    """INSERT INTO worker_session_claim
+                       (generation_id, session_id, camera_id, claimed_at)
+                       SELECT generation_id, session_id, camera_id, claimed_at
+                       FROM legacy_worker_session_claim"""
+                )
+                connection.execute("DROP TABLE legacy_worker_session_claim")
             connection.execute(
-                """CREATE TABLE IF NOT EXISTS worker_session_claim (
-                    generation_id TEXT PRIMARY KEY,
-                    session_id TEXT NOT NULL UNIQUE,
-                    camera_id TEXT NOT NULL,
-                    claimed_at REAL NOT NULL
-                ) STRICT"""
+                "CREATE INDEX IF NOT EXISTS worker_session_claim_session_idx "
+                "ON worker_session_claim(session_id)"
             )
             connection.execute(
                 """
@@ -743,7 +763,12 @@ class SqliteEventOutbox:
         return result
 
     async def claim_worker_session(
-        self, camera_id: UUID, generation_id: UUID, session_id: UUID
+        self,
+        camera_id: UUID,
+        generation_id: UUID,
+        session_id: UUID,
+        *,
+        browser_capture: bool = False,
     ) -> None:
         """Consume once before source opening, including failed startup attempts."""
         if not all(isinstance(value, UUID) for value in (camera_id, generation_id, session_id)):
@@ -757,17 +782,36 @@ class SqliteEventOutbox:
                 str(generation_id),
                 str(session_id),
                 now,
+                browser_capture,
             )
 
     def _claim_worker_session_sync(
-        self, camera_id: str, generation_id: str, session_id: str, now: float
+        self, camera_id: str, generation_id: str, session_id: str, now: float, browser_capture: bool
     ) -> None:
         try:
             with self._connect() as connection:
-                connection.execute(
-                    "INSERT INTO worker_session_claim VALUES (?, ?, ?, ?)",
-                    (generation_id, session_id, camera_id, now),
+                result = connection.execute(
+                    """INSERT INTO worker_session_claim
+                       (generation_id, session_id, camera_id, claimed_at, browser_capture)
+                       SELECT ?, ?, ?, ?, ?
+                       WHERE NOT EXISTS (
+                         SELECT 1 FROM worker_session_claim
+                         WHERE session_id = ?
+                           AND (? = 0 OR browser_capture = 0 OR camera_id <> ?)
+                       )""",
+                    (
+                        generation_id,
+                        session_id,
+                        camera_id,
+                        now,
+                        browser_capture,
+                        session_id,
+                        browser_capture,
+                        camera_id,
+                    ),
                 )
+                if result.rowcount != 1:
+                    raise RuntimeError("Worker generation or session is already consumed")
         except sqlite3.IntegrityError:
             raise RuntimeError("Worker generation or session is already consumed") from None
 

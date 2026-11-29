@@ -17,7 +17,7 @@ from smartsite_ai.domain.event_delivery_context import EventDeliveryContext
 from smartsite_ai.domain.frame_evidence_receipt import FrameEvidenceReceipt
 from smartsite_ai.domain.observations import TechnicalObservationEvent, validate_uuid_str
 from smartsite_ai.domain.tracked_frame_result import TrackedFrameResult
-from smartsite_ai.domain.tracked_observations import TrackedObservationEvent
+from smartsite_ai.domain.tracked_observations import validate_tracked_wire_event
 from smartsite_ai.domain.tracked_raw_receipt import TrackedRawReceipt
 from smartsite_ai.integrations.worker_generation import WorkerGenerationCredential
 
@@ -295,7 +295,7 @@ class BackendClient:
             ):
                 raise ValueError("Invalid tracked part envelope")
             event = envelope["event"]
-            TrackedObservationEvent.model_validate(event)
+            validate_tracked_wire_event(event)
             context = EventDeliveryContext.model_validate(envelope["context"])
             event_id = validate_uuid_str(event["eventId"], "eventId")
             payload_hash = compute_canonical_payload_hash(event)
@@ -357,7 +357,7 @@ class BackendClient:
             ):
                 raise ValueError()
             event = envelope["event"]
-            TrackedObservationEvent.model_validate(event)
+            validate_tracked_wire_event(event)
             context = EventDeliveryContext.model_validate(envelope["context"])
             event_id = validate_uuid_str(event["eventId"], "eventId")
             payload_hash = compute_canonical_payload_hash(event)

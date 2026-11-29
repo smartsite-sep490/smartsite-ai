@@ -55,6 +55,13 @@ class ObservationFrame:
     retired_segments: tuple[RetiredSegment, ...] = ()
     requires_tracked_wire: bool = False
     camera_configuration_version: int | None = None
+    tracked_wire_version: Literal["1.7.0", "1.8.0"] = "1.7.0"
+
+    def __post_init__(self) -> None:
+        if self.tracked_wire_version not in ("1.7.0", "1.8.0"):
+            raise ValueError("Unknown tracked wire version")
+        if self.tracked_wire_version == "1.8.0" and not self.requires_tracked_wire:
+            raise ValueError("Wire v1.8 requires tracked output")
 
     def pack_with_tracking(self, *, sequence_number: int) -> tuple[TrackedObservationPart, ...]:
         """Map internal segments to exact existing part-local PERSON indices.
@@ -185,17 +192,20 @@ class ObservationFrame:
             for index, part in enumerate(groups)
         )
 
-    def tracked_v17_parts(self, *, sequence_number: int) -> tuple[dict[str, object], ...]:
-        """Prepare v1.7 partitions before the encoder attaches continuity."""
+    def tracked_policy_parts(self, *, sequence_number: int) -> tuple[dict[str, object], ...]:
+        """Prepare tracked policy partitions before the encoder attaches continuity."""
         if not self.requires_tracked_wire or type(sequence_number) is not int:
-            raise ValueError("Expected a tracked v1.7 frame and integer source sequence")
+            raise ValueError("Expected a tracked policy frame and integer source sequence")
         if sequence_number != self.source_sequence_number:
             raise ValueError("Tracked sequence must match the captured frame")
         groups = self._observation_groups()
+        version = self.tracked_wire_version
         return tuple(
             {
-                "eventId": str(uuid5(UUID(self.event_id), f"observation-v1.7-part:{index}")),
-                "schemaVersion": "1.7.0",
+                "eventId": str(
+                    uuid5(UUID(self.event_id), f"observation-v{version[:-2]}-part:{index}")
+                ),
+                "schemaVersion": version,
                 "cameraExternalId": self.camera_external_id,
                 "streamSessionId": self.stream_session_id,
                 "capturedAt": self.captured_at,

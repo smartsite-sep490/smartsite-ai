@@ -11,6 +11,10 @@ from test_tracked_encoder import frame
 from test_tracked_transport import packet
 
 from smartsite_ai.core.canonical_hash import compute_canonical_payload_hash
+from smartsite_ai.domain.tracked_observations import (
+    MaskCameraPpeObservation,
+    TrackedObservationEvent,
+)
 from smartsite_ai.evidence.local_publisher import LocalEvidencePublisher
 from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.integrations.backend_client import BackendClient
@@ -81,6 +85,79 @@ async def test_tracked_capture_retains_sha_bound_original_frame_image(tmp_path):
     assert event["evidence"][0]["uri"].endswith(f"/{event['eventId']}.jpg")
     assert refs.subjects[0].event_id == event["eventId"]
     assert [item["type"] for item in event["observations"]] == ["PERSON", "PPE"]
+
+
+@pytest.mark.anyio
+async def test_confirmed_mask_is_retained_and_sent_in_the_opt_in_wire_version(tmp_path):
+    value, _ = observed()
+    mask = MaskCameraPpeObservation(
+        type="PPE", trackId=1, scope="CAMERA", ppeItem="MASK", status="MISSING"
+    )
+    value = replace(value, observations=(*value.observations, mask), tracked_wire_version="1.8.0")
+    default_gate = TemporalPpeCandidateGate(confirmation_frames=1)
+    assert not default_gate.update(
+        stream_id="stream-01",
+        session_id=UUID(value.stream_session_id),
+        observed_at=NOW,
+        active_track_ids=(1,),
+        observations=(mask,),
+        camera_configuration_version=1,
+    )
+    gate = TemporalPpeCandidateGate(confirmation_frames=2, allow_mask=True)
+    for seconds_before in (1, 0):
+        confirmed = gate.update(
+            stream_id="stream-01",
+            session_id=UUID(value.stream_session_id),
+            observed_at=NOW - timedelta(seconds=seconds_before),
+            active_track_ids=(1,),
+            observations=value.observations[1:],
+            camera_configuration_version=1,
+        )
+        if seconds_before:
+            assert confirmed == ()
+    assert any(item.ppe_item == "MASK" for item in confirmed)
+
+    _, context, credential, *_ = packet()
+    outbox = SqliteEventOutbox(tmp_path / "outbox.sqlite", clock=lambda: NOW)
+    refs = await stage_tracked_capture(
+        outbox,
+        value,
+        context,
+        credential,
+        site_id=SITE,
+        profile_sha256="b" * 64,
+        confirmed_ppe_candidates=confirmed,
+        expires_at=NOW + timedelta(seconds=30),
+        max_pending=2,
+        max_bytes=100_000,
+    )
+    ((_, (wire,)),) = await outbox.ready_tracked_parts(credential, limit=1)
+    event = json.loads(wire)["event"]
+    assert event["schemaVersion"] == "1.8.0"
+    assert event["observations"][-1] == mask.to_wire_dict()
+    with pytest.raises(ValueError):
+        TrackedObservationEvent.model_validate({**event, "schemaVersion": "1.7.0"})
+    assert refs.subjects[0].event_id == event["eventId"]
+    assert refs.subjects[0].person_index == 0
+    digest = compute_canonical_payload_hash(event)
+
+    def backend(request):
+        assert request.content == wire
+        return httpx.Response(
+            200,
+            json={
+                "kind": "RAW_STORED",
+                "eventId": event["eventId"],
+                "payloadHash": digest,
+                "bindingHash": context.binding_hash(digest),
+            },
+        )
+
+    async with BackendClient(
+        "https://backend.example", "synthetic-service", transport=httpx.MockTransport(backend)
+    ) as client:
+        receipt = await client.post_tracked_part(credential, wire)
+    assert receipt.payload_hash == digest
 
 
 @pytest.mark.anyio

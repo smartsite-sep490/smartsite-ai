@@ -9,7 +9,7 @@ from pathlib import Path
 
 from smartsite_ai.domain.configuration_bundle import _reject_duplicate_json_keys
 from smartsite_ai.domain.event_delivery_context import EventDeliveryContext
-from smartsite_ai.domain.tracked_observations import TrackedObservationEvent
+from smartsite_ai.domain.tracked_observations import validate_tracked_wire_event
 from smartsite_ai.integrations.backend_client import BackendClient
 from smartsite_ai.integrations.worker_generation import WorkerGenerationCredential
 from smartsite_ai.training.dataset_integrity import is_link_like
@@ -33,7 +33,7 @@ class TrackedFrameEvidenceUploader:
             ):
                 raise ValueError()
             event = envelope["event"]
-            TrackedObservationEvent.model_validate(event)
+            validate_tracked_wire_event(event)
             context = EventDeliveryContext.model_validate(envelope["context"])
             if context.source_kind != "LIVE":
                 raise ValueError()

@@ -6,7 +6,11 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from smartsite_ai.domain.configuration_bundle import PPE_ITEMS, PpeItem
+from smartsite_ai.domain.configuration_bundle import PPE_ITEMS
+from smartsite_ai.domain.mask_policy_configuration_bundle import (
+    MASK_POLICY_PPE_ITEMS,
+    MaskPolicyPpeItem,
+)
 from smartsite_ai.domain.observations import (
     PpeObservation,
     TechnicalObservationEvent,
@@ -25,7 +29,7 @@ class ConfirmedPpeCandidate:
     stream_id: str
     session_id: UUID
     track_id: int
-    ppe_item: PpeItem
+    ppe_item: MaskPolicyPpeItem
     first_seen_at: datetime
     confirmed_at: datetime
     region_id: str | None = None
@@ -51,6 +55,7 @@ class TemporalPpeCandidateGate:
         clear_frames: int = 2,
         cooldown: timedelta = timedelta(seconds=10),
         track_expiry: timedelta = timedelta(seconds=1),
+        allow_mask: bool = False,
     ) -> None:
         if confirmation_frames <= 0:
             raise ValueError("confirmation_frames must be positive")
@@ -65,10 +70,15 @@ class TemporalPpeCandidateGate:
         self._clear_frames = clear_frames
         self._cooldown = cooldown
         self._track_expiry = track_expiry
+        self._items = MASK_POLICY_PPE_ITEMS if allow_mask else PPE_ITEMS
 
         self._last_observed_at: dict[tuple[str, UUID], datetime] = {}
-        self._states: dict[tuple[str, UUID, int, PpeItem, str | None, int], _TrackItemState] = {}
-        self._cooldowns: dict[tuple[str, UUID, int, PpeItem, str | None, int], datetime] = {}
+        self._states: dict[
+            tuple[str, UUID, int, MaskPolicyPpeItem, str | None, int], _TrackItemState
+        ] = {}
+        self._cooldowns: dict[
+            tuple[str, UUID, int, MaskPolicyPpeItem, str | None, int], datetime
+        ] = {}
 
     def update(
         self,
@@ -117,11 +127,12 @@ class TemporalPpeCandidateGate:
                             state.first_seen_at = None
 
         obs_by_track_item: dict[
-            tuple[int, PpeItem, str | None, int], PpeObservation | CameraPpeObservation
+            tuple[int, MaskPolicyPpeItem, str | None, int],
+            PpeObservation | CameraPpeObservation | RegionalSupplementalPpeObservation,
         ] = {}
-        conflicting_items: set[tuple[int, PpeItem, str | None, int]] = set()
+        conflicting_items: set[tuple[int, MaskPolicyPpeItem, str | None, int]] = set()
         for obs in observations:
-            if obs.type != "PPE" or obs.ppe_item not in PPE_ITEMS:
+            if obs.type != "PPE" or obs.ppe_item not in self._items:
                 continue
             key = _ppe_binding(obs, camera_configuration_version)
             if key is None:
@@ -148,7 +159,7 @@ class TemporalPpeCandidateGate:
         for track_id in unique_active_track_ids:
             track_bindings = sorted(
                 (key for key in bindings if key[0] == track_id),
-                key=lambda key: (PPE_ITEMS.index(key[1]), key[2] or "", key[3]),
+                key=lambda key: (self._items.index(key[1]), key[2] or "", key[3]),
             )
             for binding in track_bindings:
                 _, item, region_id, geometry_version = binding
@@ -226,7 +237,7 @@ class TemporalPpeCandidateGate:
         stream_id: str,
         session_id: UUID,
         active_track_ids: Sequence[int],
-    ) -> frozenset[tuple[int, PpeItem]]:
+    ) -> frozenset[tuple[int, MaskPolicyPpeItem]]:
         """Return currently confirmed PPE items for active tracks in one stream session."""
 
         active = set(active_track_ids)
@@ -258,8 +269,11 @@ def _event_capture_time(value: str) -> datetime | None:
 
 
 def _ppe_binding(
-    observation: PpeObservation | CameraPpeObservation, camera_configuration_version: int | None
-) -> tuple[int, PpeItem, str | None, int] | None:
+    observation: PpeObservation | CameraPpeObservation | RegionalSupplementalPpeObservation,
+    camera_configuration_version: int | None,
+) -> tuple[int, MaskPolicyPpeItem, str | None, int] | None:
+    if observation.ppe_item in ("FULL_BODY_HARNESS", "LANYARD_HOOK"):
+        return None
     if isinstance(observation, CameraPpeObservation):
         if type(camera_configuration_version) is not int or camera_configuration_version < 1:
             return None
@@ -291,7 +305,7 @@ def _tracked_delivery_observations(
 
     event_session_id = UUID(event.stream_session_id)
     captured_at = _event_capture_time(event.captured_at)
-    confirmed_keys: set[tuple[int, PpeItem, str | None, int]] = set()
+    confirmed_keys: set[tuple[int, MaskPolicyPpeItem, str | None, int]] = set()
     if captured_at is not None:
         for candidate in confirmed_ppe_candidates:
             if (

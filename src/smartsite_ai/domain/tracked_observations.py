@@ -239,3 +239,11 @@ class MaskTrackedObservationEvent(TrackedObservationEvent):
     observations: list[TrackedObservation | MaskCameraPpeObservation] = Field(
         min_length=0, max_length=256
     )
+
+
+def validate_tracked_wire_event(event: dict[str, object]) -> None:
+    """Validate original bytes against their explicit version before transport."""
+    if event.get("schemaVersion") == "1.8.0":
+        MaskTrackedObservationEvent.model_validate(event)
+    else:
+        TrackedObservationEvent.model_validate(event)

@@ -10,7 +10,7 @@ from smartsite_ai.domain.tracked_frame_result import (
     TrackedFrameReferences,
     TrackedFrameResult,
 )
-from smartsite_ai.domain.tracked_observations import TrackedObservationEvent
+from smartsite_ai.domain.tracked_observations import validate_tracked_wire_event
 from smartsite_ai.pipelines.observation_frame import ObservationFrame, PartSubjectReference
 from smartsite_ai.tracking.continuity import FrameContinuityPolicy
 
@@ -43,7 +43,7 @@ def _empty_part(frame: ObservationFrame, sequence: int) -> dict[str, Any]:
 
 def _tracked_part_id(event: dict[str, Any]) -> str:
     partition = event["framePartition"]
-    if event.get("schemaVersion") == "1.7.0":
+    if event.get("schemaVersion") in ("1.7.0", "1.8.0"):
         return event["eventId"]
     return str(uuid5(UUID(partition["frameId"]), f"observation-v1.5-part:{partition['partIndex']}"))
 
@@ -59,7 +59,7 @@ def encode_incomplete_tracked_frame(
         raise ValueError("Invalid captured-frame coverage reason")
     sequence = _source_sequence(frame, profile_sha256)
     if frame.requires_tracked_wire:
-        parts = frame.tracked_v17_parts(sequence_number=sequence)
+        parts = frame.tracked_policy_parts(sequence_number=sequence)
     elif frame.observations:
         parts = tuple(
             part.to_wire_dict() for part in frame.to_partitioned_events(sequence_number=sequence)
@@ -68,7 +68,7 @@ def encode_incomplete_tracked_frame(
         parts = (_empty_part(frame, sequence),)
     for part in parts:
         part.update(
-            schemaVersion="1.7.0" if frame.requires_tracked_wire else "1.5.0",
+            schemaVersion=frame.tracked_wire_version if frame.requires_tracked_wire else "1.5.0",
             eventId=_tracked_part_id(part),
             continuity={
                 "schemaVersion": "1.0.0",
@@ -79,7 +79,7 @@ def encode_incomplete_tracked_frame(
             },
         )
     for part in parts:
-        TrackedObservationEvent.model_validate(part)
+        validate_tracked_wire_event(part)
     return parts
 
 
@@ -110,7 +110,7 @@ def encode_complete_tracked_frame(
                     if observation["type"] == "PERSON"
                 ),
             )
-            for part in frame.tracked_v17_parts(sequence_number=sequence)
+            for part in frame.tracked_policy_parts(sequence_number=sequence)
         ]
     elif frame.observations or frame.subject_segments:
         packed = frame.pack_with_tracking(sequence_number=sequence)
@@ -170,7 +170,7 @@ def encode_complete_tracked_frame(
                 )
 
         event.update(
-            schemaVersion="1.7.0" if frame.requires_tracked_wire else "1.5.0",
+            schemaVersion=frame.tracked_wire_version if frame.requires_tracked_wire else "1.5.0",
             eventId=event_id,
             continuity={
                 "schemaVersion": "1.0.0",
@@ -188,5 +188,5 @@ def encode_complete_tracked_frame(
         retiredSegmentIds=tuple(item["segmentId"] for item in retirements),
     )
     for event, _ in parts:
-        TrackedObservationEvent.model_validate(event)
+        validate_tracked_wire_event(event)
     return tuple(event for event, _ in parts), expected

@@ -20,7 +20,7 @@ from smartsite_ai.core.canonical_hash import compute_canonical_payload_hash
 from smartsite_ai.domain.event_delivery_context import EventDeliveryContext
 from smartsite_ai.domain.observations import TechnicalObservationEvent, validate_uuid_str
 from smartsite_ai.domain.tracked_frame_result import TrackedFrameReferences, TrackedFrameResult
-from smartsite_ai.domain.tracked_observations import TrackedObservationEvent
+from smartsite_ai.domain.tracked_observations import validate_tracked_wire_event
 from smartsite_ai.domain.tracked_raw_receipt import TrackedRawReceipt
 from smartsite_ai.integrations.backend_client import (
     BackendClient,
@@ -266,7 +266,7 @@ class SqliteEventOutbox:
 
         # Validate every original dictionary without rewriting its serialized values.
         for part in parts:
-            TrackedObservationEvent.model_validate(part)
+            validate_tracked_wire_event(part)
         if expected_seal is not None:
             expected_seal = TrackedFrameReferences.model_validate_json(
                 expected_seal.model_dump_json(by_alias=True)
@@ -297,7 +297,7 @@ class SqliteEventOutbox:
         for index, part in enumerate(parts):
             event_id = validate_uuid_str(part["eventId"], "eventId").lower()
             if (
-                version not in ("1.5.0", "1.6.0", "1.7.0")
+                version not in ("1.5.0", "1.6.0", "1.7.0", "1.8.0")
                 or part["schemaVersion"] != version
                 or part["streamSessionId"].lower() != context.stream_session_id
                 or event_id in event_ids

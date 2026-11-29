@@ -93,7 +93,7 @@ async def test_bad_original_envelope_is_rejected_before_any_network(case):
     elif case == "oversized":
         wire = b" " * (1024 * 1024 + 1)
     else:
-        envelope["event"]["schemaVersion"] = "1.8.0"
+        envelope["event"]["schemaVersion"] = "1.9.0"
     if case not in {"duplicate-json", "oversized"}:
         wire = json.dumps(envelope).encode()
 

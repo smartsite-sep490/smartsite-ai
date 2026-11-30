@@ -821,11 +821,15 @@ async def test_real_synthetic_subprocess_lifecycle_preview_proxy_and_restart_cle
                 ("preview/latest", "application/json"),
                 ("video-stream", "application/x-ndjson"),
             ):
-                p_resp = await client.get(
-                    f"/v1/realtime/{endpoint}",
-                    params={"cameraExternalId": "browser-zone-1"},
-                    headers=_preview_headers(cam1),
-                )
+                for _ in range(100):
+                    p_resp = await client.get(
+                        f"/v1/realtime/{endpoint}",
+                        params={"cameraExternalId": "browser-zone-1"},
+                        headers=_preview_headers(cam1),
+                    )
+                    if p_resp.status_code != 503:
+                        break
+                    await asyncio.sleep(0.02)
                 assert p_resp.status_code == 200
                 assert p_resp.headers.get("x-smartsite-worker-generation") == gen1
                 assert p_resp.headers.get("cache-control") == "no-store"
@@ -959,11 +963,16 @@ async def test_real_synthetic_subprocess_lifecycle_preview_proxy_and_restart_cle
             ),
         )
         assert sr.status_code == 200
-        sp = s_client.get(
-            "/v1/realtime/preview/latest",
-            params={"cameraExternalId": "single-browser-cam"},
-            headers=_preview_headers(s_cam),
-        )
+        # RUNNING confirms process ownership, not that the child has bound its HTTP socket yet.
+        for _ in range(100):
+            sp = s_client.get(
+                "/v1/realtime/preview/latest",
+                params={"cameraExternalId": "single-browser-cam"},
+                headers=_preview_headers(s_cam),
+            )
+            if sp.status_code != 503:
+                break
+            await asyncio.sleep(0.02)
         assert sp.status_code == 200
         assert sp.headers.get("x-smartsite-worker-generation") == s_gen
         assert s_driver is not None
@@ -1557,8 +1566,10 @@ async def test_stop_before_start_durable_tombstone_restart_and_bounded_capacity(
     )
     bad_dir = prof_bad.state_directory / "browser-workers"
     bad_dir.mkdir(parents=True, exist_ok=True)
+    bad_dir.chmod(0o700)
     bad_store = bad_dir / "stopped-tombstones.json"
     bad_store.write_text("{corrupt", encoding="utf-8")
+    bad_store.chmod(0o600)
     with pytest.raises(ValueError):
         mod.BrowserWorkerHostManager(profile=prof_bad, host=host_bad, environ=e_bad)
     assert bad_store.exists()

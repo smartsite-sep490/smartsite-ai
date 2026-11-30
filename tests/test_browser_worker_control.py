@@ -458,7 +458,7 @@ async def test_mocked_child_lifecycle_idempotency_conflict_and_capacity(tmp_path
 
     site_id = str(doc["siteId"])
     cam1, cam2 = str(uuid4()), str(uuid4())
-    gen1, gen2, gen_unknown = str(uuid4()), str(uuid4()), str(uuid4())
+    gen1, gen2, gen_other, gen_unknown = str(uuid4()), str(uuid4()), str(uuid4()), str(uuid4())
     r_sec, g_sec = "R" * 43, "G" * 43
     body1 = _payload(
         site_id=site_id,
@@ -507,16 +507,23 @@ async def test_mocked_child_lifecycle_idempotency_conflict_and_capacity(tmp_path
             assert r2.status_code == 409
 
             stop_other = await client.post(
-                f"/v1/browser-workers/{site_id}/{cam1}/{gen2}/stop",
+                f"/v1/browser-workers/{site_id}/{cam1}/{gen_other}/stop",
                 headers=_auth_headers(cam1),
                 json={},
             )
             assert stop_other.status_code == 200
-            assert stop_other.json() == {"state": "STOPPED", "generationId": gen2}
+            assert stop_other.json() == {"state": "STOPPED", "generationId": gen_other}
             assert (await client.get(base1 + "/status", headers=_auth_headers(cam1))).json() == {
                 "state": "RUNNING",
                 "generationId": gen1,
             }
+            late_other = await client.post(
+                f"/v1/browser-workers/{site_id}/{cam1}/{gen_other}/start",
+                headers=_auth_headers(cam1),
+                json=_payload(site_id=site_id, camera_id=cam1, generation_id=gen_other),
+            )
+            assert late_other.status_code == 409
+            assert len(children) == 1
 
             r_cap = await client.post(
                 f"/v1/browser-workers/{site_id}/{cam2}/{gen2}/start",
@@ -1005,14 +1012,27 @@ async def test_real_synthetic_subprocess_lifecycle_preview_proxy_and_restart_cle
             ).json() == {"state": "STOPPED", "generationId": never_started_gen}
             assert stale_owner.exists()
 
-            # Another camera can ONLY use ports[1] (never reusing marked ports[0]); 3rd hits 503
+            # Stopped gen2 tombstone survives restart; cam2 must use a fresh generation on ports[1]
+            assert (
+                await c2.post(
+                    f"/v1/browser-workers/{site_id}/{cam2}/{gen2}/start",
+                    headers=_auth_headers(cam2),
+                    json=_payload(
+                        site_id=site_id,
+                        camera_id=cam2,
+                        generation_id=gen2,
+                        camera_external_id="browser-restarted-cam2",
+                    ),
+                )
+            ).status_code == 409
+            gen2_restarted = str(uuid4())
             start_cam2 = await c2.post(
-                f"/v1/browser-workers/{site_id}/{cam2}/{gen2}/start",
+                f"/v1/browser-workers/{site_id}/{cam2}/{gen2_restarted}/start",
                 headers=_auth_headers(cam2),
                 json=_payload(
                     site_id=site_id,
                     camera_id=cam2,
-                    generation_id=gen2,
+                    generation_id=gen2_restarted,
                     camera_external_id="browser-restarted-cam2",
                 ),
             )
@@ -1119,3 +1139,407 @@ async def test_run_camera_runtime_passes_browser_worker_generation_to_preview(
     assert captured["kwargs"] == {
         "worker_generation_ids": {camera["cameraExternalId"]: generation["workerGenerationId"]}
     }
+
+
+@pytest.mark.anyio
+async def test_stop_before_start_durable_tombstone_restart_and_bounded_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _mod()
+    op = _op()
+    assert mod.MAX_STOPPED_TOMBSTONES == 256
+    assert mod.STOPPED_TOMBSTONE_TTL.total_seconds() == 300
+
+    # 1) stop-before-start persists tombstone before replying STOPPED and blocks same & restarted
+    clock_now = [datetime(2026, 11, 30, 12, 0, 0, 123456, tzinfo=UTC)]
+    p1, d1, e1 = _configure(tmp_path / "race", browser_ports=[62041])
+    prof1 = op.load_operator_profile(p1)
+    host1 = mod.HostManifest.model_validate_json(prof1.host_manifest.read_text(encoding="utf-8"))
+    spawns = 0
+
+    async def counting_launcher(*_args, **_kwargs):
+        nonlocal spawns
+        spawns += 1
+        return _StubProcess()
+
+    mgr1 = mod.BrowserWorkerHostManager(
+        profile=prof1,
+        host=host1,
+        environ=e1,
+        launcher=counting_launcher,
+        clock=lambda: clock_now[0],
+        stop_timeout_seconds=0.1,
+        kill_timeout_seconds=0.1,
+    )
+    api1 = FastAPI()
+    api1.include_router(mod.browser_worker_router(mgr1, mod.SecretStr(CONTROL_TOKEN)))
+    site1 = str(d1["siteId"])
+    cam1 = str(uuid4())
+    gen_race = str(uuid4())
+    r_sec, g_sec = "Q" * 43, "W" * 43
+
+    tombstones_path = prof1.state_directory / "browser-workers" / "stopped-tombstones.json"
+    cam1_dir = prof1.state_directory / "browser-workers" / cam1
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api1), base_url="http://host"
+        ) as c1:
+            stop_resp = await c1.post(
+                f"/v1/browser-workers/{site1}/{cam1}/{gen_race}/stop",
+                headers=_auth_headers(cam1),
+                json={},
+            )
+            assert stop_resp.status_code == 200
+            assert stop_resp.json() == {"state": "STOPPED", "generationId": gen_race}
+            assert stop_resp.headers["cache-control"] == "no-store"
+
+            assert tombstones_path.exists()
+            raw_store = tombstones_path.read_text(encoding="utf-8")
+            _assert_no_secrets(raw_store, reader_secret=r_sec, gen_secret=g_sec)
+            store_doc = json.loads(raw_store)
+            assert store_doc["schemaVersion"] == "1.0.0"
+            entry = store_doc["tombstones"][gen_race]
+            assert entry["cameraId"] == cam1
+            assert entry["generationId"] == gen_race
+            retain_dt = datetime.fromisoformat(f"{entry['retainUntil'][:-1]}+00:00")
+            assert retain_dt >= clock_now[0] + timedelta(minutes=5)
+
+            late_start = await c1.post(
+                f"/v1/browser-workers/{site1}/{cam1}/{gen_race}/start",
+                headers=_auth_headers(cam1),
+                json=_payload(
+                    site_id=site1,
+                    camera_id=cam1,
+                    generation_id=gen_race,
+                    reader_secret=r_sec,
+                    gen_secret=g_sec,
+                    expires_at=clock_now[0] + timedelta(seconds=120),
+                ),
+            )
+            assert late_start.status_code == 409
+            assert late_start.headers["cache-control"] == "no-store"
+            _assert_no_secrets(late_start.text, reader_secret=r_sec, gen_secret=g_sec)
+            assert spawns == 0
+            assert not (list(cam1_dir.glob("*.json")) if cam1_dir.exists() else [])
+    finally:
+        await mgr1.close()
+
+    # Restart host on the same stateDirectory with an orphan temp file alongside tombstones
+    clock_now[0] = clock_now[0] + timedelta(seconds=60)
+    workers_root = prof1.state_directory / "browser-workers"
+    orphan_tmp = workers_root / ".stopped-tombstones.json.9999.0123456789ab.tmp"
+    orphan_tmp.write_text("{partial", encoding="utf-8")
+    mgr2 = mod.BrowserWorkerHostManager(
+        profile=prof1,
+        host=host1,
+        environ=e1,
+        launcher=counting_launcher,
+        clock=lambda: clock_now[0],
+        stop_timeout_seconds=0.1,
+        kill_timeout_seconds=0.1,
+    )
+    api2 = FastAPI()
+    api2.include_router(mod.browser_worker_router(mgr2, mod.SecretStr(CONTROL_TOKEN)))
+    try:
+        assert not orphan_tmp.exists()
+        assert tombstones_path.exists()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api2), base_url="http://host"
+        ) as c2:
+            late_after_restart = await c2.post(
+                f"/v1/browser-workers/{site1}/{cam1}/{gen_race}/start",
+                headers=_auth_headers(cam1),
+                json=_payload(
+                    site_id=site1,
+                    camera_id=cam1,
+                    generation_id=gen_race,
+                    reader_secret=r_sec,
+                    gen_secret=g_sec,
+                    expires_at=clock_now[0] + timedelta(seconds=120),
+                ),
+            )
+            assert late_after_restart.status_code == 409
+            assert spawns == 0
+            assert not (list(cam1_dir.glob("*.json")) if cam1_dir.exists() else [])
+            st_resp = await c2.get(
+                f"/v1/browser-workers/{site1}/{cam1}/{gen_race}/status",
+                headers=_auth_headers(cam1),
+            )
+            assert st_resp.status_code == 200
+            assert st_resp.json() == {"state": "STOPPED", "generationId": gen_race}
+    finally:
+        await mgr2.close()
+
+    # 2) Concurrent stop while start awaits expired replacement never spawns stopped generation
+    gate = asyncio.Event()
+    terminating = asyncio.Event()
+
+    class _GatedProcess(_StubProcess):
+        def terminate(self) -> None:
+            self.terminated += 1
+            terminating.set()
+
+        async def wait(self) -> int:
+            await gate.wait()
+            if self.returncode is None:
+                self.returncode = 0
+            return self.returncode
+
+    race_clock = [datetime(2026, 11, 30, 13, 0, 0, tzinfo=UTC)]
+    p_conc, d_conc, e_conc = _configure(tmp_path / "conc", browser_ports=[62041])
+    prof_conc = op.load_operator_profile(p_conc)
+    host_conc = mod.HostManifest.model_validate_json(
+        prof_conc.host_manifest.read_text(encoding="utf-8")
+    )
+    conc_launches: list[str] = []
+
+    async def launch_conc(*_args, **_kwargs):
+        cmd = list(_args)
+        gen_file = cmd[cmd.index("--generation-credential-file") + 1]
+        conc_launches.append(Path(gen_file).name)
+        if len(conc_launches) == 1:
+            return _GatedProcess()
+        return _StubProcess()
+
+    mgr_conc = mod.BrowserWorkerHostManager(
+        profile=prof_conc,
+        host=host_conc,
+        environ=e_conc,
+        launcher=launch_conc,
+        clock=lambda: race_clock[0],
+        stop_timeout_seconds=1.0,
+        kill_timeout_seconds=0.2,
+    )
+    api_conc = FastAPI()
+    api_conc.include_router(mod.browser_worker_router(mgr_conc, mod.SecretStr(CONTROL_TOKEN)))
+    site_c = str(d_conc["siteId"])
+    cam_c = str(uuid4())
+    gen_old, gen_interleaved = str(uuid4()), str(uuid4())
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api_conc), base_url="http://host"
+        ) as cc:
+            assert (
+                await cc.post(
+                    f"/v1/browser-workers/{site_c}/{cam_c}/{gen_old}/start",
+                    headers=_auth_headers(cam_c),
+                    json=_payload(
+                        site_id=site_c,
+                        camera_id=cam_c,
+                        generation_id=gen_old,
+                        expires_at=race_clock[0] + timedelta(seconds=30),
+                    ),
+                )
+            ).status_code == 200
+            race_clock[0] = race_clock[0] + timedelta(seconds=31)
+            start_task = asyncio.create_task(
+                cc.post(
+                    f"/v1/browser-workers/{site_c}/{cam_c}/{gen_interleaved}/start",
+                    headers=_auth_headers(cam_c),
+                    json=_payload(
+                        site_id=site_c,
+                        camera_id=cam_c,
+                        generation_id=gen_interleaved,
+                        expires_at=race_clock[0] + timedelta(seconds=120),
+                    ),
+                )
+            )
+            await terminating.wait()
+            stop_int = await cc.post(
+                f"/v1/browser-workers/{site_c}/{cam_c}/{gen_interleaved}/stop",
+                headers=_auth_headers(cam_c),
+                json={},
+            )
+            assert stop_int.status_code == 200
+            assert stop_int.json() == {"state": "STOPPED", "generationId": gen_interleaved}
+            gate.set()
+            interleaved_resp = await start_task
+            assert interleaved_resp.status_code == 409
+            assert len(conc_launches) == 1
+    finally:
+        gate.set()
+        await mgr_conc.close()
+
+    # 3) Bounded tombstone map (max 256, patched to 3) retains 5min and fails closed 503 when full
+    monkeypatch.setattr(mod, "MAX_STOPPED_TOMBSTONES", 3)
+    t0 = datetime(2026, 11, 30, 14, 0, 0, tzinfo=UTC)
+    cap_clock = [t0]
+    p_cap, d_cap, e_cap = _configure(tmp_path / "cap", browser_ports=[62041])
+    prof_cap = op.load_operator_profile(p_cap)
+    host_cap = mod.HostManifest.model_validate_json(
+        prof_cap.host_manifest.read_text(encoding="utf-8")
+    )
+    cap_spawns = 0
+
+    async def cap_launcher(*_args, **_kwargs):
+        nonlocal cap_spawns
+        cap_spawns += 1
+        return _StubProcess()
+
+    mgr_cap = mod.BrowserWorkerHostManager(
+        profile=prof_cap,
+        host=host_cap,
+        environ=e_cap,
+        launcher=cap_launcher,
+        clock=lambda: cap_clock[0],
+        stop_timeout_seconds=0.1,
+        kill_timeout_seconds=0.1,
+    )
+    api_cap = FastAPI()
+    api_cap.include_router(mod.browser_worker_router(mgr_cap, mod.SecretStr(CONTROL_TOKEN)))
+    site_cap = str(d_cap["siteId"])
+    cam_cap = str(uuid4())
+    g1, g2, g3, g4 = str(uuid4()), str(uuid4()), str(uuid4()), str(uuid4())
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api_cap), base_url="http://host"
+        ) as c_cap:
+            for gid in (g1, g2, g3):
+                r = await c_cap.post(
+                    f"/v1/browser-workers/{site_cap}/{cam_cap}/{gid}/stop",
+                    headers=_auth_headers(cam_cap),
+                    json={},
+                )
+                assert r.status_code == 200
+                assert r.json() == {"state": "STOPPED", "generationId": gid}
+
+            # Repeating stop for already tombstoned generation succeeds idempotently at capacity
+            assert (
+                await c_cap.post(
+                    f"/v1/browser-workers/{site_cap}/{cam_cap}/{g1}/stop",
+                    headers=_auth_headers(cam_cap),
+                    json={},
+                )
+            ).status_code == 200
+
+            cap_clock[0] = t0 + timedelta(minutes=4, seconds=59)
+            r_full = await c_cap.post(
+                f"/v1/browser-workers/{site_cap}/{cam_cap}/{g4}/stop",
+                headers=_auth_headers(cam_cap),
+                json={},
+            )
+            assert r_full.status_code == 503
+            assert r_full.headers["cache-control"] == "no-store"
+
+            # Unexpired g1 tombstone was NOT evicted
+            assert (
+                await c_cap.post(
+                    f"/v1/browser-workers/{site_cap}/{cam_cap}/{g1}/start",
+                    headers=_auth_headers(cam_cap),
+                    json=_payload(
+                        site_id=site_cap,
+                        camera_id=cam_cap,
+                        generation_id=g1,
+                        expires_at=cap_clock[0] + timedelta(seconds=60),
+                    ),
+                )
+            ).status_code == 409
+            assert cap_spawns == 0
+
+            # Past 5-minute retention window, expired entries prune and g4 succeeds
+            cap_clock[0] = t0 + timedelta(minutes=5, seconds=1)
+            assert (
+                await c_cap.post(
+                    f"/v1/browser-workers/{site_cap}/{cam_cap}/{g4}/stop",
+                    headers=_auth_headers(cam_cap),
+                    json={},
+                )
+            ).status_code == 200
+            assert (
+                await c_cap.post(
+                    f"/v1/browser-workers/{site_cap}/{cam_cap}/{g4}/start",
+                    headers=_auth_headers(cam_cap),
+                    json=_payload(
+                        site_id=site_cap,
+                        camera_id=cam_cap,
+                        generation_id=g4,
+                        expires_at=cap_clock[0] + timedelta(seconds=60),
+                    ),
+                )
+            ).status_code == 409
+            assert cap_spawns == 0
+    finally:
+        await mgr_cap.close()
+
+    # 4) Stopping an active child when bounded tombstone store is full fails closed 503
+    act_clock = [datetime(2026, 11, 30, 15, 0, 0, tzinfo=UTC)]
+    p_act, d_act, e_act = _configure(tmp_path / "act-full", browser_ports=[62041])
+    prof_act = op.load_operator_profile(p_act)
+    host_act = mod.HostManifest.model_validate_json(
+        prof_act.host_manifest.read_text(encoding="utf-8")
+    )
+
+    async def act_launcher(*_args, **_kwargs):
+        return _StubProcess()
+
+    mgr_act = mod.BrowserWorkerHostManager(
+        profile=prof_act,
+        host=host_act,
+        environ=e_act,
+        launcher=act_launcher,
+        clock=lambda: act_clock[0],
+        stop_timeout_seconds=0.1,
+        kill_timeout_seconds=0.1,
+    )
+    api_act = FastAPI()
+    api_act.include_router(mod.browser_worker_router(mgr_act, mod.SecretStr(CONTROL_TOKEN)))
+    site_act = str(d_act["siteId"])
+    cam_act = str(uuid4())
+    g_active = str(uuid4())
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api_act), base_url="http://host"
+        ) as c_act:
+            assert (
+                await c_act.post(
+                    f"/v1/browser-workers/{site_act}/{cam_act}/{g_active}/start",
+                    headers=_auth_headers(cam_act),
+                    json=_payload(
+                        site_id=site_act,
+                        camera_id=cam_act,
+                        generation_id=g_active,
+                        expires_at=act_clock[0] + timedelta(seconds=120),
+                    ),
+                )
+            ).status_code == 200
+            for _ in range(3):
+                gid = str(uuid4())
+                assert (
+                    await c_act.post(
+                        f"/v1/browser-workers/{site_act}/{cam_act}/{gid}/stop",
+                        headers=_auth_headers(cam_act),
+                        json={},
+                    )
+                ).status_code == 200
+            stop_active = await c_act.post(
+                f"/v1/browser-workers/{site_act}/{cam_act}/{g_active}/stop",
+                headers=_auth_headers(cam_act),
+                json={},
+            )
+            assert stop_active.status_code == 503
+            act_cam_dir = prof_act.state_directory / "browser-workers" / cam_act
+            assert not (act_cam_dir / f"{g_active}-generation.json").exists()
+            assert (act_cam_dir / f"{g_active}-owner.json").exists()
+            assert (
+                await c_act.get(
+                    f"/v1/browser-workers/{site_act}/{cam_act}/{g_active}/status",
+                    headers=_auth_headers(cam_act),
+                )
+            ).status_code == 503
+    finally:
+        with pytest.raises(mod.BrowserWorkerError):
+            await mgr_act.close()
+
+    # 5) Corrupt tombstone store fails closed on startup without deleting the file
+    p_bad, _, e_bad = _configure(tmp_path / "corrupt", browser_ports=[62041])
+    prof_bad = op.load_operator_profile(p_bad)
+    host_bad = mod.HostManifest.model_validate_json(
+        prof_bad.host_manifest.read_text(encoding="utf-8")
+    )
+    bad_dir = prof_bad.state_directory / "browser-workers"
+    bad_dir.mkdir(parents=True, exist_ok=True)
+    bad_store = bad_dir / "stopped-tombstones.json"
+    bad_store.write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(ValueError):
+        mod.BrowserWorkerHostManager(profile=prof_bad, host=host_bad, environ=e_bad)
+    assert bad_store.exists()

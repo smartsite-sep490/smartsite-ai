@@ -1155,3 +1155,11 @@ service account (including Windows ACLs). Generated profile documents contain no
 service token; existing source registries remain encrypted and credentials stay at
 the existing server-only process boundary. This source change does not deploy a
 host, qualify GPU/model throughput, or prove live camera/product acceptance.
+
+A tracked browser manifest may also opt into `assignedConfiguration: true`.
+The runtime still requires a private browser-reader handoff and a current worker
+generation for the exact Camera/Site, with the generation stream session matching
+the browser capture lease. Missing or mismatched leases fail before configuration
+requests, model loading or capture. This permits the scoped client path; it does
+not create a host assignment or start a worker automatically. Backend support for
+the corresponding browser assignment authority must be installed before using it.

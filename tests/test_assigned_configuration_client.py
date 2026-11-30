@@ -72,7 +72,18 @@ def test_assignment_requires_policy_client_and_current_validated_generation():
 
 
 @pytest.mark.anyio
-async def test_manifest_preflight_binds_assigned_policy_without_model_or_source(tmp_path):
+@pytest.mark.parametrize(
+    "browser,lease",
+    [
+        (False, None),
+        (True, "00000000-0000-4000-8000-000000000032"),
+        (True, None),
+        (True, "00000000-0000-4000-8000-000000000099"),
+    ],
+)
+async def test_manifest_preflight_binds_assigned_policy_without_model_or_source(
+    tmp_path, browser, lease
+):
     from test_tracked_runtime_selection import document
 
     from smartsite_ai.runtime.assembly import close_configuration_clients, preflight_manifest
@@ -80,6 +91,8 @@ async def test_manifest_preflight_binds_assigned_policy_without_model_or_source(
 
     value, bundle = document(tmp_path)
     value["cameras"][0]["assignedConfiguration"] = True
+    if browser:
+        value["cameras"][0]["source"] = {"kind": "browser"}
     calls = []
 
     def respond(request):
@@ -104,8 +117,14 @@ async def test_manifest_preflight_binds_assigned_policy_without_model_or_source(
         bind_manifest(parse_manifest(value), {}),
         configuration_client_factory=client,
         policy_v2_client_factory=client,
+        browser_capture_lease=UUID(lease) if lease else None,
     )
     try:
+        if browser and lease != "00000000-0000-4000-8000-000000000032":
+            assert failed is not None
+            assert not plans
+            assert not calls
+            return
         assert failed is None
         assert len(plans) == len(calls) == 1
     finally:

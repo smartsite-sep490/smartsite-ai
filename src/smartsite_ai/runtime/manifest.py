@@ -135,10 +135,8 @@ class CameraManifestEntry(_StrictModel):
 
     @model_validator(mode="after")
     def require_absolute_runtime_paths(self) -> CameraManifestEntry:
-        if self.assigned_configuration and (
-            self.tracked_v17 is None or self.source.kind == "browser"
-        ):
-            raise ValueError("Assigned configuration requires a physical tracked camera")
+        if self.assigned_configuration and self.tracked_v17 is None:
+            raise ValueError("Assigned configuration requires a tracked camera")
         if isinstance(self.source, BrowserCameraSource) and self.tracked_v17 is None:
             raise ValueError("camera runtime manifest is invalid")
         if self.private_evidence_upload and (

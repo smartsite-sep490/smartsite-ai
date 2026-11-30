@@ -981,8 +981,10 @@ async def test_real_synthetic_subprocess_lifecycle_preview_proxy_and_restart_cle
     # unresolved owner blocks start/port reuse and answers 503 UNCONFIRMED on stop/status.
     stale_dir = Path(str(doc["stateDirectory"])) / "browser-workers" / cam1
     stale_dir.mkdir(parents=True, exist_ok=True)
+    stale_dir.chmod(0o700)
     stale_secret = stale_dir / f"{gen3}-generation.json"
     stale_secret.write_text('{"workerGenerationId":"' + gen3 + '"}', encoding="utf-8")
+    stale_secret.chmod(0o600)
     stale_owner = stale_dir / f"{gen3}-owner.json"
     stale_owner.write_text(
         json.dumps(
@@ -995,6 +997,7 @@ async def test_real_synthetic_subprocess_lifecycle_preview_proxy_and_restart_cle
         ),
         encoding="utf-8",
     )
+    stale_owner.chmod(0o600)
     app_restarted, owners_restarted = op.build_operator_app(profile_path, env)
     try:
         assert not stale_secret.exists()

@@ -786,6 +786,17 @@ class BrowserWorkerHostManager:
             for marker in self._unresolved_by_gen.values()
         )
 
+    def has_active_or_unresolved_camera(
+        self, camera_id: str, camera_external_id: str | None = None
+    ) -> bool:
+        if camera_id in self._slots or camera_id in self._unresolved_by_camera:
+            return True
+        if camera_external_id is not None:
+            return any(
+                slot.camera_external_id == camera_external_id for slot in self._slots.values()
+            )
+        return False
+
     def _derive_manifest_bytes(
         self,
         *,
@@ -1138,6 +1149,8 @@ class BrowserWorkerHostManager:
 
         added_attribution = False
         prior_sites = dict(self._camera_sites)
+        launch_attempted = False
+        confirmed_exited = False
         try:
             if camera_id not in self._camera_sites:
                 next_sites = {**self._camera_sites, camera_id: site_id}
@@ -1166,16 +1179,34 @@ class BrowserWorkerHostManager:
                 "--preview-port",
                 str(available_port),
             )
+            launch_attempted = True
             proc = await self._launcher(*cmd, env=self._child_env, cwd=self._working_dir)
             if proc.returncode is not None:
+                confirmed_exited = True
                 raise RuntimeError("Browser worker exited on startup")
-        except Exception:
-            _unlink_files((owner_file, *secret_files))
-            if added_attribution:
-                self._camera_sites = prior_sites
-                with suppress(BrowserWorkerError):
-                    self._persist_camera_attributions_locked(prior_sites)
-            raise BrowserWorkerError(500, "BROWSER_WORKER_START_FAILED") from None
+        except BaseException as exc:
+            if launch_attempted and not confirmed_exited:
+                # A cancelled or throwing launcher may leave an unknown child process alive:
+                # scrub plaintext secrets while retaining the durable owner marker and RAM fence.
+                _unlink_files(secret_files)
+                marker = _UnresolvedOwnerMarker(
+                    siteId=site_id,
+                    cameraId=camera_id,
+                    generationId=generation_id,
+                    previewPort=available_port,
+                )
+                self._unresolved_by_gen[generation_id] = marker
+                self._unresolved_by_camera.setdefault(camera_id, []).append(marker)
+                self._unresolved_ports.add(available_port)
+            else:
+                _unlink_files((owner_file, *secret_files))
+                if added_attribution:
+                    self._camera_sites = prior_sites
+                    with suppress(BrowserWorkerError):
+                        self._persist_camera_attributions_locked(prior_sites)
+            if isinstance(exc, Exception):
+                raise BrowserWorkerError(500, "BROWSER_WORKER_START_FAILED") from None
+            raise
 
         slot = _BrowserWorkerSlot(
             site_id=site_id,
@@ -1236,6 +1267,19 @@ class BrowserWorkerHostManager:
             self._assert_site_attribution_locked(site_id, camera_id, generation_id)
             if generation_id in self._unresolved_by_gen:
                 raise BrowserWorkerError(503, "BROWSER_WORKER_UNCONFIRMED")
+            if any(
+                s.generation_id == generation_id
+                and (s.camera_id != camera_id or s.site_id != site_id)
+                for s in self._slots.values()
+            ):
+                raise BrowserWorkerError(409, "BROWSER_WORKER_CONFLICT")
+            tombstone = self._stopped_tombstones.get(generation_id)
+            if (
+                tombstone is not None
+                and tombstone.retain_until_dt > self._clock()
+                and (tombstone.camera_id != camera_id or tombstone.site_id != site_id)
+            ):
+                raise BrowserWorkerError(409, "BROWSER_WORKER_CONFLICT")
             slot = self._slots.get(camera_id)
             if slot is None or slot.generation_id != generation_id:
                 return BrowserWorkerStateReply(state="STOPPED", generationId=generation_id)

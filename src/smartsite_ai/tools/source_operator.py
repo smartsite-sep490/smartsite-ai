@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import re
+import secrets
 import signal
 import sys
 from collections.abc import Mapping
@@ -19,7 +20,8 @@ from uuid import UUID, uuid4
 
 import httpx
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 from smartsite_ai.browser_worker_control import (
@@ -363,14 +365,70 @@ def build_operator_app(
         from collections.abc import AsyncIterator
         from contextlib import asynccontextmanager
 
+        physical_site = str(profile.site_id).lower()
+        physical_camera = str(profile.camera_id).lower()
+        physical_external = profile.camera_external_id
+
+        def _has_physical_binding_conflict(
+            site_id: str, camera_id: str, camera_external_id: str
+        ) -> bool:
+            if camera_external_id == physical_external and (
+                camera_id != physical_camera or site_id != physical_site
+            ):
+                return True
+            return camera_id == physical_camera and (
+                camera_external_id != physical_external or site_id != physical_site
+            )
+
         browser_workers = BrowserWorkerHostManager(
             profile=profile,
             host=host,
             environ=environ,
             has_active_physical_camera=lambda cid: (
-                driver.current_source is not None and cid == str(profile.camera_id)
+                cid == physical_camera
+                and (
+                    driver.current_source is not None
+                    or driver.process is not None
+                    or driver._reconciliation_required
+                )
             ),
+            has_physical_binding_conflict=_has_physical_binding_conflict,
         )
+        if browser_workers.has_camera_site_conflict(
+            physical_site, physical_camera, physical_external
+        ):
+            raise ValueError("Conflicting physical and browser worker Site attribution")
+        expected_control = ("Bearer " + control_token.get_secret_value()).encode("ascii")
+        control_prefix = f"/v1/source-control/{physical_site}/{physical_external}/"
+        physical_post_ops = frozenset(
+            {"probe", "prepare", "commit", "resume-status", "prepare-resume", "commit-resume"}
+        )
+
+        @app.middleware("http")
+        async def _reject_active_browser_worker_for_physical(
+            request: Request, call_next
+        ) -> Response:
+            if request.method == "POST" and request.url.path.startswith(control_prefix):
+                operation = request.url.path[len(control_prefix) :]
+                if operation in physical_post_ops:
+                    auth = request.headers.getlist("authorization")
+                    if (
+                        len(auth) == 1
+                        and secrets.compare_digest(auth[0].encode("utf-8"), expected_control)
+                        and browser_workers.has_active_or_unresolved_camera(
+                            physical_camera, physical_external
+                        )
+                    ):
+                        return JSONResponse(
+                            {"code": "CAMERA_BINDING_CONFLICT"},
+                            status_code=409,
+                            headers={
+                                "Cache-Control": "no-store",
+                                "X-Content-Type-Options": "nosniff",
+                            },
+                        )
+            return await call_next(request)
+
         app.include_router(
             browser_worker_router(
                 browser_workers,

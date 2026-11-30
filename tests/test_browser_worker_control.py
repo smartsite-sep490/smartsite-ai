@@ -731,7 +731,17 @@ async def test_watchdog_stops_expired_child_and_blocks_uncertain_stop(tmp_path: 
             assert r500.status_code == 500
             assert r500.headers["cache-control"] == "no-store"
             _assert_no_secrets(r500.text, reader_secret="R" * 43, gen_secret="G" * 43)
-            assert not list((prof3.state_directory / "browser-workers").glob("*/*.json"))
+            bw3_root = prof3.state_directory / "browser-workers"
+            for secret_glob in ("*/*-generation.json", "*/*-reader.json", "*/*-manifest.json"):
+                assert not list(bw3_root.glob(secret_glob))
+            assert (bw3_root / cam_a / f"{gen_a}-owner.json").exists()
+            stop_boom = await c.post(
+                f"/v1/browser-workers/{site3}/{cam_a}/{gen_a}/stop",
+                headers=_auth_headers(cam_a),
+                json={},
+            )
+            assert stop_boom.status_code == 503
+            assert stop_boom.json() == {"code": "BROWSER_WORKER_UNCONFIRMED"}
     finally:
         await mgr3.close()
 
@@ -1810,3 +1820,305 @@ async def test_global_site_scope_browser_workers_two_sites_and_attribution(
             == 404
         )
         assert not (Path(str(ex_doc["stateDirectory"])) / "browser-workers" / f_cam).exists()
+
+
+@pytest.mark.anyio
+async def test_cancelled_or_raising_launcher_erects_ram_fence(tmp_path: Path) -> None:
+    mod = _mod()
+    op = _op()
+    ports = _free_ports(2)
+    profile_path, doc, env = _configure(tmp_path / "cancel", browser_ports=ports)
+    profile = op.load_operator_profile(profile_path)
+    host = mod.HostManifest.model_validate_json(profile.host_manifest.read_text(encoding="utf-8"))
+    workers_dir = Path(str(doc["stateDirectory"])) / "browser-workers"
+    site_id = str(doc["siteId"])
+    cam1, cam2, cam3 = str(uuid4()), str(uuid4()), str(uuid4())
+    gen1, gen1_retry, gen2, gen3 = str(uuid4()), str(uuid4()), str(uuid4()), str(uuid4())
+
+    launch_entered = asyncio.Event()
+    release_launch = asyncio.Event()
+    launched_ports: list[int] = []
+    mode = "hang_then_cancel"
+    stub_children: list[_StubProcess] = []
+
+    async def launcher(*_args, **_kwargs) -> _StubProcess:
+        cmd = list(_args)
+        port = int(cmd[cmd.index("--preview-port") + 1])
+        launched_ports.append(port)
+        if mode == "hang_then_cancel":
+            launch_entered.set()
+            await release_launch.wait()
+            proc = _StubProcess()
+            stub_children.append(proc)
+            return proc
+        if mode == "raise_unknown":
+            raise RuntimeError("ambiguous remote spawn failure")
+        proc = _StubProcess()
+        stub_children.append(proc)
+        return proc
+
+    manager = mod.BrowserWorkerHostManager(
+        profile=profile,
+        host=host,
+        environ=env,
+        launcher=launcher,
+        stop_timeout_seconds=0.1,
+        kill_timeout_seconds=0.1,
+    )
+    api = FastAPI()
+    api.include_router(mod.browser_worker_router(manager, mod.SecretStr(CONTROL_TOKEN)))
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api), base_url="http://host"
+        ) as client:
+            start_task = asyncio.create_task(
+                client.post(
+                    f"/v1/browser-workers/{site_id}/{cam1}/{gen1}/start",
+                    headers=_auth_headers(cam1),
+                    json=_payload(site_id=site_id, camera_id=cam1, generation_id=gen1),
+                )
+            )
+            await asyncio.wait_for(launch_entered.wait(), timeout=2.0)
+            start_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await start_task
+
+            # Durable owner marker stays on disk while secret artifacts are scrubbed.
+            assert (workers_dir / cam1 / f"{gen1}-owner.json").exists()
+            assert not (workers_dir / cam1 / f"{gen1}-generation.json").exists()
+            assert not (workers_dir / cam1 / f"{gen1}-reader.json").exists()
+            assert not (workers_dir / cam1 / f"{gen1}-manifest.json").exists()
+
+            # Stop and status must fail closed with 503 UNCONFIRMED, never 200 STOPPED.
+            stop_reply = await client.post(
+                f"/v1/browser-workers/{site_id}/{cam1}/{gen1}/stop",
+                headers=_auth_headers(cam1),
+                json={},
+            )
+            assert stop_reply.status_code == 503
+            assert stop_reply.json() == {"code": "BROWSER_WORKER_UNCONFIRMED"}
+            tombstones_path = workers_dir / "stopped-tombstones.json"
+            assert not tombstones_path.exists()
+
+            status_reply = await client.get(
+                f"/v1/browser-workers/{site_id}/{cam1}/{gen1}/status",
+                headers=_auth_headers(cam1),
+            )
+            assert status_reply.status_code == 503
+            assert status_reply.json() == {"code": "BROWSER_WORKER_UNCONFIRMED"}
+
+            retry_same_cam = await client.post(
+                f"/v1/browser-workers/{site_id}/{cam1}/{gen1_retry}/start",
+                headers=_auth_headers(cam1),
+                json=_payload(site_id=site_id, camera_id=cam1, generation_id=gen1_retry),
+            )
+            assert retry_same_cam.status_code == 503
+            assert retry_same_cam.json() == {"code": "BROWSER_WORKER_UNCONFIRMED"}
+
+            # Other camera can still use ONLY the non-fenced second port; third exceeds capacity.
+            mode = "raise_unknown"
+            r_raise = await client.post(
+                f"/v1/browser-workers/{site_id}/{cam2}/{gen2}/start",
+                headers=_auth_headers(cam2),
+                json=_payload(
+                    site_id=site_id,
+                    camera_id=cam2,
+                    generation_id=gen2,
+                    camera_external_id="browser-cam-2",
+                ),
+            )
+            assert r_raise.status_code == 500
+            assert r_raise.json() == {"code": "BROWSER_WORKER_START_FAILED"}
+            assert launched_ports[-1] == ports[1]
+            assert (workers_dir / cam2 / f"{gen2}-owner.json").exists()
+            assert not (workers_dir / cam2 / f"{gen2}-generation.json").exists()
+            assert (
+                await client.post(
+                    f"/v1/browser-workers/{site_id}/{cam2}/{gen2}/stop",
+                    headers=_auth_headers(cam2),
+                    json={},
+                )
+            ).status_code == 503
+
+            mode = "normal"
+            r_cap = await client.post(
+                f"/v1/browser-workers/{site_id}/{cam3}/{gen3}/start",
+                headers=_auth_headers(cam3),
+                json=_payload(
+                    site_id=site_id,
+                    camera_id=cam3,
+                    generation_id=gen3,
+                    camera_external_id="browser-cam-3",
+                ),
+            )
+            assert r_cap.status_code == 503
+            assert r_cap.json() == {"code": "BROWSER_WORKER_CAPACITY_EXCEEDED"}
+    finally:
+        await manager.close()
+
+    # Restart preserves both unresolved owner markers and keeps port/camera fencing intact.
+    restarted_mgr = mod.BrowserWorkerHostManager(
+        profile=profile,
+        host=host,
+        environ=env,
+        launcher=launcher,
+        stop_timeout_seconds=0.1,
+        kill_timeout_seconds=0.1,
+    )
+    restarted_api = FastAPI()
+    restarted_api.include_router(
+        mod.browser_worker_router(restarted_mgr, mod.SecretStr(CONTROL_TOKEN))
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=restarted_api), base_url="http://host"
+        ) as r_client:
+            assert (
+                await r_client.post(
+                    f"/v1/browser-workers/{site_id}/{cam1}/{gen1}/stop",
+                    headers=_auth_headers(cam1),
+                    json={},
+                )
+            ).status_code == 503
+            assert (
+                await r_client.get(
+                    f"/v1/browser-workers/{site_id}/{cam3}/{gen3}/status",
+                    headers=_auth_headers(cam3),
+                )
+            ).status_code == 200
+            assert (
+                await r_client.post(
+                    f"/v1/browser-workers/{site_id}/{cam3}/{gen3}/start",
+                    headers=_auth_headers(cam3),
+                    json=_payload(
+                        site_id=site_id,
+                        camera_id=cam3,
+                        generation_id=gen3,
+                        camera_external_id="browser-cam-3",
+                    ),
+                )
+            ).status_code == 503
+    finally:
+        await restarted_mgr.close()
+
+    # Immediate confirmed non-zero exit does NOT permanently fence its port.
+    ok_ports = _free_ports(1)
+    ok_path, ok_doc, ok_env = _configure(tmp_path / "exit-fast", browser_ports=ok_ports)
+    ok_profile = op.load_operator_profile(ok_path)
+    ok_host = mod.HostManifest.model_validate_json(
+        ok_profile.host_manifest.read_text(encoding="utf-8")
+    )
+    ok_workers = Path(str(ok_doc["stateDirectory"])) / "browser-workers"
+    ok_site = str(ok_doc["siteId"])
+    fast_cam1, fast_cam2 = str(uuid4()), str(uuid4())
+    fast_gen1, fast_gen2 = str(uuid4()), str(uuid4())
+    attempts = 0
+
+    async def fast_launcher(*_args, **_kwargs) -> _StubProcess:
+        nonlocal attempts
+        attempts += 1
+        return _StubProcess(exit_immediately=1 if attempts == 1 else None)
+
+    fast_mgr = mod.BrowserWorkerHostManager(
+        profile=ok_profile,
+        host=ok_host,
+        environ=ok_env,
+        launcher=fast_launcher,
+        stop_timeout_seconds=0.1,
+        kill_timeout_seconds=0.1,
+    )
+    fast_api = FastAPI()
+    fast_api.include_router(mod.browser_worker_router(fast_mgr, mod.SecretStr(CONTROL_TOKEN)))
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=fast_api), base_url="http://host"
+        ) as fast_client:
+            r_fail = await fast_client.post(
+                f"/v1/browser-workers/{ok_site}/{fast_cam1}/{fast_gen1}/start",
+                headers=_auth_headers(fast_cam1),
+                json=_payload(site_id=ok_site, camera_id=fast_cam1, generation_id=fast_gen1),
+            )
+            assert r_fail.status_code == 500
+            assert not (ok_workers / fast_cam1 / f"{fast_gen1}-owner.json").exists()
+            r_next = await fast_client.post(
+                f"/v1/browser-workers/{ok_site}/{fast_cam2}/{fast_gen2}/start",
+                headers=_auth_headers(fast_cam2),
+                json=_payload(
+                    site_id=ok_site,
+                    camera_id=fast_cam2,
+                    generation_id=fast_gen2,
+                    camera_external_id="browser-cam-2",
+                ),
+            )
+            assert r_next.status_code == 200
+    finally:
+        await fast_mgr.close()
+
+
+@pytest.mark.anyio
+async def test_status_rejects_foreign_camera_or_site_with_active_or_stopped_generation(
+    tmp_path: Path,
+) -> None:
+    mod = _mod()
+    op = _op()
+    ports = _free_ports(2)
+    profile_path, _, env = _configure(
+        tmp_path / "status-cross", scopes=[["*", "*"]], browser_ports=ports
+    )
+    profile = op.load_operator_profile(profile_path)
+    host = mod.HostManifest.model_validate_json(profile.host_manifest.read_text(encoding="utf-8"))
+
+    async def launcher(*_args, **_kwargs) -> _StubProcess:
+        return _StubProcess()
+
+    manager = mod.BrowserWorkerHostManager(
+        profile=profile,
+        host=host,
+        environ=env,
+        launcher=launcher,
+        stop_timeout_seconds=0.1,
+        kill_timeout_seconds=0.1,
+    )
+    api = FastAPI()
+    api.include_router(mod.browser_worker_router(manager, mod.SecretStr(CONTROL_TOKEN)))
+    site_a, site_b = str(uuid4()), str(uuid4())
+    cam1, cam2 = str(uuid4()), str(uuid4())
+    gen1 = str(uuid4())
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api), base_url="http://host"
+        ) as client:
+            assert (
+                await client.post(
+                    f"/v1/browser-workers/{site_a}/{cam1}/{gen1}/start",
+                    headers=_auth_headers(cam1),
+                    json=_payload(site_id=site_a, camera_id=cam1, generation_id=gen1),
+                )
+            ).status_code == 200
+
+            for bad_site, bad_cam in ((site_a, cam2), (site_b, cam2)):
+                wrong = await client.get(
+                    f"/v1/browser-workers/{bad_site}/{bad_cam}/{gen1}/status",
+                    headers=_auth_headers(bad_cam),
+                )
+                assert wrong.status_code == 409
+                assert wrong.json() == {"code": "BROWSER_WORKER_CONFLICT"}
+
+            assert (
+                await client.post(
+                    f"/v1/browser-workers/{site_a}/{cam1}/{gen1}/stop",
+                    headers=_auth_headers(cam1),
+                    json={},
+                )
+            ).status_code == 200
+
+            after_stop = await client.get(
+                f"/v1/browser-workers/{site_a}/{cam2}/{gen1}/status",
+                headers=_auth_headers(cam2),
+            )
+            assert after_stop.status_code == 409
+            assert after_stop.json() == {"code": "BROWSER_WORKER_CONFLICT"}
+    finally:
+        await manager.close()

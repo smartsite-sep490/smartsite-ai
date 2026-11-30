@@ -800,3 +800,145 @@ async def test_global_site_scope_enrolls_two_sites_and_denies_rebind(
             assert not (Path(str(exact_doc["stateDirectory"])) / "enrolled").exists()
     finally:
         await exact_owners.close()
+
+
+@pytest.mark.anyio
+async def test_physical_and_browser_mutual_exclusion_before_allocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_browser_worker_control import FIXTURE_CHILD, _free_ports, _payload
+
+    ports = _free_ports(4)
+    browser_ports, enroll_ports = ports[:2], ports[2:]
+    shared = tmp_path / "mutual"
+    shared.mkdir()
+    path, doc, env = _operator_bundle(
+        shared,
+        host_scopes=[["*", "*"]],
+        profile_overrides={
+            "enrollmentPreviewPorts": enroll_ports,
+            "browserWorkerPreviewPorts": browser_ports,
+        },
+    )
+    bw_mod = __import__("smartsite_ai.browser_worker_control", fromlist=["BROWSER_RUNTIME_TARGET"])
+    monkeypatch.setattr(bw_mod, "BROWSER_RUNTIME_TARGET", (str(FIXTURE_CHILD),))
+
+    op = _op()
+    app, owners = op.build_operator_app(path, env)
+    site_a = str(uuid4())
+    cam_a, cam_b, cam_c = str(uuid4()), str(uuid4()), str(uuid4())
+    gen_a, gen_b, gen_c = str(uuid4()), str(uuid4()), str(uuid4())
+    hdr_auth = {"Authorization": f"Bearer {CONTROL_TOKEN}"}
+    enrolled_root = Path(str(doc["stateDirectory"])) / "enrolled"
+    workers_root = Path(str(doc["stateDirectory"])) / "browser-workers"
+
+    try:
+        with TestClient(app) as client:
+            # 1. Start active browser worker for (site_a, cam_a, "cam-a")
+            assert (
+                client.post(
+                    f"/v1/browser-workers/{site_a}/{cam_a}/{gen_a}/start",
+                    headers={**hdr_auth, "X-SmartSite-Camera-Id": cam_a},
+                    json=_payload(
+                        site_id=site_a,
+                        camera_id=cam_a,
+                        generation_id=gen_a,
+                        camera_external_id="cam-a",
+                    ),
+                ).status_code
+                == 200
+            )
+            # Same-(site, camera, external) physical probe rejects 409 before enrollment
+            phys_while_active = client.post(
+                f"/v1/source-control/{site_a}/cam-a/probe",
+                headers={**hdr_auth, "X-SmartSite-Camera-Id": cam_a},
+                json={"kind": "WEBCAM", "deviceId": "usb0"},
+            )
+            assert phys_while_active.status_code == 409
+            assert phys_while_active.json() == {"code": "CAMERA_BINDING_CONFLICT"}
+            assert not (enrolled_root / cam_a).exists()
+            assert len(owners.drivers) == 1
+
+            # 2. Clean stop lifts conflict; same-(site, camera, external) physical probe succeeds
+            assert (
+                client.post(
+                    f"/v1/browser-workers/{site_a}/{cam_a}/{gen_a}/stop",
+                    headers={**hdr_auth, "X-SmartSite-Camera-Id": cam_a},
+                    json={},
+                ).status_code
+                == 200
+            )
+            assert (
+                client.post(
+                    f"/v1/source-control/{site_a}/cam-a/probe",
+                    headers={**hdr_auth, "X-SmartSite-Camera-Id": cam_a},
+                    json={"kind": "WEBCAM", "deviceId": "usb0"},
+                ).status_code
+                == 200
+            )
+            assert (enrolled_root / cam_a).exists()
+
+            # 3. Unresolved browser marker on cam_b blocks physical probe before allocation
+            marker = bw_mod._UnresolvedOwnerMarker(
+                siteId=site_a,
+                cameraId=cam_b,
+                generationId=gen_b,
+                previewPort=browser_ports[0],
+            )
+            owners.browser_workers._unresolved_by_gen[gen_b] = marker
+            owners.browser_workers._unresolved_by_camera.setdefault(cam_b, []).append(marker)
+            owners.browser_workers._unresolved_ports.add(browser_ports[0])
+            phys_while_unresolved = client.post(
+                f"/v1/source-control/{site_a}/cam-b/probe",
+                headers={**hdr_auth, "X-SmartSite-Camera-Id": cam_b},
+                json={"kind": "WEBCAM", "deviceId": "usb0"},
+            )
+            assert phys_while_unresolved.status_code == 409
+            assert phys_while_unresolved.json() == {"code": "CAMERA_BINDING_CONFLICT"}
+            assert not (enrolled_root / cam_b).exists()
+
+            # 4. Physical driver process!=None or _reconciliation_required=True blocks browser start
+            assert (
+                client.post(
+                    f"/v1/source-control/{site_a}/cam-c/probe",
+                    headers={**hdr_auth, "X-SmartSite-Camera-Id": cam_c},
+                    json={"kind": "WEBCAM", "deviceId": "usb0"},
+                ).status_code
+                == 200
+            )
+            drv = owners.drivers["cam-c"]
+            assert drv.current_source is None
+            drv.process = type("_Proc", (), {"returncode": None})()
+            try:
+                bw_with_proc = client.post(
+                    f"/v1/browser-workers/{site_a}/{cam_c}/{gen_c}/start",
+                    headers={**hdr_auth, "X-SmartSite-Camera-Id": cam_c},
+                    json=_payload(
+                        site_id=site_a,
+                        camera_id=cam_c,
+                        generation_id=gen_c,
+                        camera_external_id="cam-c",
+                    ),
+                )
+                assert bw_with_proc.status_code == 409
+                assert bw_with_proc.json() == {"code": "CAMERA_PHYSICAL_SOURCE_ACTIVE"}
+                assert not (workers_root / cam_c).exists()
+            finally:
+                drv.process = None
+
+            drv._reconciliation_required = True
+            bw_reconcile = client.post(
+                f"/v1/browser-workers/{site_a}/{cam_c}/{gen_c}/start",
+                headers={**hdr_auth, "X-SmartSite-Camera-Id": cam_c},
+                json=_payload(
+                    site_id=site_a,
+                    camera_id=cam_c,
+                    generation_id=gen_c,
+                    camera_external_id="cam-c",
+                ),
+            )
+            assert bw_reconcile.status_code == 409
+            assert bw_reconcile.json() == {"code": "CAMERA_PHYSICAL_SOURCE_ACTIVE"}
+            assert not (workers_root / cam_c).exists()
+    finally:
+        await owners.close()

@@ -151,7 +151,12 @@ class SiteSourceOperators:
 
     def _has_active_physical_camera(self, camera_id: str) -> bool:
         return any(
-            self.identities.get(external) == camera_id and driver.current_source is not None
+            self.identities.get(external) == camera_id
+            and (
+                driver.current_source is not None
+                or driver.process is not None
+                or driver._reconciliation_required
+            )
             for external, driver in self.drivers.items()
         )
 
@@ -182,8 +187,9 @@ class SiteSourceOperators:
             return
         if camera in self.identities.values():
             raise ValueError("Camera UUID already bound")
-        if self.browser_workers is not None and self.browser_workers.has_camera_site_conflict(
-            target_site, camera, external
+        if self.browser_workers is not None and (
+            self.browser_workers.has_camera_site_conflict(target_site, camera, external)
+            or self.browser_workers.has_active_or_unresolved_camera(camera, external)
         ):
             raise ValueError("Camera binding conflicts with browser worker attribution")
         available = [
@@ -373,6 +379,18 @@ def build_site_operator_app(
                 return _error(400, "INVALID_SOURCE_COMMAND")
             except TimeoutError:
                 return _error(408, "SOURCE_BODY_TIMEOUT")
+        if (
+            request.method == "POST"
+            and owners.browser_workers is not None
+            and owners.browser_workers.has_active_or_unresolved_camera(camera, external)
+        ):
+            return _error(409, "CAMERA_BINDING_CONFLICT")
+        if operation == "probe" and any(
+            other.current_source is not None
+            for key, other in owners.drivers.items()
+            if key != external
+        ):
+            return _error(409, "SOURCE_BUSY")
         if external not in owners.apps and request.method == "POST":
             if operation != "probe":
                 return _error(409, "CAMERA_UNBOUND")
@@ -418,6 +436,12 @@ def build_site_operator_app(
             async with owners.operations:
                 if owners.closed:
                     return {"status": 503, "payload": {"code": "SOURCE_HOST_STOPPED"}}
+                if (
+                    request.method == "POST"
+                    and owners.browser_workers is not None
+                    and owners.browser_workers.has_active_or_unresolved_camera(camera, external)
+                ):
+                    return {"status": 409, "payload": {"code": "CAMERA_BINDING_CONFLICT"}}
                 return await dispatch()
 
         try:

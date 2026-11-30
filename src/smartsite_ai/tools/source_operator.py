@@ -182,7 +182,7 @@ def _secret(environ: Mapping[str, str], name: str) -> SecretStr:
 
 def _load_bindings(
     profile: OperatorProfile, environ: Mapping[str, str], *, selected: bool = False
-) -> tuple[HostManifest, HostConfiguration]:
+) -> tuple[HostManifest, HostConfiguration, bool]:
     scope = (str(profile.site_id), profile.camera_external_id)
     host = HostManifest.model_validate_json(_read_document(profile.host_manifest, 65_536))
     capture_document = json.loads(_read_document(profile.capture_manifest, 16_384))
@@ -214,7 +214,7 @@ def _load_bindings(
         or camera.tracked_v17.site_id != profile.site_id
     ):
         raise ValueError("Operator manifests disagree on Camera, Site, source or preview scope")
-    return host, capture
+    return host, capture, camera.assigned_configuration
 
 
 def build_operator_app(
@@ -230,7 +230,7 @@ def build_operator_app(
     backend_url = environ["SMARTSITE_AI_BACKEND_INGESTION_URL"]
     # Constructor validates the canonical URL without creating an HTTP client or socket.
     BackendConfigurationClient(backend_url, backend_token, policy_v2=True)
-    host, capture = _load_bindings(profile, environ)
+    host, capture, assigned_configuration = _load_bindings(profile, environ)
     origin = f"http://127.0.0.1:{profile.preview_port}"
 
     async def ready(generation_id: str) -> bool:
@@ -239,10 +239,15 @@ def build_operator_app(
         )
 
     async def load_configuration(
-        expected: ResumeManifest, _generation: Mapping[str, str]
+        expected: ResumeManifest, generation: Mapping[str, str]
     ) -> ResumeConfiguration:
         client = BackendConfigurationClient(backend_url, backend_token, policy_v2=True)
         try:
+            if assigned_configuration:
+                credential = WorkerGenerationCredential.model_validate(
+                    {"schemaVersion": "1.0.0", "cameraId": str(profile.camera_id), **generation}
+                )
+                client.bind_assigned_configuration(profile.site_id, credential)
             fetched = await client.fetch_bundle(
                 profile.camera_id, expected_camera_external_id=profile.camera_external_id
             )
@@ -451,7 +456,7 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
     """Own capture first, then inference only for an accepted exact resume binding."""
     values = dict(os.environ if environ is None else environ)
     profile = load_operator_profile(profile_path)
-    host, capture = _load_bindings(profile, values, selected=True)
+    host, capture, _assigned_configuration = _load_bindings(profile, values, selected=True)
     source = values["SMARTSITE_AI_SOURCE_RUNTIME_SOURCE"]
     if not source or len(source) > 4096:
         raise ValueError("Invalid selected source")

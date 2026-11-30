@@ -1446,3 +1446,70 @@ async def test_runtime_outcome_handles_junctions_o_excl_temp_cleanup_and_unlink_
     }
     assert await op.run_operator_child(profile_path, child_env) == 1
     assert json.loads(outcome_path.read_text(encoding="utf-8")) == {"errorClass": "TransientProbe"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("assigned", [False, True])
+async def test_operator_resume_binds_current_assignment_only_when_opted_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, assigned: bool
+) -> None:
+    from test_tracked_policy_pipeline import policy_bundle
+
+    from smartsite_ai.source_resume_models import ResumeManifest
+
+    op = _op()
+    profile_path, doc, environ = _operator_bundle(tmp_path)
+    runtime_path = Path(str(doc["runtimeManifest"]))
+    runtime_doc = json.loads(runtime_path.read_text(encoding="utf-8"))
+    runtime_doc["cameras"][0]["assignedConfiguration"] = assigned
+    runtime_path.write_text(json.dumps(runtime_doc), encoding="utf-8")
+    bundle = policy_bundle(outside=True)
+    generation = _valid_child_generation()
+    calls: list[httpx.Request] = []
+    real_client = op.BackendConfigurationClient
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if assigned:
+            assert request.headers.get("x-worker-site-id") == str(doc["siteId"])
+            assert request.headers.get("x-worker-generation-id") == generation["workerGenerationId"]
+            assert (
+                request.headers.get("x-worker-stream-session-id") == generation["streamSessionId"]
+            )
+            assert request.headers.get("x-worker-generation-secret") == generation["secret"]
+        else:
+            assert "x-worker-generation-secret" not in request.headers
+        return httpx.Response(
+            200,
+            json=bundle.model_dump(mode="json", by_alias=True),
+            headers={"ETag": f'"sha256:{bundle.bundle_sha256}"'},
+        )
+
+    def client(*args, **kwargs):
+        return real_client(*args, **kwargs, transport=httpx.MockTransport(respond))
+
+    monkeypatch.setattr(op, "BackendConfigurationClient", client)
+    _, driver = op.build_operator_app(profile_path, environ)
+    expected = ResumeManifest.model_validate(
+        {
+            "generationBinding": {
+                "cameraId": str(doc["cameraId"]),
+                "workerGenerationId": generation["workerGenerationId"],
+                "streamSessionId": generation["streamSessionId"],
+            },
+            "configuration": {
+                "configurationVersion": bundle.configuration_version,
+                "viewRevision": bundle.view_revision,
+                "bundleSha256": bundle.bundle_sha256,
+            },
+        }
+    )
+    assert driver.resume_configuration_loader is not None
+    loaded = await driver.resume_configuration_loader(expected, generation)
+    assert loaded == expected.configuration
+    assert len(calls) == 1
+    if assigned:
+        expired = {**generation, "expiresAt": "2020-01-01T00:00:00.000Z"}
+        with pytest.raises(RuntimeError):
+            await driver.resume_configuration_loader(expected, expired)
+        assert len(calls) == 1

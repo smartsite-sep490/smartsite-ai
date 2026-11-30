@@ -1106,3 +1106,52 @@ accuracy, prove that PPE is worn correctly, or infer missing PPE from absence.
 ## Academic Context
 
 SmartSite AI is developed as part of the SmartSite SEP490 capstone project. The service is currently a prototype and engineering platform; it must not be interpreted as a certified safety system or as a replacement for qualified safety personnel.
+
+
+### Opt-in Site Camera enrollment on the source operator
+
+An operator profile can add `"enrollmentPreviewPorts": [62037, 62038]` to the existing
+`smartsite_ai.tools.source_operator` command. Omit this field to retain exact single-Camera
+operation. The template HostManifest must explicitly include `["<template-site-uuid>", "*"]`.
+The pool admits at most two additional Cameras alongside the existing template Camera;
+these are operator-chosen private loopback preview ports, not advertised camera capacity.
+All enrolled captures conservatively share the template's physical-resource UUID/lock
+directory. Two Camera bindings therefore cannot open that resource concurrently.
+
+The trusted Backend supplies one server-only `X-SmartSite-Camera-Id` UUID header on
+source-control calls, after applying its user role and exact Site/Camera/host checks.
+The existing exact template Camera still accepts legacy calls without the header.
+Missing/malformed/duplicate headers, external-ID/UUID rebinding and other Sites fail
+closed. Capability reads validate this binding and advertise the template without
+reserving a slot, writing files or starting capture. The first valid mutating probe
+reserves a private binding; allocation does not establish that a probe or activation
+succeeded. Source selection still uses the configured device/video/network policy,
+and existing receipt-bound prepare/commit and generation renewal remain required.
+
+Derived capture/runtime/operator manifests live under
+`stateDirectory/enrolled/<cameraUUID>/`. They inherit the reviewed model and source
+policy and use distinct outbox/evidence/state paths; HTTP accepts no manifest path,
+command, model or preview port. Dynamic physical tracked manifests select
+`assignedConfiguration: true`; their accepted-configuration fetch and ACK use the
+issued generation credentials. Capture-only setup frames also use the existing
+generation-bound source adapter, preserving the issued session with expiry and
+underlying-source continuity checks. The inherited legacy `ppeRegionId` is not a
+new Region: tracked v2 processing resolves the accepted Backend policy/geometry.
+
+Already-bound, currently owned Cameras can be observed through the source gateway's
+existing `/v1/realtime/configuration-image`, `/video-stream` and `/preview/latest`
+paths with `cameraExternalId`. These reads use the private preview service token,
+never allocate/start a source, and preserve generation/session/frame metadata.
+The Backend's service token must match this preview token for its configured host;
+source-control authorization can use a separate token. Generation-bound media
+responses include `X-SmartSite-Worker-Generation` on all three paths.
+
+Shutdown stops every owned child and waits for cooperative release. Restart restores
+bounded binding attribution and encrypted source state, never adopts an unknown PID
+or listening port, and requires existing stopped-owner reconciliation/resume rules.
+Slots and uncertain partial state are not automatically removed or reassigned; an
+operator must reconcile them. Restrict the configured state directory to the host
+service account (including Windows ACLs). Generated profile documents contain no
+service token; existing source registries remain encrypted and credentials stay at
+the existing server-only process boundary. This source change does not deploy a
+host, qualify GPU/model throughput, or prove live camera/product acceptance.

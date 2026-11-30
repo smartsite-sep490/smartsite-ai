@@ -1,5 +1,7 @@
 """Explicit single-camera operator composition; imports never start camera work."""
 
+from __future__ import annotations
+
 import argparse
 import asyncio
 import json
@@ -11,7 +13,7 @@ from collections.abc import Mapping
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
@@ -20,13 +22,16 @@ import uvicorn
 from fastapi import FastAPI
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
-from smartsite_ai.configuration_runtime import ConfigurationCaptureRuntime
+from smartsite_ai.configuration_runtime import ConfigurationCaptureRuntime, _opencv_source
 from smartsite_ai.ingestion.configuration_process_lease import ConfigurationProcessLease
 from smartsite_ai.integrations.backend_configuration_client import (
     BackendConfigurationClient,
     ConfigurationBundleResult,
 )
-from smartsite_ai.integrations.worker_generation import WorkerGenerationCredential
+from smartsite_ai.integrations.worker_generation import (
+    GenerationBoundSource,
+    WorkerGenerationCredential,
+)
 from smartsite_ai.runtime.manifest import load_manifest_bytes
 from smartsite_ai.runtime.source_control_child import _require_live_source
 from smartsite_ai.runtime.supervisor import _finish_cleanup
@@ -45,6 +50,9 @@ from smartsite_ai.tools.run_source_control import (
 )
 from smartsite_ai.training.dataset_integrity import DatasetIntegrityError, is_link_like
 
+if TYPE_CHECKING:
+    from smartsite_ai.tools.site_source_operator import SiteSourceOperators
+
 
 class OperatorProfile(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True, hide_input_in_errors=True)
@@ -57,6 +65,10 @@ class OperatorProfile(BaseModel):
     runtime_manifest: Path = Field(alias="runtimeManifest")
     state_directory: Path = Field(alias="stateDirectory")
     preview_port: int = Field(alias="previewPort", ge=1, le=65535)
+
+    enrollment_preview_ports: tuple[Annotated[int, Field(ge=1, le=65535)], ...] = Field(
+        default=(), alias="enrollmentPreviewPorts", max_length=2
+    )
 
     @field_validator("camera_external_id")
     @classmethod
@@ -97,6 +109,11 @@ def _read_document(path: Path, maximum: int) -> bytes:
 
 def load_operator_profile(path: Path) -> OperatorProfile:
     profile = OperatorProfile.model_validate_json(_read_document(path, 16_384))
+    if (
+        len(set(profile.enrollment_preview_ports)) != len(profile.enrollment_preview_ports)
+        or profile.preview_port in profile.enrollment_preview_ports
+    ):
+        raise ValueError("Enrollment requires distinct operator-owned preview ports")
     for linked in (profile.host_manifest, profile.capture_manifest, profile.runtime_manifest):
         _local_path(linked)
     _local_path(profile.state_directory, directory=True)
@@ -218,10 +235,14 @@ def _load_bindings(
 
 
 def build_operator_app(
-    profile_path: Path, environ: Mapping[str, str]
-) -> tuple[FastAPI, SourceProcessDriver]:
+    profile_path: Path, environ: Mapping[str, str], *, _single: bool = False
+) -> tuple[FastAPI, SourceProcessDriver | SiteSourceOperators]:
     """Compose owned control only. User commands explicitly start capture/inference later."""
     profile = load_operator_profile(profile_path)
+    if profile.enrollment_preview_ports and not _single:
+        from smartsite_ai.tools.site_source_operator import build_site_operator_app
+
+        return build_site_operator_app(profile_path, environ)
     scope = (str(profile.site_id), profile.camera_external_id)
     control_token = _secret(environ, "SMARTSITE_AI_SOURCE_CONTROL_TOKEN")
     preview_token = _secret(environ, "SMARTSITE_AI_PREVIEW_SERVICE_TOKEN")
@@ -534,6 +555,12 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
                 outcome_path.unlink(missing_ok=True)
         watcher = asyncio.create_task(_watch_stop_file(stop_file, requested))
         if raw_resume is None:
+            runtime = load_manifest_bytes(_read_document(profile.runtime_manifest, 65_536))
+            capture_options = {}
+            if runtime.cameras[0].assigned_configuration:
+                capture_options["source_factory"] = lambda stream: GenerationBoundSource(
+                    _opencv_source(stream), credential
+                )
             result = await serve_host(
                 capture,
                 runtime_factory=lambda config: ConfigurationCaptureRuntime(
@@ -543,6 +570,7 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
                     lock_directory=config.lock_directory,
                     service_token=config.token,
                     worker_generation_id=credential.worker_generation_id,
+                    **capture_options,
                 ),
                 stop_requested=requested,
             )
@@ -631,12 +659,17 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
                     signal.signal(number, handler)
 
 
-async def _serve_operator(server: uvicorn.Server, driver: SourceProcessDriver) -> None:
+async def _serve_operator(
+    server: uvicorn.Server, driver: SourceProcessDriver | SiteSourceOperators
+) -> None:
     try:
         await server.serve()
     finally:
-        if driver.process is not None:
-            await driver.stop(driver.scope)
+        if isinstance(driver, SourceProcessDriver):
+            if driver.process is not None:
+                await driver.stop(driver.scope)
+        else:
+            await _finish_cleanup(driver.close())
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -651,7 +684,8 @@ def main(argv: list[str] | None = None) -> int:
         if not 1 <= args.port <= 65535:
             raise ValueError("Invalid control port")
         app, driver = build_operator_app(args.profile, os.environ)
-        if args.port == load_operator_profile(args.profile).preview_port:
+        profile = load_operator_profile(args.profile)
+        if args.port in (profile.preview_port, *profile.enrollment_preview_ports):
             raise ValueError("Control and preview must use distinct ports")
         server = uvicorn.Server(
             uvicorn.Config(

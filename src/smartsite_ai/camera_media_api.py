@@ -140,7 +140,10 @@ def camera_media_router(
         frame = await observer.analysis.latest() if observer.analysis is not None else None
         if frame is None:
             fail(503, "ANALYZED_PREVIEW_UNAVAILABLE")
-        return JSONResponse({"sourceKind": observer.source_kind, "frame": frame}, headers=_HEADERS)
+        headers = dict(_HEADERS)
+        if observer.camera_external_id in generations:
+            headers["X-SmartSite-Worker-Generation"] = generations[observer.camera_external_id]
+        return JSONResponse({"sourceKind": observer.source_kind, "frame": frame}, headers=headers)
 
     @router.get("/v1/realtime/video-stream", include_in_schema=False)
     async def video_stream(
@@ -164,6 +167,11 @@ def camera_media_router(
                     previous = identity
                 await asyncio.sleep(0.1)
 
-        return _DeadlineStreamingResponse(frames(), max_stream_seconds)
+        response = _DeadlineStreamingResponse(frames(), max_stream_seconds)
+        if observer.camera_external_id in generations:
+            response.headers["X-SmartSite-Worker-Generation"] = generations[
+                observer.camera_external_id
+            ]
+        return response
 
     return router

@@ -22,6 +22,10 @@ import uvicorn
 from fastapi import FastAPI
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
+from smartsite_ai.browser_worker_control import (
+    BrowserWorkerHostManager,
+    browser_worker_router,
+)
 from smartsite_ai.configuration_runtime import ConfigurationCaptureRuntime, _opencv_source
 from smartsite_ai.ingestion.configuration_process_lease import ConfigurationProcessLease
 from smartsite_ai.integrations.backend_configuration_client import (
@@ -69,6 +73,9 @@ class OperatorProfile(BaseModel):
     enrollment_preview_ports: tuple[Annotated[int, Field(ge=1, le=65535)], ...] = Field(
         default=(), alias="enrollmentPreviewPorts", max_length=2
     )
+    browser_worker_preview_ports: tuple[Annotated[int, Field(ge=1, le=65535)], ...] = Field(
+        default=(), alias="browserWorkerPreviewPorts", max_length=2
+    )
 
     @field_validator("camera_external_id")
     @classmethod
@@ -109,11 +116,15 @@ def _read_document(path: Path, maximum: int) -> bytes:
 
 def load_operator_profile(path: Path) -> OperatorProfile:
     profile = OperatorProfile.model_validate_json(_read_document(path, 16_384))
-    if (
-        len(set(profile.enrollment_preview_ports)) != len(profile.enrollment_preview_ports)
-        or profile.preview_port in profile.enrollment_preview_ports
-    ):
-        raise ValueError("Enrollment requires distinct operator-owned preview ports")
+    all_preview_ports = (
+        profile.preview_port,
+        *profile.enrollment_preview_ports,
+        *profile.browser_worker_preview_ports,
+    )
+    if len(set(all_preview_ports)) != len(all_preview_ports):
+        raise ValueError(
+            "All operator, enrollment and browser worker preview ports must be distinct"
+        )
     for linked in (profile.host_manifest, profile.capture_manifest, profile.runtime_manifest):
         _local_path(linked)
     _local_path(profile.state_directory, directory=True)
@@ -348,6 +359,38 @@ def build_operator_app(
         owned_source=lambda requested: driver.current_source if requested == scope else None,
         preview_service_token=preview_token,
     )
+    if not _single and profile.browser_worker_preview_ports:
+        from collections.abc import AsyncIterator
+        from contextlib import asynccontextmanager
+
+        browser_workers = BrowserWorkerHostManager(
+            profile=profile,
+            host=host,
+            environ=environ,
+            has_active_physical_camera=lambda cid: (
+                driver.current_source is not None and cid == str(profile.camera_id)
+            ),
+        )
+        app.include_router(
+            browser_worker_router(
+                browser_workers,
+                control_token,
+                preview_token=preview_token,
+                include_media_route=True,
+            )
+        )
+        app.state.browser_workers = browser_workers
+        prior_lifespan = app.router.lifespan_context
+
+        @asynccontextmanager
+        async def _operator_lifespan(target_app: FastAPI) -> AsyncIterator[None]:
+            async with prior_lifespan(target_app):
+                try:
+                    yield
+                finally:
+                    await browser_workers.close()
+
+        app.router.lifespan_context = _operator_lifespan
     return app, driver
 
 
@@ -666,8 +709,15 @@ async def _serve_operator(
         await server.serve()
     finally:
         if isinstance(driver, SourceProcessDriver):
-            if driver.process is not None:
-                await driver.stop(driver.scope)
+            browser_workers = getattr(
+                getattr(server.config.app, "state", None), "browser_workers", None
+            )
+            try:
+                if driver.process is not None:
+                    await driver.stop(driver.scope)
+            finally:
+                if browser_workers is not None:
+                    await _finish_cleanup(browser_workers.close())
         else:
             await _finish_cleanup(driver.close())
 
@@ -685,7 +735,11 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("Invalid control port")
         app, driver = build_operator_app(args.profile, os.environ)
         profile = load_operator_profile(args.profile)
-        if args.port in (profile.preview_port, *profile.enrollment_preview_ports):
+        if args.port in (
+            profile.preview_port,
+            *profile.enrollment_preview_ports,
+            *profile.browser_worker_preview_ports,
+        ):
             raise ValueError("Control and preview must use distinct ports")
         server = uvicorn.Server(
             uvicorn.Config(

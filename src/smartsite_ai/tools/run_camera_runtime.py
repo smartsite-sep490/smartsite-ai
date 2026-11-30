@@ -434,6 +434,10 @@ async def _run_manifest_report(
                     0
                 ].camera_external_id: expected_resume.generationBinding.workerGenerationId
             }
+        elif browser_assignment is not None and generation_override is not None:
+            preview_options["worker_generation_ids"] = {
+                bound.cameras[0].camera_external_id: generation_override.worker_generation_id
+            }
         if check_only:
             report = await execute_runtime(
                 plan,

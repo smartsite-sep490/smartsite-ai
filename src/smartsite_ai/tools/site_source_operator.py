@@ -15,6 +15,11 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import SecretStr
 
+from smartsite_ai.browser_worker_control import (
+    BrowserWorkerHostManager,
+    browser_worker_router,
+    proxy_browser_media,
+)
 from smartsite_ai.ingestion.configuration_process_lease import ConfigurationProcessLease
 from smartsite_ai.source_control_api import _ClientGone, _connected_probe
 from smartsite_ai.source_control_models import SourceDraft, SourcePolicy
@@ -105,6 +110,22 @@ class SiteSourceOperators:
                 ):
                     raise ValueError("Enrolled camera attribution changed")
                 self.bind(saved.camera_external_id, camera, saved.preview_port)
+        self.browser_workers = (
+            BrowserWorkerHostManager(
+                profile=self.profile,
+                host=self.host,
+                environ=self.environ,
+                has_active_physical_camera=self._has_active_physical_camera,
+            )
+            if self.profile.browser_worker_preview_ports
+            else None
+        )
+
+    def _has_active_physical_camera(self, camera_id: str) -> bool:
+        return any(
+            self.identities.get(external) == camera_id and driver.current_source is not None
+            for external, driver in self.drivers.items()
+        )
 
     def bind(self, external: str, camera: str, port: int | None = None) -> None:
         if self.closed:
@@ -140,6 +161,7 @@ class SiteSourceOperators:
         )
         profile = self.profile.model_dump(mode="json", by_alias=True)
         profile.pop("enrollmentPreviewPorts", None)
+        profile.pop("browserWorkerPreviewPorts", None)
         profile.update(
             cameraId=camera,
             cameraExternalId=external,
@@ -159,14 +181,14 @@ class SiteSourceOperators:
     async def close(self) -> None:
         self.closed = True
         async with self.operations:
-            outcomes = await asyncio.gather(
-                *(
-                    driver.stop(driver.scope)
-                    for driver in self.drivers.values()
-                    if driver.process is not None
-                ),
-                return_exceptions=True,
-            )
+            coros = [
+                driver.stop(driver.scope)
+                for driver in self.drivers.values()
+                if driver.process is not None
+            ]
+            if self.browser_workers is not None:
+                coros.append(self.browser_workers.close())
+            outcomes = await asyncio.gather(*coros, return_exceptions=True)
             for outcome in outcomes:
                 if isinstance(outcome, BaseException):
                     raise outcome
@@ -230,6 +252,11 @@ def build_site_operator_app(
             await owners.close()
 
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, lifespan=lifespan)
+    if owners.browser_workers is not None:
+        app.include_router(
+            browser_worker_router(owners.browser_workers, owners.token, include_media_route=False)
+        )
+        app.state.browser_workers = owners.browser_workers
 
     @app.api_route("/v1/source-control/{site}/{external}/{operation}", methods=["GET", "POST"])
     async def control(request: Request, site: str, external: str, operation: str) -> Response:
@@ -362,6 +389,12 @@ def build_site_operator_app(
         ):
             return _error(400, "INVALID_CAMERA_BINDING")
         external = request.query_params["cameraExternalId"]
+        if owners.browser_workers is not None and not owners.closed:
+            proxied = await proxy_browser_media(
+                owners.browser_workers, owners.preview_token, request, operation
+            )
+            if proxied is not None:
+                return proxied
         if external not in owners.apps or owners.closed:
             return _error(404, "SOURCE_SCOPE_NOT_FOUND")
         bindings = request.headers.getlist(_HEADER)

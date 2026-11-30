@@ -135,8 +135,11 @@ def bind_source_control_child_memory(
             or not entry.live
             or entry.tracked_v17 is None
             or entry.generation_credential_file is None
-            or (str(entry.tracked_v17.site_id), entry.camera_external_id) not in scopes
-            and (str(entry.tracked_v17.site_id), "*") not in scopes
+            or (
+                (str(entry.tracked_v17.site_id), entry.camera_external_id) not in scopes
+                and (str(entry.tracked_v17.site_id), "*") not in scopes
+                and ("*", "*") not in scopes
+            )
         ):
             raise ValueError()
         expected = ResumeManifest.model_validate(expected.model_dump())

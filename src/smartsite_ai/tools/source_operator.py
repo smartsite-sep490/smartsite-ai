@@ -51,6 +51,7 @@ from smartsite_ai.tools.run_source_control import (
     ActiveSource,
     HostManifest,
     build_source_control_app,
+    scope_allows_camera,
 )
 from smartsite_ai.training.dataset_integrity import DatasetIntegrityError, is_link_like
 
@@ -230,8 +231,7 @@ def _load_bindings(
         raise ValueError("Operator must bind exactly one tracked LIVE camera")
     camera = runtime.cameras[0]
     if (
-        scope not in host.scopes
-        and (scope[0], "*") not in host.scopes
+        not scope_allows_camera(host.scopes, scope[0], scope[1])
         or capture.stream.camera_external_id != profile.camera_external_id
         or capture.source_kind != "LIVE"
         or capture.port != profile.preview_port

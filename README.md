@@ -1169,9 +1169,11 @@ the corresponding browser assignment authority must be installed before using it
 An operator profile may opt into automatic Backend-assigned browser workers by
 configuring `"browserWorkerPreviewPorts": [62041, 62042]` (default empty `[]` OFF,
 max 2 distinct ports disjoint from `previewPort` and `enrollmentPreviewPorts`, with
-explicit Site wildcard scope `["<site-uuid>", "*"]` and `X-SmartSite-Camera-Id`).
+explicit Site wildcard scope `["<site-uuid>", "*"]` or opt-in shared-provider global
+scope `["*", "*"]` plus `X-SmartSite-Camera-Id`).
 Each active start persists a non-secret ownership marker
-`marking `stateDirectory/browser-workers/<cameraUUID>/<generationUUID>-owner.json` before
+`stateDirectory/browser-workers/<cameraUUID>/<generationUUID>-owner.json` (and durable
+non-secret camera-to-Site attribution in `camera-attributions.json`) before
 spawning, and removes both private credentials and the ownership marker only after
 confirming the worker exited. Every confirmed `stop` (including never-started
 generations) also persists a durable non-secret STOPPED tombstone in
@@ -1179,9 +1181,11 @@ generations) also persists a durable non-secret STOPPED tombstone in
 retained across restarts for at least 5 minutes within a bounded 256-entry map
 (failing closed with `503` rather than evicting unexpired tombstones) so delayed `start`
 retries for stopped generations are rejected. On host restart, leftover secret/manifest
-files are scrubbed without blindly deleting `*-owner.json` or `stopped-tombstones.json`;
-any remaining `*-owner.json` fails closed (`503` unconfirmed, blocking
-new starts and port reuse without PID adoption). Full container restart terminates
+files are scrubbed without blindly deleting `*-owner.json`, `camera-attributions.json`,
+or `stopped-tombstones.json`; persisted Site+Camera attributions restore exact Sites
+without cross-Site rebinding, and any remaining `*-owner.json` (or persisted binding
+whose Site is no longer authorized) fails closed (`503` unconfirmed or startup error,
+blocking new starts and port reuse without PID adoption). Full container restart terminates
 children in its PID namespace so operators may remove stale `*-owner.json` markers
 only after verifying no container/worker survived; a plain OS host restart cannot
 assume old children died and requires explicit operator process reconciliation.

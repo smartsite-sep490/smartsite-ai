@@ -1,7 +1,7 @@
 """Trusted Site camera enrollment; no physical camera or inference is used."""
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -540,3 +540,263 @@ async def test_shutdown_drains_inflight_mutating_call_before_returning(tmp_path)
             released.set()
             await asyncio.gather(work, closing)
         assert owners.closed
+
+
+@pytest.mark.anyio
+async def test_global_site_scope_enrolls_two_sites_and_denies_rebind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uuid import UUID
+
+    import httpx
+    from test_tracked_runtime_selection import document
+
+    from smartsite_ai.core.canonical_hash import compute_canonical_payload_hash
+    from smartsite_ai.domain.policy_configuration_bundle import CameraPolicyConfigurationBundle
+    from smartsite_ai.runtime.manifest import load_manifest_bytes
+    from smartsite_ai.runtime.source_control_child import bind_source_control_child_memory
+    from smartsite_ai.source_control_models import SourcePolicy
+    from smartsite_ai.source_resume_models import ResumeConfiguration, ResumeManifest
+
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+    path, doc, env = _operator_bundle(
+        shared_dir,
+        host_scopes=[["*", "*"]],
+        profile_overrides={
+            "enrollmentPreviewPorts": [62037, 62038],
+            "browserWorkerPreviewPorts": [62041, 62042],
+        },
+    )
+    op = _op()
+    app, owners = op.build_operator_app(path, env)
+    site_a, site_b, site_c = str(uuid4()), str(uuid4()), str(uuid4())
+    cam_a, cam_b, cam_c = str(uuid4()), str(uuid4()), str(uuid4())
+    hdr_auth = {"Authorization": f"Bearer {CONTROL_TOKEN}"}
+    enrolled_root = Path(str(doc["stateDirectory"])) / "enrolled"
+
+    try:
+        assert owners.global_site_scope is True
+        template_ext = str(doc["cameraExternalId"])
+        assert owners.sites[template_ext] == str(doc["siteId"]).lower()
+
+        # Parent template child app runs with _single=True (no nested browser worker capacity).
+        with TestClient(owners.apps[template_ext]) as single_client:
+            nested = single_client.get(
+                f"/v1/browser-workers/{site_a}/{cam_a}/{uuid4()}/status",
+                headers={**hdr_auth, "X-SmartSite-Camera-Id": cam_a},
+            )
+            assert nested.status_code == 404
+
+        with TestClient(app) as client:
+            for bad_site in (site_a.upper(), "*", "not-a-site"):
+                r_bad = client.get(
+                    f"/v1/source-control/{bad_site}/new-cam/capabilities",
+                    headers={**hdr_auth, "X-SmartSite-Camera-Id": cam_a},
+                )
+                assert r_bad.status_code == 404
+            assert (
+                client.get(
+                    f"/v1/source-control/{site_a}/new-cam/capabilities",
+                    headers=hdr_auth,
+                ).status_code
+                == 400
+            )
+            assert not enrolled_root.exists()
+
+            for site_id, cam_id, ext in (
+                (site_a, cam_a, "site-a-cam"),
+                (site_b, cam_b, "site-b-cam"),
+            ):
+                cam_headers = {**hdr_auth, "X-SmartSite-Camera-Id": cam_id}
+                caps = client.get(
+                    f"/v1/source-control/{site_id}/{ext}/capabilities",
+                    headers=cam_headers,
+                )
+                assert caps.status_code == 200
+                assert caps.json()["applySupported"] is True
+                assert caps.json()["configurationResumeSupported"] is True
+                assert len(list(enrolled_root.iterdir())) == 0 if enrolled_root.exists() else True
+
+            for site_id, cam_id, ext in (
+                (site_a, cam_a, "site-a-cam"),
+                (site_b, cam_b, "site-b-cam"),
+            ):
+                cam_headers = {**hdr_auth, "X-SmartSite-Camera-Id": cam_id}
+                probed = client.post(
+                    f"/v1/source-control/{site_id}/{ext}/probe",
+                    headers=cam_headers,
+                    json={"kind": "WEBCAM", "deviceId": "usb0"},
+                )
+                assert probed.status_code == 200
+
+            assert owners.sites["site-a-cam"] == site_a
+            assert owners.sites["site-b-cam"] == site_b
+
+            # Derived child manifests bind requested Site while keeping template model/host intact
+            template_runtime = json.loads(Path(str(doc["runtimeManifest"])).read_text())
+            prof_b = json.loads(
+                (enrolled_root / cam_b / "operator-profile.json").read_text(encoding="utf-8")
+            )
+            rt_b = json.loads((enrolled_root / cam_b / "runtime-manifest.json").read_text())
+            assert prof_b["siteId"] == site_b
+            assert prof_b["hostManifest"] == doc["hostManifest"]
+            assert rt_b["cameras"][0]["trackedV17"]["siteId"] == site_b
+            assert rt_b["cameras"][0]["assignedConfiguration"] is True
+            assert rt_b["modelSpec"] == template_runtime["modelSpec"]
+
+            # Assigned resume loader + child memory binding work for foreign enrolled Site B
+            bundle_dir = tmp_path / "bundle-b"
+            bundle_dir.mkdir()
+            _, bundle = document(bundle_dir)
+            raw_b = bundle.model_dump(mode="json", by_alias=True)
+            raw_b["cameraId"] = cam_b
+            raw_b["cameraExternalId"] = "site-b-cam"
+            raw_b.pop("bundleSha256")
+            raw_b["bundleSha256"] = compute_canonical_payload_hash(raw_b)
+            bound_b = CameraPolicyConfigurationBundle.model_validate_json(json.dumps(raw_b))
+            requests: list[httpx.Request] = []
+            orig_client = __import__(
+                "smartsite_ai.tools.source_operator", fromlist=["BackendConfigurationClient"]
+            ).BackendConfigurationClient
+
+            def _transport(request: httpx.Request) -> httpx.Response:
+                requests.append(request)
+                return httpx.Response(
+                    200,
+                    json=bound_b.model_dump(mode="json", by_alias=True),
+                    headers={"ETag": f'"sha256:{bound_b.bundle_sha256}"'},
+                )
+
+            monkeypatch.setattr(
+                op,
+                "BackendConfigurationClient",
+                lambda *a, **kw: orig_client(*a, **kw, transport=httpx.MockTransport(_transport)),
+            )
+            gen_b = {
+                "workerGenerationId": str(uuid4()),
+                "streamSessionId": str(uuid4()),
+                "secret": "x" * 43,
+                "expiresAt": (datetime.now(UTC) + timedelta(minutes=5))
+                .isoformat(timespec="milliseconds")
+                .replace("+00:00", "Z"),
+            }
+            expected_b = ResumeManifest.model_validate(
+                {
+                    "generationBinding": {
+                        "cameraId": cam_b,
+                        "workerGenerationId": gen_b["workerGenerationId"],
+                        "streamSessionId": gen_b["streamSessionId"],
+                    },
+                    "configuration": {
+                        "configurationVersion": bound_b.configuration_version,
+                        "viewRevision": bound_b.view_revision,
+                        "bundleSha256": bound_b.bundle_sha256,
+                    },
+                }
+            )
+            res = await owners.drivers["site-b-cam"].resume_configuration_loader(expected_b, gen_b)
+            assert isinstance(res, ResumeConfiguration)
+            assert requests[0].headers["x-worker-site-id"] == site_b
+
+            child_manifest, _ = bind_source_control_child_memory(
+                load_manifest_bytes(Path(prof_b["runtimeManifest"]).read_bytes()),
+                policy=SourcePolicy(owners.host.webcams, owners.host.videos, owners.host.networks),
+                scopes=set(owners.host.scopes),
+                camera_id=UUID(cam_b),
+                environ={
+                    "SMARTSITE_AI_SOURCE_RUNTIME_SOURCE": "0",
+                    "SMARTSITE_AI_SOURCE_RUNTIME_GENERATION": json.dumps(gen_b),
+                },
+                expected=expected_b,
+            )
+            assert child_manifest.cameras[0].tracked_v17.site_id == UUID(site_b)
+
+            # Cross-site camera UUID/external rebinds and capacity exhaustion reject before state
+            assert (
+                client.post(
+                    f"/v1/source-control/{site_b}/site-a-cam/probe",
+                    headers={**hdr_auth, "X-SmartSite-Camera-Id": cam_a},
+                    json={"kind": "WEBCAM", "deviceId": "usb0"},
+                ).status_code
+                == 409
+            )
+            assert (
+                client.get(
+                    f"/v1/source-control/{site_b}/site-a-cam/capabilities",
+                    headers={**hdr_auth, "X-SmartSite-Camera-Id": cam_a},
+                ).status_code
+                == 409
+            )
+            assert (
+                client.post(
+                    f"/v1/source-control/{site_b}/rebound-uuid/probe",
+                    headers={**hdr_auth, "X-SmartSite-Camera-Id": cam_a},
+                    json={"kind": "WEBCAM", "deviceId": "usb0"},
+                ).status_code
+                == 409
+            )
+            assert (
+                client.post(
+                    f"/v1/source-control/{site_c}/site-c-cam/probe",
+                    headers={**hdr_auth, "X-SmartSite-Camera-Id": cam_c},
+                    json={"kind": "WEBCAM", "deviceId": "usb0"},
+                ).status_code
+                == 409
+            )
+            assert len(list(enrolled_root.iterdir())) == 2
+
+        # Restart preserves exact Sites and blocks cross-site rebind
+        app2, restored = op.build_operator_app(path, env)
+        try:
+            assert restored.sites["site-a-cam"] == site_a
+            assert restored.sites["site-b-cam"] == site_b
+            with TestClient(app2) as c2:
+                assert (
+                    c2.post(
+                        f"/v1/source-control/{site_b}/site-a-cam/probe",
+                        headers={**hdr_auth, "X-SmartSite-Camera-Id": cam_a},
+                        json={"kind": "WEBCAM", "deviceId": "usb0"},
+                    ).status_code
+                    == 409
+                )
+        finally:
+            await restored.close()
+
+        # Revoking ["*", "*"] back to exact Site fails closed at startup for enrolled foreign Sites
+        host_path = Path(str(doc["hostManifest"]))
+        host_doc = json.loads(host_path.read_text(encoding="utf-8"))
+        host_doc["scopes"] = [[doc["siteId"], "*"]]
+        host_path.write_text(json.dumps(host_doc), encoding="utf-8")
+        with pytest.raises(ValueError):
+            op.build_operator_app(path, env)
+    finally:
+        await owners.close()
+
+    # Exact-Site scope still denies foreign Sites with zero files
+    exact_dir = tmp_path / "exact"
+    exact_dir.mkdir()
+    exact_path, exact_doc, exact_env = _operator_bundle(
+        exact_dir,
+        profile_overrides={"enrollmentPreviewPorts": [62039, 62040]},
+    )
+    e_host = Path(str(exact_doc["hostManifest"]))
+    e_doc = json.loads(e_host.read_text(encoding="utf-8"))
+    e_doc["scopes"] = [[exact_doc["siteId"], "*"]]
+    e_host.write_text(json.dumps(e_doc), encoding="utf-8")
+    exact_app, exact_owners = op.build_operator_app(exact_path, exact_env)
+    try:
+        foreign_site = str(uuid4())
+        foreign_cam = str(uuid4())
+        with TestClient(exact_app) as ec:
+            assert (
+                ec.post(
+                    f"/v1/source-control/{foreign_site}/foreign-cam/probe",
+                    headers={**hdr_auth, "X-SmartSite-Camera-Id": foreign_cam},
+                    json={"kind": "WEBCAM", "deviceId": "usb0"},
+                ).status_code
+                == 404
+            )
+            assert not (Path(str(exact_doc["stateDirectory"])) / "enrolled").exists()
+    finally:
+        await exact_owners.close()

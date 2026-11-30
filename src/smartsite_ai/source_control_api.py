@@ -80,7 +80,20 @@ def source_control_router(
         auth = request.headers.getlist("authorization")
         if len(auth) != 1 or not secrets.compare_digest(auth[0].encode("utf-8"), expected):
             return error(401, "UNAUTHENTICATED")
-        if (site_id, camera_id) not in scopes and (site_id, "*") not in scopes:
+        if (site_id, camera_id) in scopes:
+            return None
+        try:
+            canonical_site = str(UUID(site_id))
+        except ValueError:
+            canonical_site = ""
+        if (
+            canonical_site != site_id
+            or camera_id == "*"
+            or not camera_id.strip()
+            or not camera_id.isprintable()
+            or len(camera_id) > 128
+            or ((site_id, "*") not in scopes and ("*", "*") not in scopes)
+        ):
             return error(404, "SOURCE_SCOPE_NOT_FOUND")
         return None
 

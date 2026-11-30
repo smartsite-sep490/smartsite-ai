@@ -2,12 +2,14 @@ import asyncio
 from pathlib import Path
 from uuid import uuid4
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 from smartsite_ai.source_control_api import source_control_router
 from smartsite_ai.source_control_models import SourcePolicy
+from smartsite_ai.tools.run_source_control import HostManifest
 
 
 def test_scoped_probe_is_authenticated_bounded_and_does_not_apply(tmp_path: Path):
@@ -149,3 +151,85 @@ def test_http_disconnect_cancels_probe_and_releases_owner_without_waiting_timeou
         assert next(m["status"] for m in messages if m["type"] == "http.response.start") == 499
 
     asyncio.run(run())
+
+
+def test_global_site_scope_allows_valid_uuid_sites_and_rejects_partial_or_invalid_scopes():
+    site_a = str(uuid4())
+    site_b = str(uuid4())
+    foreign = str(uuid4())
+
+    async def probe(source, live, scope):
+        return {
+            "width": 320,
+            "height": 240,
+            "capturedAt": "2026-11-30T00:00:00Z",
+            "imageDataUrl": "data:image/jpeg;base64,/9j/2Q==",
+        }
+
+    with pytest.raises(ValueError):
+        HostManifest(host_id="edge", label="Host", scopes=[("*", "camera-a")])
+    with pytest.raises(ValueError):
+        HostManifest(host_id="edge", label="Host", scopes=[(site_a.upper(), "*")])
+
+    valid_global = HostManifest(host_id="edge", label="Host", scopes=[("*", "*")])
+    assert valid_global.scopes == [("*", "*")]
+
+    app = FastAPI()
+    app.include_router(
+        source_control_router(
+            host_id="edge-global",
+            label="Shared AI Host",
+            scopes={("*", "*")},
+            policy=SourcePolicy({"usb-front": 0}, {}, ()),
+            service_token=SecretStr("a" * 48),
+            probe=probe,
+        )
+    )
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer " + "a" * 48}
+    assert (
+        client.get(f"/v1/source-control/{site_a}/cam-one/capabilities", headers=headers).status_code
+        == 200
+    )
+    assert (
+        client.get(f"/v1/source-control/{site_b}/cam-two/capabilities", headers=headers).status_code
+        == 200
+    )
+    assert (
+        client.get("/v1/source-control/*/cam-one/capabilities", headers=headers).status_code == 404
+    )
+    assert (
+        client.get(f"/v1/source-control/{site_a}/*/capabilities", headers=headers).status_code
+        == 404
+    )
+    assert (
+        client.get(
+            f"/v1/source-control/{site_a.upper()}/cam-one/capabilities", headers=headers
+        ).status_code
+        == 404
+    )
+
+    exact = FastAPI()
+    exact.include_router(
+        source_control_router(
+            host_id="edge-exact",
+            label="Exact AI Host",
+            scopes={(site_a, "*")},
+            policy=SourcePolicy({"usb-front": 0}, {}, ()),
+            service_token=SecretStr("a" * 48),
+            probe=probe,
+        )
+    )
+    exact_client = TestClient(exact)
+    assert (
+        exact_client.get(
+            f"/v1/source-control/{site_a}/cam-one/capabilities", headers=headers
+        ).status_code
+        == 200
+    )
+    assert (
+        exact_client.get(
+            f"/v1/source-control/{foreign}/cam-one/capabilities", headers=headers
+        ).status_code
+        == 404
+    )

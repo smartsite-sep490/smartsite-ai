@@ -169,6 +169,7 @@ def main(argv: list[str] | None = None) -> int:
         ready_path.write_text(
             json.dumps(
                 {
+                    "siteId": str(entry.tracked_v17.site_id),
                     "cameraId": str(entry.camera_id),
                     "cameraExternalId": entry.camera_external_id,
                     "generationId": credential.worker_generation_id,

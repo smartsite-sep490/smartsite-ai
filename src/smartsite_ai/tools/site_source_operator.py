@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import secrets
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
@@ -25,7 +26,11 @@ from smartsite_ai.source_control_api import _ClientGone, _connected_probe
 from smartsite_ai.source_control_models import SourceDraft, SourcePolicy
 from smartsite_ai.source_process_driver import SourceProcessDriver
 from smartsite_ai.source_resume_models import ResumePrepare
-from smartsite_ai.tools.run_source_control import build_source_control_app
+from smartsite_ai.tools.run_source_control import (
+    build_source_control_app,
+    has_global_site_scope,
+    scope_allows_site_wildcard,
+)
 from smartsite_ai.tools.source_operator import (
     _load_bindings,
     _local_path,
@@ -40,6 +45,7 @@ from smartsite_ai.training.dataset_integrity import is_link_like
 _HEADER = "x-smartsite-camera-id"
 _POST = {"probe", "prepare", "commit", "resume-status", "prepare-resume", "commit-resume"}
 _MEDIA = {"configuration-image", "video-stream", "preview/latest"}
+_LOWER_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
 def _write_private(path: Path, value: dict[str, object]) -> None:
@@ -79,8 +85,9 @@ class SiteSourceOperators:
         self.profile = load_operator_profile(profile_path)
         self.environ = dict(environ)
         self.host, self.capture, _assigned_configuration = _load_bindings(self.profile, environ)
-        self.site = str(self.profile.site_id)
-        if (self.site, "*") not in self.host.scopes:
+        self.site = str(self.profile.site_id).lower()
+        self.global_site_scope = has_global_site_scope(self.host.scopes)
+        if not scope_allows_site_wildcard(self.host.scopes, self.site):
             raise ValueError("Site enrollment requires an explicit Site wildcard")
         self.token = _secret(environ, "SMARTSITE_AI_SOURCE_CONTROL_TOKEN")
         self.preview_token = _secret(environ, "SMARTSITE_AI_PREVIEW_SERVICE_TOKEN")
@@ -89,10 +96,12 @@ class SiteSourceOperators:
         assert isinstance(driver, SourceProcessDriver)
         self.apps = {self.profile.camera_external_id: app}
         self.drivers = {self.profile.camera_external_id: driver}
-        self.identities = {self.profile.camera_external_id: str(self.profile.camera_id)}
+        self.identities = {self.profile.camera_external_id: str(self.profile.camera_id).lower()}
+        self.sites = {self.profile.camera_external_id: self.site}
         self.ports = {self.profile.camera_external_id: self.profile.preview_port}
         self.closed = False
         self.operations = asyncio.Lock()
+        self.browser_workers: BrowserWorkerHostManager | None = None
         if self.root.exists():
             _directory(self.root)
             entries = list(
@@ -102,24 +111,43 @@ class SiteSourceOperators:
                 raise ValueError("Enrollment capacity exceeded")
             for entry in entries:
                 _directory(entry)
-                camera = str(UUID(entry.name))
+                camera = entry.name
+                if _LOWER_UUID_RE.fullmatch(camera) is None:
+                    raise ValueError("Enrolled camera attribution changed")
                 saved = load_operator_profile(entry / "operator-profile.json")
+                saved_site = str(saved.site_id).lower()
+                if not self.allows_site(saved_site):
+                    raise ValueError("Persisted enrolled camera Site is not authorized")
                 if (
-                    str(saved.camera_id) != camera
+                    str(saved.camera_id).lower() != camera
                     or saved.preview_port not in self.profile.enrollment_preview_ports
                 ):
                     raise ValueError("Enrolled camera attribution changed")
-                self.bind(saved.camera_external_id, camera, saved.preview_port)
+                self.bind(saved.camera_external_id, camera, saved.preview_port, site=saved_site)
         self.browser_workers = (
             BrowserWorkerHostManager(
                 profile=self.profile,
                 host=self.host,
                 environ=self.environ,
                 has_active_physical_camera=self._has_active_physical_camera,
+                has_physical_binding_conflict=self._has_physical_binding_conflict,
             )
             if self.profile.browser_worker_preview_ports
             else None
         )
+        if self.browser_workers is not None:
+            for external, camera in self.identities.items():
+                if self.browser_workers.has_camera_site_conflict(
+                    self.sites[external], camera, external
+                ):
+                    raise ValueError("Conflicting physical and browser worker Site attribution")
+
+    def allows_site(self, site_id: str) -> bool:
+        if _LOWER_UUID_RE.fullmatch(site_id) is None:
+            return False
+        if self.global_site_scope:
+            return True
+        return site_id == self.site and (self.site, "*") in self.host.scopes
 
     def _has_active_physical_camera(self, camera_id: str) -> bool:
         return any(
@@ -127,15 +155,37 @@ class SiteSourceOperators:
             for external, driver in self.drivers.items()
         )
 
-    def bind(self, external: str, camera: str, port: int | None = None) -> None:
+    def _has_physical_binding_conflict(
+        self, site_id: str, camera_id: str, camera_external_id: str
+    ) -> bool:
+        if camera_external_id in self.identities and (
+            self.identities[camera_external_id] != camera_id
+            or self.sites[camera_external_id] != site_id
+        ):
+            return True
+        return any(
+            cam == camera_id and (ext != camera_external_id or self.sites[ext] != site_id)
+            for ext, cam in self.identities.items()
+        )
+
+    def bind(
+        self, external: str, camera: str, port: int | None = None, *, site: str | None = None
+    ) -> None:
         if self.closed:
             raise ValueError("Operator stopped")
+        target_site = self.site if site is None else site
+        if not self.allows_site(target_site) or _LOWER_UUID_RE.fullmatch(camera) is None:
+            raise ValueError("Invalid camera binding")
         if external in self.identities:
-            if self.identities[external] != camera:
+            if self.identities[external] != camera or self.sites[external] != target_site:
                 raise ValueError("Camera binding changed")
             return
         if camera in self.identities.values():
             raise ValueError("Camera UUID already bound")
+        if self.browser_workers is not None and self.browser_workers.has_camera_site_conflict(
+            target_site, camera, external
+        ):
+            raise ValueError("Camera binding conflicts with browser worker attribution")
         available = [
             p for p in self.profile.enrollment_preview_ports if p not in self.ports.values()
         ]
@@ -150,11 +200,15 @@ class SiteSourceOperators:
         # Every child retains the same configured physical-source lease, conservatively
         # excluding concurrent capture even when distinct URLs might be independent.
         runtime = json.loads(_read_document(self.profile.runtime_manifest, 65_536))
-        runtime["cameras"][0].update(
+        camera_doc = runtime["cameras"][0]
+        tracked_v17 = dict(camera_doc["trackedV17"])
+        tracked_v17["siteId"] = target_site
+        camera_doc.update(
             cameraId=camera,
             cameraExternalId=external,
             streamId="camera-" + camera,
             assignedConfiguration=True,
+            trackedV17=tracked_v17,
             outbox=str(directory / "outbox.sqlite"),
             evidenceDir=str(evidence),
             generationCredentialFile=str(directory / "credential.json"),
@@ -163,6 +217,7 @@ class SiteSourceOperators:
         profile.pop("enrollmentPreviewPorts", None)
         profile.pop("browserWorkerPreviewPorts", None)
         profile.update(
+            siteId=target_site,
             cameraId=camera,
             cameraExternalId=external,
             captureManifest=str(directory / "capture-manifest.json"),
@@ -173,10 +228,14 @@ class SiteSourceOperators:
         _write_private(directory / "capture-manifest.json", capture)
         _write_private(directory / "runtime-manifest.json", runtime)
         _write_private(directory / "operator-profile.json", profile)
-        app, driver = build_operator_app(directory / "operator-profile.json", self.environ)
+        app, driver = build_operator_app(
+            directory / "operator-profile.json", self.environ, _single=True
+        )
         assert isinstance(driver, SourceProcessDriver)
         self.apps[external], self.drivers[external] = app, driver
-        self.identities[external], self.ports[external] = camera, selected
+        self.identities[external] = camera
+        self.sites[external] = target_site
+        self.ports[external] = selected
 
     async def close(self) -> None:
         self.closed = True
@@ -263,7 +322,8 @@ def build_site_operator_app(
         if not _authorized(request, owners.token):
             return _error(401, "UNAUTHENTICATED")
         if (
-            site != owners.site
+            not owners.allows_site(site)
+            or external == "*"
             or not external.strip()
             or not external.isprintable()
             or len(external) > 128
@@ -276,17 +336,22 @@ def build_site_operator_app(
         values = request.headers.getlist(_HEADER)
         if len(values) > 1:
             return _error(400, "INVALID_CAMERA_BINDING")
-        if not values and external == owners.profile.camera_external_id:
-            camera = str(owners.profile.camera_id)
+        if not values and site == owners.site and external == owners.profile.camera_external_id:
+            camera = str(owners.profile.camera_id).lower()
         else:
-            try:
-                camera = str(UUID(values[0])) if len(values) == 1 else ""
-                if not camera:
-                    raise ValueError()
-            except (ValueError, TypeError):
+            if len(values) != 1 or _LOWER_UUID_RE.fullmatch(values[0]) is None:
                 return _error(400, "INVALID_CAMERA_BINDING")
-        if (external in owners.identities and owners.identities[external] != camera) or (
-            camera in owners.identities.values() and owners.identities.get(external) != camera
+            camera = values[0]
+        if (
+            (
+                external in owners.identities
+                and (owners.identities[external] != camera or owners.sites[external] != site)
+            )
+            or any(ext != external and cam == camera for ext, cam in owners.identities.items())
+            or (
+                owners.browser_workers is not None
+                and owners.browser_workers.has_camera_site_conflict(site, camera, external)
+            )
         ):
             return _error(409, "CAMERA_BINDING_CONFLICT")
         if owners.closed:
@@ -312,7 +377,7 @@ def build_site_operator_app(
             if operation != "probe":
                 return _error(409, "CAMERA_UNBOUND")
             try:
-                owners.bind(external, camera)
+                owners.bind(external, camera, site=site)
             except (ValueError, OSError):
                 return _error(409, "CAMERA_BINDING_UNAVAILABLE")
         target = owners.apps.get(external, observer)

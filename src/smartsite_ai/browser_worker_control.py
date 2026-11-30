@@ -30,7 +30,7 @@ from smartsite_ai.integrations.backend_configuration_client import BackendConfig
 from smartsite_ai.integrations.worker_generation import WorkerGenerationCredential
 from smartsite_ai.runtime.browser_reader_assignment import BrowserReaderAssignment
 from smartsite_ai.runtime.manifest import load_manifest_bytes, parse_manifest
-from smartsite_ai.tools.run_source_control import HostManifest
+from smartsite_ai.tools.run_source_control import GLOBAL_SITE_SCOPE, HostManifest
 from smartsite_ai.training.dataset_integrity import DatasetIntegrityError, is_link_like
 
 BROWSER_RUNTIME_TARGET: tuple[str, ...] = ("-m", "smartsite_ai.tools.run_camera_runtime")
@@ -39,10 +39,14 @@ MAX_BROWSER_WORKER_CAPACITY = 2
 MAX_GENERATION_TTL = timedelta(minutes=5)
 STOPPED_TOMBSTONE_TTL = MAX_GENERATION_TTL
 MAX_STOPPED_TOMBSTONES = 256
+MAX_CAMERA_ATTRIBUTIONS = 256
 _MAX_REQUEST_BYTES = 12_000
 _MAX_TOMBSTONE_FILE_BYTES = 131_072
+_MAX_ATTRIBUTION_FILE_BYTES = 65_536
 _TOMBSTONES_FILENAME = "stopped-tombstones.json"
 _TOMBSTONES_TMP_RE = re.compile(r"^\.stopped-tombstones\.json\.\d+\.[0-9a-f]{12}\.tmp$")
+_ATTRIBUTIONS_FILENAME = "camera-attributions.json"
+_ATTRIBUTIONS_TMP_RE = re.compile(r"^\.camera-attributions\.json\.\d+\.[0-9a-f]{12}\.tmp$")
 
 _LOWER_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
@@ -226,11 +230,12 @@ class BrowserWorkerStateReply(BaseModel):
 class _UnresolvedOwnerMarker(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
+    site_id: str = Field(alias="siteId")
     camera_id: str = Field(alias="cameraId")
     generation_id: str = Field(alias="generationId")
     preview_port: int = Field(alias="previewPort", ge=1, le=65535)
 
-    @field_validator("camera_id", "generation_id")
+    @field_validator("site_id", "camera_id", "generation_id")
     @classmethod
     def check_uuid(cls, value: str) -> str:
         return _is_lower_uuid(value)
@@ -239,12 +244,13 @@ class _UnresolvedOwnerMarker(BaseModel):
 class _StoppedTombstone(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
+    site_id: str = Field(alias="siteId")
     camera_id: str = Field(alias="cameraId")
     generation_id: str = Field(alias="generationId")
     stopped_at: str = Field(alias="stoppedAt")
     retain_until: str = Field(alias="retainUntil")
 
-    @field_validator("camera_id", "generation_id")
+    @field_validator("site_id", "camera_id", "generation_id")
     @classmethod
     def check_uuid(cls, value: str) -> str:
         return _is_lower_uuid(value)
@@ -262,8 +268,28 @@ class _StoppedTombstoneStore(BaseModel):
     tombstones: dict[str, _StoppedTombstone]
 
 
+class _CameraAttribution(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    site_id: str = Field(alias="siteId")
+    camera_id: str = Field(alias="cameraId")
+
+    @field_validator("site_id", "camera_id")
+    @classmethod
+    def check_uuid(cls, value: str) -> str:
+        return _is_lower_uuid(value)
+
+
+class _CameraAttributionStore(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    schema_version: Literal["1.0.0"] = Field(alias="schemaVersion")
+    cameras: dict[str, _CameraAttribution]
+
+
 @dataclass(frozen=True, slots=True)
 class _TombstoneRecord:
+    site_id: str
     camera_id: str
     generation_id: str
     stopped_at: str
@@ -275,6 +301,7 @@ class _BrowserWorkerSlot:
     def __init__(
         self,
         *,
+        site_id: str,
         camera_id: str,
         camera_external_id: str,
         generation_id: str,
@@ -285,6 +312,7 @@ class _BrowserWorkerSlot:
         owner_file: Path,
         secret_files: tuple[Path, ...],
     ) -> None:
+        self.site_id = site_id
         self.camera_id = camera_id
         self.camera_external_id = camera_external_id
         self.generation_id = generation_id
@@ -402,6 +430,7 @@ class BrowserWorkerHostManager:
         host: HostManifest,
         environ: Mapping[str, str],
         has_active_physical_camera: Callable[[str], bool] | None = None,
+        has_physical_binding_conflict: Callable[[str, str, str], bool] | None = None,
         launcher: BrowserWorkerLauncher | None = None,
         clock: Callable[[], datetime] | None = None,
         stop_timeout_seconds: float = 5.0,
@@ -415,8 +444,17 @@ class BrowserWorkerHostManager:
         ):
             raise ValueError("Invalid browserWorkerPreviewPorts pool configuration")
         self._site_id = str(profile.site_id).lower()
-        self._scopes = {(str(UUID(s)).lower(), ext) for s, ext in host.scopes}
-        if (self._site_id, "*") not in self._scopes:
+        normalized_scopes: set[tuple[str, str]] = set()
+        for raw_site, raw_ext in host.scopes:
+            if raw_site == "*":
+                if raw_ext != "*":
+                    raise ValueError("Global wildcard scope must be exactly ['*', '*']")
+                normalized_scopes.add(GLOBAL_SITE_SCOPE)
+            else:
+                normalized_scopes.add((str(UUID(raw_site)).lower(), raw_ext))
+        self._scopes = normalized_scopes
+        self._global_site_scope = GLOBAL_SITE_SCOPE in self._scopes
+        if not self._global_site_scope and (self._site_id, "*") not in self._scopes:
             raise ValueError("Browser worker host requires an explicit Site wildcard scope")
 
         backend_url = environ.get("SMARTSITE_AI_BACKEND_INGESTION_URL")
@@ -451,6 +489,9 @@ class BrowserWorkerHostManager:
         self._root = _ensure_private_directory(profile.state_directory / "browser-workers")
         self._preview_ports = ports
         self._has_physical = has_active_physical_camera or (lambda _cid: False)
+        self._has_physical_binding_conflict = has_physical_binding_conflict or (
+            lambda _sid, _cid, _ext: False
+        )
         self._launcher = launcher or _default_launcher
         self._clock = clock or (lambda: datetime.now(UTC))
         self._stop_timeout = stop_timeout_seconds
@@ -462,32 +503,38 @@ class BrowserWorkerHostManager:
         self._unresolved_ports: set[int] = set()
         self._tombstones_path = self._root / _TOMBSTONES_FILENAME
         self._stopped_tombstones: dict[str, _TombstoneRecord] = {}
+        self._attributions_path = self._root / _ATTRIBUTIONS_FILENAME
+        self._camera_sites: dict[str, str] = {}
         self._closed = False
         self._load_unresolved_and_scrub_secrets()
 
+    @staticmethod
+    def _read_private_json_doc(path: Path, max_bytes: int) -> object:
+        if is_link_like(path) or not path.is_file():
+            raise ValueError()
+        norm = (lambda p: str(p).lower()) if os.name == "nt" else str
+        if norm(path.resolve(strict=True)) != norm(path):
+            raise ValueError()
+        descriptor = os.open(
+            path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        )
+        with os.fdopen(descriptor, "rb") as handle:
+            meta = os.fstat(handle.fileno())
+            if (
+                not stat.S_ISREG(meta.st_mode)
+                or meta.st_size > max_bytes
+                or meta.st_nlink != 1
+                or (os.name != "nt" and (meta.st_mode & 0o077 or meta.st_uid != os.getuid()))
+            ):
+                raise ValueError()
+            raw = handle.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise ValueError()
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
+
     def _read_stopped_tombstones(self, path: Path) -> dict[str, _TombstoneRecord]:
         try:
-            if is_link_like(path) or not path.is_file():
-                raise ValueError()
-            norm = (lambda p: str(p).lower()) if os.name == "nt" else str
-            if norm(path.resolve(strict=True)) != norm(path):
-                raise ValueError()
-            descriptor = os.open(
-                path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-            )
-            with os.fdopen(descriptor, "rb") as handle:
-                meta = os.fstat(handle.fileno())
-                if (
-                    not stat.S_ISREG(meta.st_mode)
-                    or meta.st_size > _MAX_TOMBSTONE_FILE_BYTES
-                    or meta.st_nlink != 1
-                    or (os.name != "nt" and (meta.st_mode & 0o077 or meta.st_uid != os.getuid()))
-                ):
-                    raise ValueError()
-                raw = handle.read(_MAX_TOMBSTONE_FILE_BYTES + 1)
-                if len(raw) > _MAX_TOMBSTONE_FILE_BYTES:
-                    raise ValueError()
-            doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
+            doc = self._read_private_json_doc(path, _MAX_TOMBSTONE_FILE_BYTES)
             store = _StoppedTombstoneStore.model_validate(doc)
             if len(store.tombstones) > MAX_STOPPED_TOMBSTONES:
                 raise ValueError()
@@ -502,6 +549,7 @@ class BrowserWorkerHostManager:
                     raise ValueError()
                 if retain_dt > now:
                     loaded[key] = _TombstoneRecord(
+                        site_id=entry.site_id,
                         camera_id=entry.camera_id,
                         generation_id=entry.generation_id,
                         stopped_at=entry.stopped_at,
@@ -514,29 +562,26 @@ class BrowserWorkerHostManager:
                 "Invalid browser worker stopped tombstones; operator reconciliation required"
             ) from None
 
+    def _read_camera_attributions(self, path: Path) -> dict[str, str]:
+        try:
+            doc = self._read_private_json_doc(path, _MAX_ATTRIBUTION_FILE_BYTES)
+            store = _CameraAttributionStore.model_validate(doc)
+            if len(store.cameras) > MAX_CAMERA_ATTRIBUTIONS:
+                raise ValueError()
+            loaded: dict[str, str] = {}
+            for key, entry in store.cameras.items():
+                if key != entry.camera_id:
+                    raise ValueError()
+                loaded[entry.camera_id] = entry.site_id
+            return loaded
+        except (OSError, DatasetIntegrityError, ValueError, UnicodeDecodeError):
+            raise ValueError(
+                "Invalid browser worker camera attributions; operator reconciliation required"
+            ) from None
+
     def _read_owner_marker(self, path: Path, *, expected_camera_id: str) -> _UnresolvedOwnerMarker:
         try:
-            if is_link_like(path) or not path.is_file():
-                raise ValueError()
-            norm = (lambda p: str(p).lower()) if os.name == "nt" else str
-            if norm(path.resolve(strict=True)) != norm(path):
-                raise ValueError()
-            descriptor = os.open(
-                path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-            )
-            with os.fdopen(descriptor, "rb") as handle:
-                meta = os.fstat(handle.fileno())
-                if (
-                    not stat.S_ISREG(meta.st_mode)
-                    or meta.st_size > 4096
-                    or meta.st_nlink != 1
-                    or (os.name != "nt" and (meta.st_mode & 0o077 or meta.st_uid != os.getuid()))
-                ):
-                    raise ValueError()
-                raw = handle.read(4097)
-                if len(raw) > 4096:
-                    raise ValueError()
-            doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
+            doc = self._read_private_json_doc(path, 4096)
             marker = _UnresolvedOwnerMarker.model_validate(doc)
             if (
                 marker.camera_id != expected_camera_id
@@ -558,11 +603,18 @@ class BrowserWorkerHostManager:
             raise ValueError(
                 "Browser worker state directory is unavailable; operator reconciliation required"
             ) from None
+        loaded_markers: list[_UnresolvedOwnerMarker] = []
         for entry in entries:
             if entry.name == _TOMBSTONES_FILENAME:
                 self._stopped_tombstones = self._read_stopped_tombstones(entry)
                 continue
-            if _TOMBSTONES_TMP_RE.fullmatch(entry.name) is not None:
+            if entry.name == _ATTRIBUTIONS_FILENAME:
+                self._camera_sites = self._read_camera_attributions(entry)
+                continue
+            if (
+                _TOMBSTONES_TMP_RE.fullmatch(entry.name) is not None
+                or _ATTRIBUTIONS_TMP_RE.fullmatch(entry.name) is not None
+            ):
                 with suppress(OSError, DatasetIntegrityError):
                     if not is_link_like(entry) and not entry.is_dir():
                         entry.unlink(missing_ok=True)
@@ -583,24 +635,53 @@ class BrowserWorkerHostManager:
                 if item.name.endswith(("-generation.json", "-reader.json", "-manifest.json")):
                     _unlink_files((item,))
                 elif item.name.endswith("-owner.json"):
-                    marker = self._read_owner_marker(item, expected_camera_id=entry.name)
-                    if (
-                        marker.generation_id in self._unresolved_by_gen
-                        or marker.preview_port in self._unresolved_ports
-                    ):
-                        raise ValueError(
-                            "Conflicting browser worker ownership markers; "
-                            "operator reconciliation required"
-                        )
-                    self._unresolved_by_gen[marker.generation_id] = marker
-                    self._unresolved_by_camera.setdefault(marker.camera_id, []).append(marker)
-                    self._unresolved_ports.add(marker.preview_port)
+                    loaded_markers.append(
+                        self._read_owner_marker(item, expected_camera_id=entry.name)
+                    )
+
+        for marker in loaded_markers:
+            if not self._site_allowed(marker.site_id):
+                raise ValueError(
+                    "Persisted browser worker ownership marker Site is not authorized; "
+                    "operator reconciliation required"
+                )
+            if (
+                marker.generation_id in self._unresolved_by_gen
+                or marker.preview_port in self._unresolved_ports
+            ):
+                raise ValueError(
+                    "Conflicting browser worker ownership markers; operator reconciliation required"
+                )
+            prior_site = self._camera_sites.get(marker.camera_id)
+            if prior_site is not None and prior_site != marker.site_id:
+                raise ValueError(
+                    "Conflicting browser worker camera attribution; "
+                    "operator reconciliation required"
+                )
+            self._camera_sites[marker.camera_id] = marker.site_id
+            self._unresolved_by_gen[marker.generation_id] = marker
+            self._unresolved_by_camera.setdefault(marker.camera_id, []).append(marker)
+            self._unresolved_ports.add(marker.preview_port)
+
+    def _persist_camera_attributions_locked(self, camera_sites: Mapping[str, str]) -> None:
+        doc = {
+            "schemaVersion": "1.0.0",
+            "cameras": {
+                cam_id: {"siteId": site_id, "cameraId": cam_id}
+                for cam_id, site_id in sorted(camera_sites.items())
+            },
+        }
+        raw = (json.dumps(doc, separators=(",", ":")) + "\n").encode("utf-8")
+        if len(raw) > _MAX_ATTRIBUTION_FILE_BYTES:
+            raise BrowserWorkerError(503, "BROWSER_WORKER_UNCONFIRMED")
+        _write_private_json_bytes(self._attributions_path, raw)
 
     def _persist_tombstones_locked(self, tombstones: Mapping[str, _TombstoneRecord]) -> None:
         doc = {
             "schemaVersion": "1.0.0",
             "tombstones": {
                 gid: {
+                    "siteId": rec.site_id,
                     "cameraId": rec.camera_id,
                     "generationId": rec.generation_id,
                     "stoppedAt": rec.stopped_at,
@@ -626,6 +707,7 @@ class BrowserWorkerHostManager:
     def _record_stopped_tombstone_locked(
         self,
         *,
+        site_id: str,
         camera_id: str,
         generation_id: str,
         min_retain_until: datetime | None = None,
@@ -641,10 +723,13 @@ class BrowserWorkerHostManager:
 
         if generation_id in pruned:
             existing = pruned[generation_id]
+            if existing.site_id != site_id or existing.camera_id != camera_id:
+                raise BrowserWorkerError(409, "BROWSER_WORKER_CONFLICT")
             if existing.retain_until_dt >= target_retain:
                 self._stopped_tombstones = pruned
                 return
             pruned[generation_id] = _TombstoneRecord(
+                site_id=existing.site_id,
                 camera_id=existing.camera_id,
                 generation_id=generation_id,
                 stopped_at=existing.stopped_at,
@@ -656,6 +741,7 @@ class BrowserWorkerHostManager:
                 raise BrowserWorkerError(503, "BROWSER_WORKER_UNCONFIRMED")
             stopped_dt = _floor_utc_ms(now)
             pruned[generation_id] = _TombstoneRecord(
+                site_id=site_id,
                 camera_id=camera_id,
                 generation_id=generation_id,
                 stopped_at=_format_utc_ms(stopped_dt),
@@ -669,13 +755,41 @@ class BrowserWorkerHostManager:
             raise BrowserWorkerError(503, "BROWSER_WORKER_UNCONFIRMED") from None
         self._stopped_tombstones = pruned
 
+    def _site_allowed(self, site_id: str) -> bool:
+        if _LOWER_UUID_RE.fullmatch(site_id) is None:
+            return False
+        if self._global_site_scope:
+            return True
+        return site_id == self._site_id and (site_id, "*") in self._scopes
+
     def _assert_scope(self, site_id: str) -> None:
-        if site_id != self._site_id or (site_id, "*") not in self._scopes:
+        if not self._site_allowed(site_id):
             raise BrowserWorkerError(404, "BROWSER_WORKER_SCOPE_NOT_FOUND")
+
+    def has_camera_site_conflict(
+        self, site_id: str, camera_id: str, camera_external_id: str
+    ) -> bool:
+        prior_site = self._camera_sites.get(camera_id)
+        if prior_site is not None and prior_site != site_id:
+            return True
+        for slot in self._slots.values():
+            if slot.camera_id == camera_id and (
+                slot.site_id != site_id or slot.camera_external_id != camera_external_id
+            ):
+                return True
+            if slot.camera_external_id == camera_external_id and (
+                slot.site_id != site_id or slot.camera_id != camera_id
+            ):
+                return True
+        return any(
+            marker.camera_id == camera_id and marker.site_id != site_id
+            for marker in self._unresolved_by_gen.values()
+        )
 
     def _derive_manifest_bytes(
         self,
         *,
+        site_id: str,
         camera_id: str,
         camera_external_id: str,
         outbox_path: Path,
@@ -684,6 +798,9 @@ class BrowserWorkerHostManager:
     ) -> bytes:
         doc = json.loads(json.dumps(self._template_doc))
         camera = dict(doc["cameras"][0])
+        tracked_v17 = dict(camera["trackedV17"])
+        tracked_v17["siteId"] = site_id
+        camera["trackedV17"] = tracked_v17
         camera["streamId"] = f"browser-{camera_id}"
         camera["cameraId"] = camera_id
         camera["cameraExternalId"] = camera_external_id
@@ -712,6 +829,7 @@ class BrowserWorkerHostManager:
             _unlink_files(slot.secret_files)
             try:
                 self._record_stopped_tombstone_locked(
+                    site_id=slot.site_id,
                     camera_id=slot.camera_id,
                     generation_id=slot.generation_id,
                     min_retain_until=slot.expires_at,
@@ -758,6 +876,7 @@ class BrowserWorkerHostManager:
                 _unlink_files(slot.secret_files)
                 try:
                     self._record_stopped_tombstone_locked(
+                        site_id=slot.site_id,
                         camera_id=slot.camera_id,
                         generation_id=slot.generation_id,
                         min_retain_until=slot.expires_at,
@@ -812,6 +931,21 @@ class BrowserWorkerHostManager:
         except asyncio.CancelledError:
             raise
 
+    def _assert_site_attribution_locked(
+        self, site_id: str, camera_id: str, generation_id: str
+    ) -> None:
+        prior_site = self._camera_sites.get(camera_id)
+        if prior_site is not None and prior_site != site_id:
+            raise BrowserWorkerError(409, "BROWSER_WORKER_CONFLICT")
+        existing = self._slots.get(camera_id)
+        if existing is not None and existing.site_id != site_id:
+            raise BrowserWorkerError(409, "BROWSER_WORKER_CONFLICT")
+        marked = self._unresolved_by_gen.get(generation_id)
+        if marked is not None and (marked.site_id != site_id or marked.camera_id != camera_id):
+            raise BrowserWorkerError(409, "BROWSER_WORKER_CONFLICT")
+        if any(m.site_id != site_id for m in self._unresolved_by_camera.get(camera_id, ())):
+            raise BrowserWorkerError(409, "BROWSER_WORKER_CONFLICT")
+
     async def start(
         self, site_id: str, camera_id: str, generation_id: str, body: BrowserWorkerStartRequest
     ) -> BrowserWorkerStateReply:
@@ -865,6 +999,9 @@ class BrowserWorkerHostManager:
             self._reap_dead_locked()
             if self._closed:
                 raise BrowserWorkerError(503, "BROWSER_WORKER_UNAVAILABLE")
+            self._assert_site_attribution_locked(site_id, camera_id, generation_id)
+            if self._has_physical_binding_conflict(site_id, camera_id, body.camera_external_id):
+                raise BrowserWorkerError(409, "BROWSER_WORKER_CONFLICT")
             if generation_id in self._unresolved_by_gen or camera_id in self._unresolved_by_camera:
                 raise BrowserWorkerError(503, "BROWSER_WORKER_UNCONFIRMED")
             if self._is_tombstoned_locked(generation_id):
@@ -884,6 +1021,7 @@ class BrowserWorkerHostManager:
                     expired_task = await self._begin_stop(existing, cancel_watchdog=True)
             if expired_task is None:
                 return await self._start_locked(
+                    site_id=site_id,
                     camera_id=camera_id,
                     camera_external_id=body.camera_external_id,
                     generation_id=generation_id,
@@ -902,6 +1040,7 @@ class BrowserWorkerHostManager:
         async with self._lock:
             self._reap_dead_locked()
             return await self._start_locked(
+                site_id=site_id,
                 camera_id=camera_id,
                 camera_external_id=body.camera_external_id,
                 generation_id=generation_id,
@@ -914,6 +1053,7 @@ class BrowserWorkerHostManager:
     async def _start_locked(
         self,
         *,
+        site_id: str,
         camera_id: str,
         camera_external_id: str,
         generation_id: str,
@@ -924,6 +1064,9 @@ class BrowserWorkerHostManager:
     ) -> BrowserWorkerStateReply:
         if self._closed:
             raise BrowserWorkerError(503, "BROWSER_WORKER_UNAVAILABLE")
+        self._assert_site_attribution_locked(site_id, camera_id, generation_id)
+        if self._has_physical_binding_conflict(site_id, camera_id, camera_external_id):
+            raise BrowserWorkerError(409, "BROWSER_WORKER_CONFLICT")
         if generation_id in self._unresolved_by_gen or camera_id in self._unresolved_by_camera:
             raise BrowserWorkerError(503, "BROWSER_WORKER_UNCONFIRMED")
         if self._is_tombstoned_locked(generation_id):
@@ -955,6 +1098,11 @@ class BrowserWorkerHostManager:
         total_slots = len(self._slots) + len(self._unresolved_by_gen)
         if available_port is None or total_slots >= len(self._preview_ports):
             raise BrowserWorkerError(503, "BROWSER_WORKER_CAPACITY_EXCEEDED")
+        if (
+            camera_id not in self._camera_sites
+            and len(self._camera_sites) >= MAX_CAMERA_ATTRIBUTIONS
+        ):
+            raise BrowserWorkerError(503, "BROWSER_WORKER_CAPACITY_EXCEEDED")
 
         cam_dir = _ensure_private_directory(self._root / camera_id)
         evidence_dir = _ensure_private_directory(cam_dir / "evidence")
@@ -966,6 +1114,7 @@ class BrowserWorkerHostManager:
         secret_files = (generation_file, reader_file, manifest_file)
 
         manifest_bytes = self._derive_manifest_bytes(
+            site_id=site_id,
             camera_id=camera_id,
             camera_external_id=camera_external_id,
             outbox_path=outbox_path,
@@ -975,6 +1124,7 @@ class BrowserWorkerHostManager:
         owner_bytes = (
             json.dumps(
                 {
+                    "siteId": site_id,
                     "cameraId": camera_id,
                     "generationId": generation_id,
                     "previewPort": available_port,
@@ -986,7 +1136,14 @@ class BrowserWorkerHostManager:
         gen_bytes = (json.dumps(gen_payload, separators=(",", ":")) + "\n").encode("utf-8")
         reader_bytes = (json.dumps(reader_payload, separators=(",", ":")) + "\n").encode("utf-8")
 
+        added_attribution = False
+        prior_sites = dict(self._camera_sites)
         try:
+            if camera_id not in self._camera_sites:
+                next_sites = {**self._camera_sites, camera_id: site_id}
+                self._persist_camera_attributions_locked(next_sites)
+                self._camera_sites = next_sites
+                added_attribution = True
             _write_private_json_bytes(owner_file, owner_bytes)
             _write_private_json_bytes(manifest_file, manifest_bytes)
             _write_private_json_bytes(generation_file, gen_bytes)
@@ -1014,9 +1171,14 @@ class BrowserWorkerHostManager:
                 raise RuntimeError("Browser worker exited on startup")
         except Exception:
             _unlink_files((owner_file, *secret_files))
+            if added_attribution:
+                self._camera_sites = prior_sites
+                with suppress(BrowserWorkerError):
+                    self._persist_camera_attributions_locked(prior_sites)
             raise BrowserWorkerError(500, "BROWSER_WORKER_START_FAILED") from None
 
         slot = _BrowserWorkerSlot(
+            site_id=site_id,
             camera_id=camera_id,
             camera_external_id=camera_external_id,
             generation_id=generation_id,
@@ -1039,17 +1201,19 @@ class BrowserWorkerHostManager:
             if self._closed:
                 raise BrowserWorkerError(503, "BROWSER_WORKER_UNAVAILABLE")
             self._reap_dead_locked()
+            self._assert_site_attribution_locked(site_id, camera_id, generation_id)
             if generation_id in self._unresolved_by_gen:
                 raise BrowserWorkerError(503, "BROWSER_WORKER_UNCONFIRMED")
             if any(
-                s.generation_id == generation_id and s.camera_id != camera_id
+                s.generation_id == generation_id
+                and (s.camera_id != camera_id or s.site_id != site_id)
                 for s in self._slots.values()
             ):
                 raise BrowserWorkerError(409, "BROWSER_WORKER_CONFLICT")
             slot = self._slots.get(camera_id)
             if slot is None or slot.generation_id != generation_id:
                 self._record_stopped_tombstone_locked(
-                    camera_id=camera_id, generation_id=generation_id
+                    site_id=site_id, camera_id=camera_id, generation_id=generation_id
                 )
                 return BrowserWorkerStateReply(state="STOPPED", generationId=generation_id)
             if slot.uncertain:
@@ -1069,6 +1233,7 @@ class BrowserWorkerHostManager:
             if self._closed:
                 raise BrowserWorkerError(503, "BROWSER_WORKER_UNAVAILABLE")
             self._reap_dead_locked()
+            self._assert_site_attribution_locked(site_id, camera_id, generation_id)
             if generation_id in self._unresolved_by_gen:
                 raise BrowserWorkerError(503, "BROWSER_WORKER_UNCONFIRMED")
             slot = self._slots.get(camera_id)

@@ -799,6 +799,7 @@ async def test_real_synthetic_subprocess_lifecycle_preview_proxy_and_restart_cle
             assert reader_doc["cameraId"] == cam1
             owner_doc = json.loads((cam_dir / f"{gen1}-owner.json").read_text(encoding="utf-8"))
             assert owner_doc == {
+                "siteId": site_id,
                 "cameraId": cam1,
                 "generationId": gen1,
                 "previewPort": ports[0],
@@ -965,7 +966,14 @@ async def test_real_synthetic_subprocess_lifecycle_preview_proxy_and_restart_cle
     stale_secret.write_text('{"workerGenerationId":"' + gen3 + '"}', encoding="utf-8")
     stale_owner = stale_dir / f"{gen3}-owner.json"
     stale_owner.write_text(
-        json.dumps({"cameraId": cam1, "generationId": gen3, "previewPort": ports[0]}),
+        json.dumps(
+            {
+                "siteId": site_id,
+                "cameraId": cam1,
+                "generationId": gen3,
+                "previewPort": ports[0],
+            }
+        ),
         encoding="utf-8",
     )
     app_restarted, owners_restarted = op.build_operator_app(profile_path, env)
@@ -1199,6 +1207,7 @@ async def test_stop_before_start_durable_tombstone_restart_and_bounded_capacity(
             store_doc = json.loads(raw_store)
             assert store_doc["schemaVersion"] == "1.0.0"
             entry = store_doc["tombstones"][gen_race]
+            assert entry["siteId"] == site1
             assert entry["cameraId"] == cam1
             assert entry["generationId"] == gen_race
             retain_dt = datetime.fromisoformat(f"{entry['retainUntil'][:-1]}+00:00")
@@ -1543,3 +1552,261 @@ async def test_stop_before_start_durable_tombstone_restart_and_bounded_capacity(
     with pytest.raises(ValueError):
         mod.BrowserWorkerHostManager(profile=prof_bad, host=host_bad, environ=e_bad)
     assert bad_store.exists()
+
+
+@pytest.mark.anyio
+async def test_global_site_scope_browser_workers_two_sites_and_attribution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fake_capture(_source: str, _live: bool):
+        return {
+            "width": 2,
+            "height": 2,
+            "capturedAt": datetime.now(UTC).isoformat(),
+            "imageDataUrl": "data:image/jpeg;base64,/9j/2Q==",
+        }
+
+    mod = _mod()
+    op = _op()
+    monkeypatch.setattr("smartsite_ai.tools.run_source_control.capture_source", fake_capture)
+    monkeypatch.setattr(mod, "BROWSER_RUNTIME_TARGET", (str(FIXTURE_CHILD),))
+
+    pool_ports = _free_ports(4)
+    browser_ports = pool_ports[:2]
+    enroll_ports = pool_ports[2:]
+    profile_path, doc, env = _configure(
+        tmp_path / "global-browser",
+        scopes=[["*", "*"]],
+        browser_ports=browser_ports,
+        enrollment_ports=enroll_ports,
+    )
+    app, owners = op.build_operator_app(profile_path, env)
+    site_a, site_b, site_c = str(uuid4()), str(uuid4()), str(uuid4())
+    cam_a, cam_b, cam_c = str(uuid4()), str(uuid4()), str(uuid4())
+    gen_a, gen_b, gen_c = str(uuid4()), str(uuid4()), str(uuid4())
+    gen_other = str(uuid4())
+    workers_root = Path(str(doc["stateDirectory"])) / "browser-workers"
+
+    async def _wait_ready(cam_id: str) -> dict[str, Any]:
+        ready = workers_root / cam_id / "synthetic-ready.json"
+        for _ in range(50):
+            if ready.exists():
+                return json.loads(ready.read_text(encoding="utf-8"))
+            await asyncio.sleep(0.05)
+        raise AssertionError(f"Missing ready file for {cam_id}")
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://host"
+        ) as client:
+            # Start real children concurrently for two new Sites using the same host profile
+            ra = await client.post(
+                f"/v1/browser-workers/{site_a}/{cam_a}/{gen_a}/start",
+                headers=_auth_headers(cam_a),
+                json=_payload(
+                    site_id=site_a,
+                    camera_id=cam_a,
+                    generation_id=gen_a,
+                    camera_external_id="global-browser-a",
+                ),
+            )
+            assert ra.status_code == 200
+            rb = await client.post(
+                f"/v1/browser-workers/{site_b}/{cam_b}/{gen_b}/start",
+                headers=_auth_headers(cam_b),
+                json=_payload(
+                    site_id=site_b,
+                    camera_id=cam_b,
+                    generation_id=gen_b,
+                    camera_external_id="global-browser-b",
+                ),
+            )
+            assert rb.status_code == 200
+
+            ready_a = await _wait_ready(cam_a)
+            ready_b = await _wait_ready(cam_b)
+            assert ready_a["siteId"] == site_a
+            assert ready_b["siteId"] == site_b
+            assert ready_a["previewPort"] == browser_ports[0]
+            assert ready_b["previewPort"] == browser_ports[1]
+
+            owner_a = json.loads((workers_root / cam_a / f"{gen_a}-owner.json").read_text())
+            assert owner_a["siteId"] == site_a
+
+            # Per-camera preview checks exact external ID, optional camera header & generation
+            pb = await client.get(
+                "/v1/realtime/preview/latest",
+                params={"cameraExternalId": "global-browser-b"},
+                headers=_preview_headers(cam_b),
+            )
+            assert pb.status_code == 200
+            assert pb.headers.get("x-smartsite-worker-generation") == gen_b
+            assert (
+                await client.get(
+                    "/v1/realtime/preview/latest",
+                    params={"cameraExternalId": "global-browser-b"},
+                    headers=_preview_headers(cam_a),
+                )
+            ).status_code == 400
+            pb_no_hdr = await client.get(
+                "/v1/realtime/preview/latest",
+                params={"cameraExternalId": "global-browser-b"},
+                headers=_preview_headers(),
+            )
+            assert pb_no_hdr.status_code == 200
+            assert pb_no_hdr.headers.get("x-smartsite-worker-generation") == gen_b
+
+            # Bounded capacity stays 2 across all Sites
+            assert (
+                await client.post(
+                    f"/v1/browser-workers/{site_c}/{cam_c}/{gen_c}/start",
+                    headers=_auth_headers(cam_c),
+                    json=_payload(
+                        site_id=site_c,
+                        camera_id=cam_c,
+                        generation_id=gen_c,
+                        camera_external_id="global-browser-c",
+                    ),
+                )
+            ).status_code == 503
+
+            # Cross-Site start/stop/status on cam_a rejected 409 without files or stopping cam_a
+            cross_start = await client.post(
+                f"/v1/browser-workers/{site_b}/{cam_a}/{gen_other}/start",
+                headers=_auth_headers(cam_a),
+                json=_payload(
+                    site_id=site_b,
+                    camera_id=cam_a,
+                    generation_id=gen_other,
+                    camera_external_id="global-browser-rebound",
+                ),
+            )
+            assert cross_start.status_code == 409
+            assert not (workers_root / cam_a / f"{gen_other}-owner.json").exists()
+            assert (
+                await client.post(
+                    f"/v1/browser-workers/{site_b}/{cam_a}/{gen_a}/stop",
+                    headers=_auth_headers(cam_a),
+                    json={},
+                )
+            ).status_code == 409
+            assert (
+                await client.get(
+                    f"/v1/browser-workers/{site_b}/{cam_a}/{gen_a}/status",
+                    headers=_auth_headers(cam_a),
+                )
+            ).status_code == 409
+            assert (
+                await client.get(
+                    f"/v1/browser-workers/{site_a}/{cam_a}/{gen_a}/status",
+                    headers=_auth_headers(cam_a),
+                )
+            ).json() == {"state": "RUNNING", "generationId": gen_a}
+
+            # Stop cam_a cleanly; immutable attribution still blocks cross-Site rebind & physical
+            assert (
+                await client.post(
+                    f"/v1/browser-workers/{site_a}/{cam_a}/{gen_a}/stop",
+                    headers=_auth_headers(cam_a),
+                    json={},
+                )
+            ).json() == {"state": "STOPPED", "generationId": gen_a}
+            assert (workers_root / "camera-attributions.json").exists()
+            assert (
+                await client.post(
+                    f"/v1/browser-workers/{site_b}/{cam_a}/{gen_other}/start",
+                    headers=_auth_headers(cam_a),
+                    json=_payload(
+                        site_id=site_b,
+                        camera_id=cam_a,
+                        generation_id=gen_other,
+                        camera_external_id="global-browser-rebound-after-stop",
+                    ),
+                )
+            ).status_code == 409
+            assert not (workers_root / cam_a / f"{gen_other}-owner.json").exists()
+
+            # Cross-pool physical enrollment on a foreign Site with cam_a fails closed 409
+            assert (
+                await client.post(
+                    f"/v1/source-control/{site_b}/phys-rebind-cam-a/probe",
+                    headers=_auth_headers(cam_a),
+                    json={"kind": "WEBCAM", "deviceId": "usb0"},
+                )
+            ).status_code == 409
+            assert not (Path(str(doc["stateDirectory"])) / "enrolled" / cam_a).exists()
+    finally:
+        await owners.close()
+
+    # Restart restores persisted attribution: blocks cam_a on site_b, allows cam_a on site_a
+    app2, owners2 = op.build_operator_app(profile_path, env)
+    try:
+        gen_retry_ok = str(uuid4())
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app2), base_url="http://host"
+        ) as c2:
+            assert (
+                await c2.post(
+                    f"/v1/browser-workers/{site_b}/{cam_a}/{gen_other}/start",
+                    headers=_auth_headers(cam_a),
+                    json=_payload(
+                        site_id=site_b,
+                        camera_id=cam_a,
+                        generation_id=gen_other,
+                        camera_external_id="restarted-cross-site",
+                    ),
+                )
+            ).status_code == 409
+            assert not (workers_root / cam_a / f"{gen_other}-owner.json").exists()
+            assert (
+                await c2.post(
+                    f"/v1/browser-workers/{site_a}/{cam_a}/{gen_retry_ok}/start",
+                    headers=_auth_headers(cam_a),
+                    json=_payload(
+                        site_id=site_a,
+                        camera_id=cam_a,
+                        generation_id=gen_retry_ok,
+                        camera_external_id="global-browser-a",
+                    ),
+                )
+            ).status_code == 200
+            ready_restart = await _wait_ready(cam_a)
+            assert ready_restart["siteId"] == site_a
+    finally:
+        await owners2.close()
+
+    # Unresolved marker for a foreign Site fails closed if global wildcard scope is revoked
+    stale_dir = workers_root / cam_a
+    stale_gen = str(uuid4())
+    (stale_dir / f"{stale_gen}-owner.json").write_text(
+        json.dumps(
+            {
+                "siteId": site_b,
+                "cameraId": cam_a,
+                "generationId": stale_gen,
+                "previewPort": browser_ports[0],
+            }
+        ),
+        encoding="utf-8",
+    )
+    host_path = Path(str(doc["hostManifest"]))
+    host_doc = json.loads(host_path.read_text(encoding="utf-8"))
+    host_doc["scopes"] = [[doc["siteId"], "*"]]
+    host_path.write_text(json.dumps(host_doc), encoding="utf-8")
+    with pytest.raises(ValueError):
+        op.build_operator_app(profile_path, env)
+
+    # Exact-Site scope denies foreign Sites cleanly before files or spawn
+    ex_path, ex_doc, ex_env = _configure(tmp_path / "exact-browser", browser_ports=_free_ports(1))
+    ex_app, _ = op.build_operator_app(ex_path, ex_env)
+    foreign_s, f_cam, f_gen = str(uuid4()), str(uuid4()), str(uuid4())
+    with TestClient(ex_app) as ec:
+        assert (
+            ec.post(
+                f"/v1/browser-workers/{foreign_s}/{f_cam}/{f_gen}/start",
+                headers=_auth_headers(f_cam),
+                json=_payload(site_id=foreign_s, camera_id=f_cam, generation_id=f_gen),
+            ).status_code
+            == 404
+        )
+        assert not (Path(str(ex_doc["stateDirectory"])) / "browser-workers" / f_cam).exists()

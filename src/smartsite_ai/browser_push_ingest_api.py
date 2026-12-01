@@ -159,10 +159,13 @@ def browser_push_ingest_router(
         active_cameras.add(camera_external_id)
         close_code: int | None = None
         error_code: str | None = None
+        ws_marked = False
         try:
             await websocket.accept(
                 headers=[(b"x-smartsite-worker-generation", binding.generation_id.encode("ascii"))]
             )
+            binding.source.mark_ws_connected()
+            ws_marked = True
             while True:
                 # Re-verify live authority before every frame (zero permission timer cache).
                 if not _binding_still_valid(camera_external_id, binding):
@@ -221,6 +224,8 @@ def browser_push_ingest_router(
                 await websocket.send_text(format_browser_ingest_ack(frame.sequence_number, clock()))
         finally:
             binding.source.clear()
+            if ws_marked:
+                binding.source.mark_ws_disconnected()
             active_cameras.discard(camera_external_id)
             if error_code is not None:
                 with suppress(Exception):

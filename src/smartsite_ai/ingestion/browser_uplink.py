@@ -57,8 +57,10 @@ class BrowserUplinkFrameSource:
         self._camera_external_id = camera_external_id
         self._session_id = session_id
         self._stream: AsyncGenerator[Mapping[str, object], None] | None = None
+        self._revoked_stream: AsyncGenerator[Mapping[str, object], None] | None = None
         self._pending: asyncio.Task[FrameEnvelope | None] | None = None
         self._last_sequence = 0
+        self._revoked = False
 
     @classmethod
     def from_frame_reader(
@@ -93,19 +95,44 @@ class BrowserUplinkFrameSource:
         return self._stream_id
 
     @property
+    def camera_external_id(self) -> str:
+        return self._camera_external_id
+
+    @property
     def assigned_session_id(self) -> UUID:
         return self._session_id
 
     @property
+    def last_sequence(self) -> int:
+        return self._last_sequence
+
+    @property
     def is_connected(self) -> bool:
-        return self._stream is not None
+        return self._stream is not None and not self._revoked
+
+    def advance_sequence_floor(self, sequence: int) -> None:
+        if sequence > self._last_sequence:
+            self._last_sequence = sequence
+
+    def revoke(self) -> None:
+        """Fail-closed permanent revocation: disconnect immediately and block future connects."""
+        self._revoked = True
+        if self._stream is not None:
+            self._revoked_stream = self._stream
+            self._stream = None
+        if self._pending is not None and not self._pending.done():
+            self._pending.cancel()
 
     async def connect(self) -> None:
+        if self._revoked:
+            raise SourceConnectionError("browser uplink source has been revoked")
         if self._stream is not None or self._pending is not None:
             raise SourceConnectionError("browser uplink source is already connected")
         self._stream = self._packets()
 
     async def read_frame(self) -> FrameEnvelope | None:
+        if self._revoked:
+            return None
         stream = self._stream
         if stream is None or self._pending is not None:
             raise SourceReadError("browser uplink source cannot start a read")
@@ -113,15 +140,22 @@ class BrowserUplinkFrameSource:
         self._pending = pending
         try:
             frame = await pending
-            if self._stream is not stream or frame is None:
+            if self._revoked or self._stream is not stream or frame is None:
                 return None
             if frame.sequence_number <= self._last_sequence:
                 raise SourceReadError("Browser frame sequence did not advance")
             self._last_sequence = frame.sequence_number
             return frame
         except asyncio.CancelledError:
+            if not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
             caller = asyncio.current_task()
-            if self._stream is not stream and caller is not None and not caller.cancelling():
+            if (
+                (self._revoked or self._stream is not stream)
+                and caller is not None
+                and not caller.cancelling()
+            ):
                 return None
             raise
         finally:
@@ -146,8 +180,9 @@ class BrowserUplinkFrameSource:
         )
 
     async def close(self) -> None:
-        stream = self._stream
+        stream = self._stream or self._revoked_stream
         self._stream = None
+        self._revoked_stream = None
         if self._pending is not None:
             self._pending.cancel()
             await asyncio.gather(self._pending, return_exceptions=True)
@@ -373,6 +408,10 @@ class BrowserPushFrameSource:
         self._latest: FrameEnvelope | None = None
         self._available = asyncio.Event()
         self._closed_event = asyncio.Event()
+        self._ws_client_connected = False
+        self._ws_connected_event = asyncio.Event()
+        self._ws_disconnected_event = asyncio.Event()
+        self._ws_disconnected_event.set()
         self._push_lock = asyncio.Lock()
         self._pending_read: asyncio.Task[FrameEnvelope | None] | None = None
         self._last_pushed_sequence = 0
@@ -385,12 +424,24 @@ class BrowserPushFrameSource:
         return self._stream_id
 
     @property
+    def camera_external_id(self) -> str:
+        return self._camera_external_id
+
+    @property
     def assigned_session_id(self) -> UUID:
         return self._session_id
 
     @property
+    def read_timeout_seconds(self) -> float:
+        return self._read_timeout
+
+    @property
     def is_connected(self) -> bool:
         return self._connected and not self._closed and not self._revoked
+
+    @property
+    def has_active_ws_client(self) -> bool:
+        return self._ws_client_connected and self.is_connected
 
     @property
     def accepted_count(self) -> int:
@@ -404,11 +455,40 @@ class BrowserPushFrameSource:
     def last_accepted_sequence(self) -> int:
         return self._last_pushed_sequence
 
+    def mark_ws_connected(self) -> None:
+        if self._revoked:
+            return
+        self._ws_client_connected = True
+        self._ws_disconnected_event.clear()
+        self._ws_connected_event.set()
+
+    def mark_ws_disconnected(self) -> None:
+        self._ws_client_connected = False
+        self._ws_connected_event.clear()
+        self._ws_disconnected_event.set()
+
+    async def wait_ws_connected(self) -> None:
+        await self._ws_connected_event.wait()
+
+    async def wait_ws_disconnected(self) -> None:
+        await self._ws_disconnected_event.wait()
+
+    def advance_sequence_floor(self, sequence: int) -> None:
+        if sequence > self._last_pushed_sequence:
+            self._last_pushed_sequence = sequence
+        if sequence > self._last_read_sequence:
+            self._last_read_sequence = sequence
+        if self._latest is not None and self._latest.sequence_number <= sequence:
+            self._latest = None
+            self._available.clear()
+
     async def connect(self) -> None:
         if self._connected or self._pending_read is not None:
             raise SourceConnectionError("browser push source is already connected")
-        if self._closed or self._revoked:
-            raise SourceConnectionError("browser push source has been closed")
+        if self._revoked:
+            raise SourceConnectionError("browser push source has been revoked")
+        self._closed = False
+        self._closed_event.clear()
         self._connected = True
 
     def clear(self) -> None:
@@ -419,19 +499,21 @@ class BrowserPushFrameSource:
     def revoke(self) -> None:
         """Fail-closed revocation: wipe buffered pixels and unblock any waiting reader."""
         self._revoked = True
+        self._closed = True
         self._connected = False
         self._latest = None
         self._available.clear()
+        self.mark_ws_disconnected()
         self._closed_event.set()
 
     async def push_payload(self, payload: bytes) -> FrameEnvelope:
         """Validate, decode, and store latest frame (1-in-flight, drop-old overwrite)."""
-        if self._closed or self._revoked:
+        if not self._connected or self._closed or self._revoked:
             raise BrowserPushFrameError("GENERATION_REVOKED", "browser push source is closed")
         if not isinstance(payload, bytes):
             raise BrowserPushFrameError("UNSUPPORTED_FRAME_TYPE", "binary WS frame required")
         async with self._push_lock:
-            if self._closed or self._revoked:
+            if not self._connected or self._closed or self._revoked:
                 raise BrowserPushFrameError("GENERATION_REVOKED", "browser push source is closed")
             frame = await asyncio.to_thread(
                 decode_browser_push_payload,
@@ -441,7 +523,7 @@ class BrowserPushFrameSource:
                 session_id=self._session_id,
                 now=self._clock(),
             )
-            if self._closed or self._revoked:
+            if not self._connected or self._closed or self._revoked:
                 raise BrowserPushFrameError(
                     "GENERATION_REVOKED", "browser push source closed during decode"
                 )
@@ -477,6 +559,9 @@ class BrowserPushFrameSource:
             self._last_read_sequence = frame.sequence_number
             return frame
         except asyncio.CancelledError:
+            if not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
             caller = asyncio.current_task()
             if (self._closed or self._revoked) and caller is not None and not caller.cancelling():
                 return None
@@ -528,8 +613,244 @@ class BrowserPushFrameSource:
         self._connected = False
         self._latest = None
         self._available.clear()
+        self.mark_ws_disconnected()
         self._closed_event.set()
         pending = self._pending_read
         if pending is not None:
             pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
+
+
+_SWITCH_TRANSPORT = object()
+
+
+class HybridBrowserFrameSource(BrowserUplinkFrameSource):
+    """Prefer authenticated WS push frames with zero HTTP polling; fall back to HTTP pull."""
+
+    def __init__(
+        self,
+        *,
+        push_source: BrowserPushFrameSource,
+        fallback_source: BrowserUplinkFrameSource,
+        read_timeout_seconds: float | None = None,
+    ) -> None:
+        if (
+            push_source.source_id != fallback_source.source_id
+            or push_source.camera_external_id != fallback_source.camera_external_id
+            or push_source.assigned_session_id != fallback_source.assigned_session_id
+        ):
+            raise ValueError("Hybrid browser sources must share stream, camera, and lease identity")
+        timeout = (
+            push_source.read_timeout_seconds
+            if read_timeout_seconds is None
+            else read_timeout_seconds
+        )
+        if not math.isfinite(timeout) or not 0 < timeout <= 30.0:
+            raise ValueError("invalid hybrid browser read timeout")
+        self._push = push_source
+        self._fallback = fallback_source
+        self._stream_id = push_source.source_id
+        self._camera_external_id = push_source.camera_external_id
+        self._session_id = push_source.assigned_session_id
+        self._read_timeout = timeout
+        self._connected = False
+        self._closed = False
+        self._revoked = False
+        self._closed_event = asyncio.Event()
+        self._pending_read: asyncio.Task[FrameEnvelope | None] | None = None
+        self._last_sequence = max(
+            push_source.last_accepted_sequence,
+            fallback_source.last_sequence,
+        )
+
+    @property
+    def source_id(self) -> str:
+        return self._stream_id
+
+    @property
+    def camera_external_id(self) -> str:
+        return self._camera_external_id
+
+    @property
+    def assigned_session_id(self) -> UUID:
+        return self._session_id
+
+    @property
+    def last_sequence(self) -> int:
+        return self._last_sequence
+
+    @property
+    def is_connected(self) -> bool:
+        return (
+            self._connected and not self._closed and not self._revoked and self._push.is_connected
+        )
+
+    @property
+    def has_active_ws_client(self) -> bool:
+        return self._push.has_active_ws_client
+
+    @property
+    def push_source(self) -> BrowserPushFrameSource:
+        return self._push
+
+    @property
+    def fallback_source(self) -> BrowserUplinkFrameSource:
+        return self._fallback
+
+    async def connect(self) -> None:
+        if self._revoked:
+            raise SourceConnectionError("hybrid browser source has been revoked")
+        if self._connected or self._pending_read is not None:
+            raise SourceConnectionError("hybrid browser source is already connected")
+        self._closed = False
+        self._closed_event.clear()
+        if not self._push.is_connected:
+            await self._push.connect()
+        self._connected = True
+
+    def revoke(self) -> None:
+        """Fail-closed permanent revocation of both WS push and HTTP fallback sources."""
+        self._revoked = True
+        self._closed = True
+        self._connected = False
+        self._push.revoke()
+        self._fallback.revoke()
+        self._closed_event.set()
+
+    async def read_frame(self) -> FrameEnvelope | None:
+        if self._closed or self._revoked:
+            return None
+        if not self._connected or self._pending_read is not None:
+            raise SourceReadError("hybrid browser source cannot start a read")
+        pending = asyncio.create_task(self._read_next_frame())
+        self._pending_read = pending
+        try:
+            frame = await pending
+            if self._closed or self._revoked or frame is None:
+                return None
+            if frame.sequence_number <= self._last_sequence:
+                raise SourceReadError("Browser frame sequence did not advance")
+            self._last_sequence = frame.sequence_number
+            self._push.advance_sequence_floor(frame.sequence_number)
+            self._fallback.advance_sequence_floor(frame.sequence_number)
+            return frame
+        except asyncio.CancelledError:
+            if not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+            caller = asyncio.current_task()
+            if (self._closed or self._revoked) and caller is not None and not caller.cancelling():
+                return None
+            raise
+        finally:
+            self._pending_read = None
+
+    async def _read_next_frame(self) -> FrameEnvelope | None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._read_timeout
+        switches = 0
+        while True:
+            if self._closed or self._revoked:
+                return None
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise SourceTimeoutError("hybrid browser source did not supply a frame in time")
+            if self._push.has_active_ws_client:
+                if self._fallback.is_connected:
+                    await self._fallback.close()
+                outcome = await self._read_from_push_until_disconnect(remaining)
+            else:
+                self._fallback.advance_sequence_floor(self._last_sequence)
+                if not self._fallback.is_connected:
+                    await self._fallback.connect()
+                outcome = await self._read_from_fallback_until_ws(remaining)
+            if outcome is _SWITCH_TRANSPORT:
+                if switches < 2:
+                    switches += 1
+                    deadline = loop.time() + self._read_timeout
+                continue
+            return outcome
+
+    async def _read_from_push_until_disconnect(
+        self, remaining: float
+    ) -> FrameEnvelope | None | object:
+        push_task = asyncio.create_task(self._push.read_frame())
+        disconnect_task = asyncio.create_task(self._push.wait_ws_disconnected())
+        close_task = asyncio.create_task(self._closed_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                (push_task, disconnect_task, close_task),
+                timeout=remaining,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            if not done:
+                raise SourceTimeoutError("browser push ingest did not supply a frame in time")
+            if close_task in done or self._closed or self._revoked:
+                return None
+            if push_task in done:
+                frame = push_task.result()
+                if frame is not None:
+                    return frame
+            if disconnect_task in done and not self._closed and not self._revoked:
+                return _SWITCH_TRANSPORT
+            return None
+        except BaseException:
+            for task in (push_task, disconnect_task, close_task):
+                if not task.done():
+                    task.cancel()
+            with suppress(Exception):
+                await asyncio.gather(push_task, disconnect_task, close_task, return_exceptions=True)
+            raise
+
+    async def _read_from_fallback_until_ws(self, remaining: float) -> FrameEnvelope | None | object:
+        fallback_task = asyncio.create_task(self._fallback.read_frame())
+        ws_task = asyncio.create_task(self._push.wait_ws_connected())
+        close_task = asyncio.create_task(self._closed_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                (fallback_task, ws_task, close_task),
+                timeout=remaining,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            if not done:
+                raise SourceTimeoutError("browser uplink did not supply a frame in time")
+            if close_task in done or self._closed or self._revoked:
+                return None
+            if ws_task in done:
+                if self._fallback.is_connected:
+                    await self._fallback.close()
+                return _SWITCH_TRANSPORT
+            frame = fallback_task.result()
+            if frame is None and self._push.has_active_ws_client:
+                if self._fallback.is_connected:
+                    await self._fallback.close()
+                return _SWITCH_TRANSPORT
+            return frame
+        except BaseException:
+            for task in (fallback_task, ws_task, close_task):
+                if not task.done():
+                    task.cancel()
+            with suppress(Exception):
+                await asyncio.gather(fallback_task, ws_task, close_task, return_exceptions=True)
+            raise
+
+    async def close(self) -> None:
+        self._closed = True
+        self._connected = False
+        self._closed_event.set()
+        pending = self._pending_read
+        try:
+            if pending is not None:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+        finally:
+            try:
+                await self._push.close()
+            finally:
+                await self._fallback.close()

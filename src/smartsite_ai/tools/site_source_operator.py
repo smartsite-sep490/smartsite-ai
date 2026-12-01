@@ -12,7 +12,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import SecretStr
 
@@ -20,6 +20,7 @@ from smartsite_ai.browser_worker_control import (
     BrowserWorkerHostManager,
     browser_worker_router,
     parse_realtime_media_query,
+    proxy_browser_ingest,
     proxy_browser_media,
 )
 from smartsite_ai.ingestion.configuration_process_lease import ConfigurationProcessLease
@@ -467,6 +468,13 @@ def build_site_operator_app(
         finally:
             if lease is not None:
                 lease.release()
+
+    @app.websocket("/v1/realtime/browser-ingest")
+    async def browser_ingest(websocket: WebSocket) -> None:
+        if owners.browser_workers is None or owners.closed:
+            await websocket.close(code=1008)
+            return
+        await proxy_browser_ingest(owners.browser_workers, owners.preview_token, websocket)
 
     @app.get("/v1/realtime/{operation:path}")
     async def media(request: Request, operation: str) -> Response:

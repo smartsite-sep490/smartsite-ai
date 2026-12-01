@@ -12,12 +12,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
+from smartsite_ai.browser_push_ingest_api import BrowserPushIngestBinding
 from smartsite_ai.config import Settings
 from smartsite_ai.inference.loading import load_yolo11_detector, load_yolo11_person_detector
 from smartsite_ai.inference.person_anchored import PersonAnchoredPpeDetector
 from smartsite_ai.inference.protocol import DetectorProtocol
 from smartsite_ai.inference.ultralytics_runner import UltralyticsYoloRunner
-from smartsite_ai.ingestion.browser_uplink import BrowserUplinkFrameSource
+from smartsite_ai.ingestion.browser_uplink import (
+    BrowserPushFrameSource,
+    BrowserUplinkFrameSource,
+    HybridBrowserFrameSource,
+)
 from smartsite_ai.ingestion.config import StreamConfig
 from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.ingestion.opencv_source import OpenCvFrameSource
@@ -281,6 +286,38 @@ async def _run_manifest_report(
     runner: UltralyticsYoloRunner | None = None
     person_runner: UltralyticsYoloRunner | None = None
     observers: dict[str, CameraPreviewObserver] = {}
+    browser_push_source: BrowserPushFrameSource | None = None
+    browser_push_bindings: dict[str, BrowserPushIngestBinding] | None = None
+    if (
+        browser_assignment is not None
+        and preview_port is not None
+        and generation_override is not None
+    ):
+        browser_camera = bound.cameras[0]
+        browser_push_source = BrowserPushFrameSource(
+            stream_id=browser_camera.stream_id,
+            camera_external_id=browser_camera.camera_external_id,
+            session_id=browser_assignment.lease_id,
+        )
+        active_generation = generation_override
+
+        def _browser_generation_current() -> bool:
+            try:
+                active_generation.ensure_current(datetime.now(UTC))
+            except RuntimeError:
+                return False
+            return True
+
+        browser_push_bindings = {
+            browser_camera.camera_external_id: BrowserPushIngestBinding(
+                camera_id=str(browser_assignment.camera_id).lower(),
+                camera_external_id=browser_camera.camera_external_id,
+                generation_id=active_generation.worker_generation_id,
+                lease_id=str(browser_assignment.lease_id).lower(),
+                source=browser_push_source,
+                is_current=_browser_generation_current,
+            )
+        }
 
     async def preflight() -> tuple[object, ...] | None:
         failure, prepared = await preflight_manifest(
@@ -396,12 +433,18 @@ async def _run_manifest_report(
                     assignment.reader_secret,
                 )
 
-            return BrowserUplinkFrameSource.from_frame_reader(
+            http_source = BrowserUplinkFrameSource.from_frame_reader(
                 read_packet,
                 stream_id=config.stream_id,
                 camera_external_id=config.camera_external_id,
                 session_id=assignment.lease_id,
             )
+            if browser_push_source is not None:
+                return HybridBrowserFrameSource(
+                    push_source=browser_push_source,
+                    fallback_source=http_source,
+                )
+            return http_source
 
         return assemble_sessions(
             plans,
@@ -427,7 +470,7 @@ async def _run_manifest_report(
             close_model=close_model,
             build_sessions=build_sessions,
         )
-        preview_options = {}
+        preview_options: dict[str, object] = {}
         if source_control_profile is not None and expected_resume is not None:
             preview_options["worker_generation_ids"] = {
                 bound.cameras[
@@ -438,6 +481,8 @@ async def _run_manifest_report(
             preview_options["worker_generation_ids"] = {
                 bound.cameras[0].camera_external_id: generation_override.worker_generation_id
             }
+            if browser_push_bindings is not None:
+                preview_options["browser_push_bindings"] = browser_push_bindings
         if check_only:
             report = await execute_runtime(
                 plan,
@@ -457,6 +502,8 @@ async def _run_manifest_report(
                 **preview_options,
             )
     finally:
+        if browser_push_source is not None:
+            browser_push_source.revoke()
         await _finish_cleanup(close_clients())
 
     return report

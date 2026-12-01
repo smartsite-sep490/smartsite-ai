@@ -1166,9 +1166,19 @@ async def test_run_camera_runtime_passes_browser_worker_generation_to_preview(
     )
     assert code == 0
     assert captured["port"] == 62049
-    assert captured["kwargs"] == {
-        "worker_generation_ids": {camera["cameraExternalId"]: generation["workerGenerationId"]}
+    kwargs = captured["kwargs"]
+    assert isinstance(kwargs, dict)
+    assert set(kwargs) == {"worker_generation_ids", "browser_push_bindings"}
+    assert kwargs["worker_generation_ids"] == {
+        camera["cameraExternalId"]: generation["workerGenerationId"]
     }
+    push_bindings = kwargs["browser_push_bindings"]
+    assert set(push_bindings) == {camera["cameraExternalId"]}
+    binding = push_bindings[camera["cameraExternalId"]]
+    assert binding.camera_id == camera["cameraId"].lower()
+    assert binding.camera_external_id == camera["cameraExternalId"]
+    assert binding.generation_id == generation["workerGenerationId"]
+    assert binding.lease_id == assignment["leaseId"].lower()
 
 
 @pytest.mark.anyio

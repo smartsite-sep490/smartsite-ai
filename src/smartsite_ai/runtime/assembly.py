@@ -12,9 +12,14 @@ from uuid import UUID
 
 from smartsite_ai.core.region_configuration_store import RegionConfigurationStore
 from smartsite_ai.domain.configuration_bundle import CameraConfigurationBundle
+from smartsite_ai.domain.mask_policy_configuration_bundle import MaskCameraPolicyConfigurationBundle
 from smartsite_ai.domain.policy_configuration_bundle import CameraPolicyConfigurationBundle
 from smartsite_ai.evidence.local_publisher import LocalEvidencePublisher
-from smartsite_ai.inference.ppe_profiles import ExperimentalPpeProfile, experimental_ppe_profile
+from smartsite_ai.inference.ppe_profiles import (
+    ExperimentalPpeProfile,
+    SupplementalPpeProfile,
+    experimental_ppe_profile,
+)
 from smartsite_ai.inference.protocol import DetectorProtocol
 from smartsite_ai.ingestion.browser_uplink import BrowserUplinkFrameSource
 from smartsite_ai.ingestion.config import StreamConfig
@@ -62,11 +67,31 @@ class CameraPlan:
     generation: WorkerGenerationCredential | None = None
 
 
+def _ppe_pipeline_for_runtime(
+    *,
+    experimental_model_profile: ExperimentalPpeProfile | None,
+    supplement_model_profile: SupplementalPpeProfile | None,
+    supplement_emit_negatives: bool,
+    allow_mask: bool,
+) -> PpePipeline:
+    if supplement_model_profile is not None:
+        if experimental_model_profile is not None or allow_mask:
+            raise CameraRuntimeError(
+                "Supplemental nov26 profile cannot combine with experimental or v1.8 Mask profiles"
+            )
+        return PpePipeline.for_supplemental_profile(
+            supplement_model_profile, emit_negatives=supplement_emit_negatives
+        )
+    profile = experimental_ppe_profile(experimental_model_profile)
+    return PpePipeline.for_model_profile(profile, allow_mask=allow_mask)
+
+
 async def preflight_manifest(
     bound: BoundManifest,
     *,
     configuration_client_factory: ConfigurationClientFactory,
     policy_v2_client_factory: ConfigurationClientFactory | None = None,
+    policy_v21_client_factory: ConfigurationClientFactory | None = None,
     generation_override: WorkerGenerationCredential | None = None,
     browser_capture_lease: UUID | None = None,
     check_only: bool = False,
@@ -92,9 +117,23 @@ async def preflight_manifest(
             generation_override.ensure_current(datetime.now(UTC))
         for camera in bound.cameras:
             tracked = camera.entry.tracked_v17 is not None
-            factory = policy_v2_client_factory if tracked else configuration_client_factory
+            wire_version = (
+                getattr(camera.entry.tracked_v17, "wire_version", "1.7.0") if tracked else "1.7.0"
+            )
+            is_v18 = tracked and wire_version == "1.8.0"
+            factory = (
+                policy_v21_client_factory
+                if is_v18
+                else policy_v2_client_factory
+                if tracked
+                else configuration_client_factory
+            )
             if factory is None:
-                raise CameraRuntimeError("Tracked v1.7 requires an explicit v2 client")
+                raise CameraRuntimeError(
+                    "Tracked v1.8 requires an explicit v2.1 client"
+                    if is_v18
+                    else "Tracked v1.7 requires an explicit v2 client"
+                )
             client = factory()
             try:
                 generation = generation_override
@@ -128,12 +167,20 @@ async def preflight_manifest(
                         UUID(generation.stream_session_id),
                         browser_capture=is_browser,
                     )
-                profile = experimental_ppe_profile(bound.manifest.experimental_model_profile)
-                store = RegionConfigurationStore(
-                    allow_policy_v2=tracked,
-                    supported_ppe_items=frozenset(
-                        PpePipeline.for_model_profile(profile).supported_items
+                ppe_pipeline = _ppe_pipeline_for_runtime(
+                    experimental_model_profile=bound.manifest.experimental_model_profile,
+                    supplement_model_profile=getattr(
+                        bound.manifest, "supplement_model_profile", None
                     ),
+                    supplement_emit_negatives=bool(
+                        getattr(bound.manifest, "supplement_emit_negatives", False)
+                    ),
+                    allow_mask=is_v18,
+                )
+                store = RegionConfigurationStore(
+                    allow_policy_v2=tracked and not is_v18,
+                    allow_policy_v21=is_v18,
+                    supported_ppe_items=frozenset(ppe_pipeline.supported_items),
                 )
                 poller = CameraConfigurationPoller(
                     client=client,
@@ -149,9 +196,15 @@ async def preflight_manifest(
                 )
                 await poller.refresh()
                 poller.ensure_fresh()
-                if tracked and not isinstance(
-                    await store.get_bundle(camera.camera_external_id),
-                    CameraPolicyConfigurationBundle,
+                fetched_bundle = await store.get_bundle(camera.camera_external_id)
+                if is_v18 and not isinstance(fetched_bundle, MaskCameraPolicyConfigurationBundle):
+                    raise CameraRuntimeError(
+                        "Tracked v1.8 requires a v2.1 Mask configuration bundle"
+                    )
+                if (
+                    tracked
+                    and not is_v18
+                    and not isinstance(fetched_bundle, CameraPolicyConfigurationBundle)
                 ):
                     raise CameraRuntimeError("Tracked v1.7 requires a v2 configuration bundle")
                 await _require_ppe_region(
@@ -190,6 +243,8 @@ def assemble_sessions(
     evidence_max_bytes: int,
     delivery_interval_seconds: float,
     experimental_model_profile: ExperimentalPpeProfile | None = None,
+    supplement_model_profile: SupplementalPpeProfile | None = None,
+    supplement_emit_negatives: bool = False,
     observation_schema_version: Literal["1.0.0", "1.1.0"] = "1.0.0",
     preview_observers: dict[str, CameraPreviewObserver] | None = None,
 ) -> tuple[CameraSession, ...]:
@@ -203,15 +258,30 @@ def assemble_sessions(
         raise CameraRuntimeError("Preview registry must be an empty per-runtime dictionary")
     if experimental_model_profile not in (None, "native-ppe-10", "unified-ppe-15"):
         raise CameraRuntimeError("unsupported experimental PPE profile")
+    if supplement_model_profile not in (None, "nov26-12"):
+        raise CameraRuntimeError("unsupported supplemental PPE profile")
+    if type(supplement_emit_negatives) is not bool:
+        raise CameraRuntimeError("supplement_emit_negatives must be a boolean")
+    if supplement_model_profile is not None and experimental_model_profile is not None:
+        raise CameraRuntimeError(
+            "Supplemental nov26 profile cannot combine with experimental PPE profile"
+        )
     if observation_schema_version not in ("1.0.0", "1.1.0"):
         raise CameraRuntimeError("unsupported observation schema version")
-    if experimental_model_profile is not None and observation_schema_version != "1.1.0":
+    if (
+        experimental_model_profile is not None or supplement_model_profile is not None
+    ) and observation_schema_version != "1.1.0":
         raise CameraRuntimeError("expanded PPE requires a configured v1.1.0 consumer")
-    profile = experimental_ppe_profile(experimental_model_profile)
     sessions: list[CameraSession] = []
     for plan in plans:
         camera = plan.bound
         tracked_options = camera.entry.tracked_v17
+        tracked_wire_version: Literal["1.7.0", "1.8.0"] = (
+            getattr(tracked_options, "wire_version", "1.7.0")
+            if tracked_options is not None
+            else "1.7.0"
+        )
+        is_v18 = tracked_options is not None and tracked_wire_version == "1.8.0"
         sampled = camera.entry.sampled_continuity
         if sampled is not None and (tracked_options is None or not camera.source_config.is_live):
             raise CameraRuntimeError("Sampled continuity requires a tracked LIVE camera")
@@ -267,13 +337,19 @@ def assemble_sessions(
                     person_tracking.association_iou_margin if person_tracking is not None else None
                 ),
             ),
-            ppe=PpePipeline.for_model_profile(profile),
+            ppe=_ppe_pipeline_for_runtime(
+                experimental_model_profile=experimental_model_profile,
+                supplement_model_profile=supplement_model_profile,
+                supplement_emit_negatives=supplement_emit_negatives,
+                allow_mask=is_v18,
+            ),
             zones=RestrictedZonePipeline(
                 continuity_policy=continuity_policy, anchor=camera.entry.zone_anchor
             ),
             ppe_region_id=str(camera.entry.ppe_region_id),
             schema_version=observation_schema_version,
             tracked_v17=tracked_capture is not None,
+            tracked_wire_version=tracked_wire_version,
         )
         source = source_factory(camera.source_config)
         browser_lease = (
@@ -343,7 +419,10 @@ def assemble_sessions(
             ),
             tracked_capture=tracked_capture,
             analysis_observer=analysis.offer if analysis is not None else None,
-            experimental_object_preview=experimental_model_profile == "unified-ppe-15",
+            experimental_object_preview=(
+                experimental_model_profile == "unified-ppe-15"
+                or supplement_model_profile == "nov26-12"
+            ),
             delivery_context_provider=plan.poller.snapshot_delivery_context
             if tracked_capture is not None or camera.entry.generation_bound_event_delivery
             else None,
@@ -381,7 +460,14 @@ async def _require_ppe_region(
     configuration = await store.get_active_configuration(camera_external_id)
     if configuration is None:
         raise CameraRuntimeError("Backend returned no active camera region configuration")
-    if isinstance(configuration, (CameraConfigurationBundle, CameraPolicyConfigurationBundle)):
+    if isinstance(
+        configuration,
+        (
+            CameraConfigurationBundle,
+            CameraPolicyConfigurationBundle,
+            MaskCameraPolicyConfigurationBundle,
+        ),
+    ):
         return
     expected = str(ppe_region_id).casefold()
     if not any(region.region_id.casefold() == expected for region in configuration.regions):

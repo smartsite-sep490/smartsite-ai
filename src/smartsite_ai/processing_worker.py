@@ -16,6 +16,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from smartsite_ai.core.region_configuration_store import CameraBundle, RegionConfigurationStore
 from smartsite_ai.domain.configuration_bundle import CameraConfigurationBundle
 from smartsite_ai.domain.event_delivery_context import EventDeliveryContext
+from smartsite_ai.domain.mask_policy_configuration_bundle import MaskCameraPolicyConfigurationBundle
 from smartsite_ai.domain.observations import TechnicalObservationEvent
 from smartsite_ai.domain.policy_configuration_bundle import CameraPolicyConfigurationBundle
 from smartsite_ai.domain.regions import CameraRegionConfiguration
@@ -428,7 +429,8 @@ class HeadlessCameraProcessingWorker:
             if policy is not None and policy.max_capture_gap is not None
             else timedelta(seconds=1)
         )
-        return TemporalPpeCandidateGate(track_expiry=expiry)
+        allow_mask = bool(getattr(self._pipeline, "allows_mask", False))
+        return TemporalPpeCandidateGate(track_expiry=expiry, allow_mask=allow_mask)
 
     async def _process_frame_once(self, frame: FrameEnvelope) -> None:
         self._last_frame_enqueued = False
@@ -440,17 +442,14 @@ class HeadlessCameraProcessingWorker:
         )
         if configuration is None:
             raise RuntimeError("active camera region configuration became unavailable")
+        policy_bundles = (CameraPolicyConfigurationBundle, MaskCameraPolicyConfigurationBundle)
+        all_bundles = (CameraConfigurationBundle, *policy_bundles)
         if (
             self._tracked_capture is not None
             and self._active_snapshot is not None
             and (
-                not isinstance(
-                    configuration, (CameraConfigurationBundle, CameraPolicyConfigurationBundle)
-                )
-                or not isinstance(
-                    self._active_snapshot,
-                    (CameraConfigurationBundle, CameraPolicyConfigurationBundle),
-                )
+                not isinstance(configuration, all_bundles)
+                or not isinstance(self._active_snapshot, all_bundles)
                 or (
                     configuration.configuration_version,
                     configuration.bundle_sha256,
@@ -468,9 +467,7 @@ class HeadlessCameraProcessingWorker:
             )
         delivery_context = None
         if self._delivery_context_provider is not None:
-            if not isinstance(
-                configuration, (CameraConfigurationBundle, CameraPolicyConfigurationBundle)
-            ):
+            if not isinstance(configuration, all_bundles):
                 raise RuntimeError("Bound delivery requires an immutable configuration bundle")
             delivery_context = await self._delivery_context_provider(
                 configuration, frame, "LIVE" if self._stream.config.is_live else "REPLAY"
@@ -488,9 +485,7 @@ class HeadlessCameraProcessingWorker:
             ),
             None,
         )
-        if ppe_region is None and not isinstance(
-            configuration, (CameraConfigurationBundle, CameraPolicyConfigurationBundle)
-        ):
+        if ppe_region is None and not isinstance(configuration, all_bundles):
             raise RuntimeError("required PPE region is absent from active camera configuration")
 
         batch = await self._detector.detect(frame)
@@ -552,7 +547,7 @@ class HeadlessCameraProcessingWorker:
                 observation for observation in event.observations if observation.type == "PPE"
             )
 
-        if isinstance(configuration, CameraPolicyConfigurationBundle):
+        if isinstance(configuration, policy_bundles):
             if (
                 self._tracked_capture is None
                 or not isinstance(event, ObservationFrame)
@@ -657,13 +652,13 @@ class HeadlessCameraProcessingWorker:
                 _LOGGER.warning("analysis preview observer failed; retired until runtime restart")
         tracked = self._tracked_capture
         if tracked is not None:
+            is_mask_bundle = isinstance(configuration, MaskCameraPolicyConfigurationBundle)
+            is_policy_bundle = isinstance(configuration, policy_bundles)
             if (
                 not isinstance(event, ObservationFrame)
-                or not isinstance(
-                    configuration, (CameraConfigurationBundle, CameraPolicyConfigurationBundle)
-                )
-                or event.requires_tracked_wire
-                != isinstance(configuration, CameraPolicyConfigurationBundle)
+                or not isinstance(configuration, all_bundles)
+                or event.requires_tracked_wire != is_policy_bundle
+                or (is_policy_bundle and (event.tracked_wire_version == "1.8.0") != is_mask_bundle)
                 or delivery_context is None
                 or delivery_context.camera_id != configuration.camera_id
                 or delivery_context.configuration_version != configuration.configuration_version

@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
+from smartsite_ai.domain.mask_policy_configuration_bundle import MaskCameraPolicyConfigurationBundle
 from smartsite_ai.domain.policy_configuration_bundle import CameraPolicyConfigurationBundle
 from smartsite_ai.inference.ppe_profiles import UNIFIED_PPE_15_PROFILE
 from smartsite_ai.pipelines._geometry import point_in_polygon, to_observation_bounding_box
@@ -65,7 +66,7 @@ def _validated_model_objects(item: AnalysisFrame) -> dict[str, Any] | None:
 
 def _apply_policy_bundle_detections(
     detections: list[dict[str, Any]],
-    configuration: CameraPolicyConfigurationBundle,
+    configuration: CameraPolicyConfigurationBundle | MaskCameraPolicyConfigurationBundle,
     *,
     ensure_core_ppe_keys: bool = False,
 ) -> None:
@@ -81,10 +82,16 @@ def _apply_policy_bundle_detections(
             if point_in_polygon(point, region.polygon.coordinates)
         )
         required = configuration.resolve_ppe_policy(regions).required_ppe
+        # Immutable v1 preview/overlay-metadata ppeStatus strictly carries the 5 canonical items;
+        # Mask/Harness/Hook visibility stays in modelObjects (OBJECT_DETECTION_ONLY).
+        preview_required = tuple(ppe for ppe in required if ppe in _ALLOWED_PPE_ITEMS)
+        filtered_required = len(preview_required) != len(required)
         observed = person["ppeStatus"]
-        status = {ppe: observed.get(ppe, "UNKNOWN") for ppe in required}
+        status = {ppe: observed.get(ppe, "UNKNOWN") for ppe in preview_required}
         missing = sorted(ppe for ppe, state in status.items() if state == "MISSING")
-        confirmed = sorted(ppe for ppe in person["confirmedMissingItems"] if ppe in required)
+        raw_confirmed = list(person.get("confirmedMissingItems") or ())
+        confirmed = sorted(ppe for ppe in raw_confirmed if ppe in preview_required)
+        filtered_unsupported_confirmed = any(ppe not in _ALLOWED_PPE_ITEMS for ppe in raw_confirmed)
         if ensure_core_ppe_keys:
             for core_item in _REQUIRED_CORE_PPE_KEYS:
                 status.setdefault(core_item, "UNKNOWN")
@@ -95,12 +102,79 @@ def _apply_policy_bundle_detections(
             person.update(alertState="CONFIRMED", label="MISSING " + confirmed[0].replace("_", " "))
         elif missing:
             person.update(alertState="PENDING_CONFIRMATION", label="PPE CHECK PENDING")
-        elif required and all(status.get(ppe) == "PRESENT" for ppe in required):
+        elif (
+            required
+            and not filtered_required
+            and not filtered_unsupported_confirmed
+            and all(status.get(ppe) == "PRESENT" for ppe in preview_required)
+        ):
             person.update(alertState="COMPLIANT", label="PPE COMPLIANT")
         else:
             person.update(
-                alertState="UNKNOWN", label="PPE UNKNOWN" if required else "PPE CHECK DISABLED"
+                alertState="UNKNOWN",
+                label=(
+                    "PPE UNKNOWN"
+                    if (required or filtered_unsupported_confirmed)
+                    else "PPE CHECK DISABLED"
+                ),
             )
+
+
+def _sanitize_v1_detection_ppe(
+    person: dict[str, Any], *, ensure_core_ppe_keys: bool
+) -> tuple[dict[str, str], list[str], str, bool, str]:
+    """Keep immutable v1 PPE fields on the 5 canonical items without fabricating COMPLIANT."""
+    raw_status = person.get("ppeStatus") or {}
+    ppe_status = {
+        k: v
+        for k, v in raw_status.items()
+        if k in _ALLOWED_PPE_ITEMS and v in ("PRESENT", "MISSING", "UNKNOWN")
+    }
+    filtered_unsupported_non_present = any(
+        k not in _ALLOWED_PPE_ITEMS and v != "PRESENT" for k, v in raw_status.items()
+    )
+    if ensure_core_ppe_keys:
+        for core_item in _REQUIRED_CORE_PPE_KEYS:
+            ppe_status.setdefault(core_item, "UNKNOWN")
+    raw_confirmed = list(person.get("confirmedMissingItems") or ())
+    confirmed_missing = [k for k in raw_confirmed if k in _ALLOWED_PPE_ITEMS]
+    filtered_confirmed = len(confirmed_missing) != len(raw_confirmed)
+    alert_state = str(person.get("alertState") or "UNKNOWN")
+    active = bool(person.get("active"))
+    label = str(person.get("label") or "PPE UNKNOWN")[:128]
+    if confirmed_missing:
+        alert_state = "CONFIRMED"
+        active = True
+        if filtered_confirmed:
+            label = "MISSING " + ", ".join(item.replace("_", " ") for item in confirmed_missing)
+    elif alert_state == "CONFIRMED" or filtered_confirmed:
+        active = False
+        if "MISSING" in ppe_status.values():
+            alert_state = "PENDING_CONFIRMATION"
+            label = "PPE CHECK PENDING"
+        else:
+            # Never mark COMPLIANT after filtering an unsupported confirmed family (e.g. MASK).
+            alert_state = "UNKNOWN"
+            label = "PPE UNKNOWN"
+    elif alert_state == "COMPLIANT" and (
+        "MISSING" in ppe_status.values() or filtered_unsupported_non_present
+    ):
+        active = False
+        if "MISSING" in ppe_status.values():
+            alert_state = "PENDING_CONFIRMATION"
+            label = "PPE CHECK PENDING"
+        else:
+            alert_state = "UNKNOWN"
+            label = "PPE UNKNOWN"
+    elif (
+        alert_state == "PENDING_CONFIRMATION"
+        and filtered_unsupported_non_present
+        and "MISSING" not in ppe_status.values()
+    ):
+        active = False
+        alert_state = "UNKNOWN"
+        label = "PPE UNKNOWN"
+    return ppe_status, confirmed_missing, alert_state, active, label[:128]
 
 
 _ALLOWED_BOX_KEYS = frozenset({"x1", "y1", "x2", "y2", "coordinateSpace"})
@@ -146,8 +220,19 @@ def encode_analysis_frame(item: AnalysisFrame) -> dict[str, Any]:
         payload["modelObjects"] = model_objects
     if item.zone_anchor == "BOX_CENTER":
         payload["zoneAnchor"] = item.zone_anchor
-    if isinstance(item.configuration, CameraPolicyConfigurationBundle):
+    if isinstance(
+        item.configuration, (CameraPolicyConfigurationBundle, MaskCameraPolicyConfigurationBundle)
+    ):
         _apply_policy_bundle_detections(payload["detections"], item.configuration)
+    for person in payload["detections"]:
+        ppe_status, confirmed_missing, alert_state, active, label = _sanitize_v1_detection_ppe(
+            person, ensure_core_ppe_keys=False
+        )
+        person["ppeStatus"] = ppe_status
+        person["confirmedMissingItems"] = confirmed_missing
+        person["alertState"] = alert_state
+        person["active"] = active
+        person["label"] = label
     return payload
 
 
@@ -167,7 +252,9 @@ def encode_overlay_metadata(item: AnalysisFrame) -> dict[str, Any]:
         confirmed_ppe_items=item.confirmed_ppe_items,
         occupied_zone_regions=item.occupied_zone_regions,
     )
-    if isinstance(item.configuration, CameraPolicyConfigurationBundle):
+    if isinstance(
+        item.configuration, (CameraPolicyConfigurationBundle, MaskCameraPolicyConfigurationBundle)
+    ):
         _apply_policy_bundle_detections(
             ui["detections"], item.configuration, ensure_core_ppe_keys=True
         )
@@ -201,45 +288,14 @@ def encode_overlay_metadata(item: AnalysisFrame) -> dict[str, Any]:
         if track_id in seen_tracks:
             continue
         seen_tracks.add(track_id)
-        raw_status = person.get("ppeStatus") or {}
-        ppe_status = {
-            k: v
-            for k, v in raw_status.items()
-            if k in _ALLOWED_PPE_ITEMS and v in ("PRESENT", "MISSING", "UNKNOWN")
-        }
-        for core_item in _REQUIRED_CORE_PPE_KEYS:
-            ppe_status.setdefault(core_item, "UNKNOWN")
-        raw_confirmed = list(person.get("confirmedMissingItems") or ())
-        confirmed_missing = [k for k in raw_confirmed if k in _ALLOWED_PPE_ITEMS]
-        filtered_confirmed = len(confirmed_missing) != len(raw_confirmed)
-        alert_state = person.get("alertState")
-        active = bool(person.get("active"))
-        label = str(person.get("label") or "PPE UNKNOWN")[:128]
-        if confirmed_missing:
-            alert_state = "CONFIRMED"
-            active = True
-            if filtered_confirmed:
-                label = "MISSING " + ", ".join(item.replace("_", " ") for item in confirmed_missing)
-        elif alert_state == "CONFIRMED" or filtered_confirmed:
-            active = False
-            if "MISSING" in ppe_status.values():
-                alert_state = "PENDING_CONFIRMATION"
-                label = "PPE CHECK PENDING"
-            elif all(status == "PRESENT" for status in ppe_status.values()):
-                alert_state = "COMPLIANT"
-                label = "PPE OK"
-            else:
-                alert_state = "UNKNOWN"
-                label = "PPE UNKNOWN"
-        elif alert_state == "COMPLIANT" and "MISSING" in ppe_status.values():
-            alert_state = "PENDING_CONFIRMATION"
-            active = False
-            label = "PPE CHECK PENDING"
+        ppe_status, confirmed_missing, alert_state, active, label = _sanitize_v1_detection_ppe(
+            person, ensure_core_ppe_keys=True
+        )
         entry: dict[str, Any] = {
             "trackId": track_id,
             "confidence": float(person.get("confidence") or 0.0),
             "active": active,
-            "label": label[:128],
+            "label": label,
             "boundingBox": box,
             "ppeStatus": ppe_status,
             "alertState": alert_state,

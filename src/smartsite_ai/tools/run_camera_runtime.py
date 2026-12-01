@@ -14,8 +14,16 @@ from uuid import UUID
 
 from smartsite_ai.browser_push_ingest_api import BrowserPushIngestBinding
 from smartsite_ai.config import Settings
-from smartsite_ai.inference.loading import load_yolo11_detector, load_yolo11_person_detector
-from smartsite_ai.inference.person_anchored import PersonAnchoredPpeDetector
+from smartsite_ai.inference.loading import (
+    load_yolo11_detector,
+    load_yolo11_person_detector,
+    load_yolo11_supplemental_detector,
+)
+from smartsite_ai.inference.person_anchored import (
+    Nov26SupplementDetector,
+    PersonAnchoredPpeDetector,
+    SupplementalPpeDetector,
+)
 from smartsite_ai.inference.protocol import DetectorProtocol
 from smartsite_ai.inference.ultralytics_runner import UltralyticsYoloRunner
 from smartsite_ai.ingestion.browser_uplink import (
@@ -284,6 +292,7 @@ async def _run_manifest_report(
     plans: list[CameraPlan] = []
     backend_clients: list[BackendClient] = []
     runner: UltralyticsYoloRunner | None = None
+    supplement_runner: UltralyticsYoloRunner | None = None
     person_runner: UltralyticsYoloRunner | None = None
     observers: dict[str, CameraPreviewObserver] = {}
     browser_push_source: BrowserPushFrameSource | None = None
@@ -328,6 +337,9 @@ async def _run_manifest_report(
             policy_v2_client_factory=lambda: BackendConfigurationClient.from_settings(
                 runtime_settings, policy_v2=True
             ),
+            policy_v21_client_factory=lambda: BackendConfigurationClient.from_settings(
+                runtime_settings, policy_v2=True, policy_v21=True
+            ),
             generation_override=generation_override,
             **(
                 {"browser_capture_lease": browser_assignment.lease_id} if browser_assignment else {}
@@ -367,16 +379,35 @@ async def _run_manifest_report(
         return failure
 
     async def open_model() -> DetectorProtocol:
-        nonlocal runner, person_runner
+        nonlocal runner, supplement_runner, person_runner
         detector, loaded_runner, _artifact, _class_map = load_yolo11_detector(
             bound.model_spec,
             runner_factory=UltralyticsYoloRunner,
             experimental_profile=bound.manifest.experimental_model_profile,
         )
+        loaded_supplement_runner = None
         loaded_person_runner = None
         try:
             if not isinstance(loaded_runner, UltralyticsYoloRunner):
                 raise TypeError("runtime detector loader returned an unexpected runner")
+            if bound.supplement_model_spec is not None:
+                supplement_profile = bound.manifest.supplement_model_profile
+                if supplement_profile is None:
+                    raise CameraRuntimeError("camera runtime manifest is invalid")
+                raw_supplement, loaded_supplement_runner, _, _ = load_yolo11_supplemental_detector(
+                    bound.supplement_model_spec,
+                    runner_factory=UltralyticsYoloRunner,
+                    profile=supplement_profile,
+                )
+                if not isinstance(loaded_supplement_runner, UltralyticsYoloRunner):
+                    raise TypeError("runtime supplemental loader returned an unexpected runner")
+                detector = SupplementalPpeDetector(
+                    core=detector,
+                    supplement=Nov26SupplementDetector(
+                        raw_supplement,
+                        emit_negatives=bound.manifest.supplement_emit_negatives,
+                    ),
+                )
             if bound.person_model_spec is not None:
                 persons, loaded_person_runner, _, _ = load_yolo11_person_detector(
                     bound.person_model_spec, runner_factory=UltralyticsYoloRunner
@@ -386,7 +417,7 @@ async def _run_manifest_report(
                 detector = PersonAnchoredPpeDetector(ppe=detector, persons=persons)
             shared = (
                 SerializingDetector(detector)
-                if loaded_person_runner is not None
+                if loaded_person_runner is not None or loaded_supplement_runner is not None
                 else share_detector(detector, loaded_runner)
             )
             warmup_camera = bound.cameras[0]
@@ -394,13 +425,22 @@ async def _run_manifest_report(
                 _synthetic_warmup_frame(warmup_camera.camera_external_id, warmup_camera.stream_id)
             )
         except BaseException:
+
+            def _close_if_closable(candidate: object) -> None:
+                close = getattr(candidate, "close", None)
+                if callable(close):
+                    close()
+
             try:
-                if loaded_person_runner is not None:
-                    loaded_person_runner.close()
+                _close_if_closable(loaded_person_runner)
             finally:
-                loaded_runner.close()
+                try:
+                    _close_if_closable(loaded_supplement_runner)
+                finally:
+                    _close_if_closable(loaded_runner)
             raise
         runner = loaded_runner
+        supplement_runner = loaded_supplement_runner
         person_runner = loaded_person_runner
         return shared
 
@@ -409,8 +449,12 @@ async def _run_manifest_report(
             if person_runner is not None:
                 person_runner.close()
         finally:
-            if runner is not None:
-                runner.close()
+            try:
+                if supplement_runner is not None:
+                    supplement_runner.close()
+            finally:
+                if runner is not None:
+                    runner.close()
 
     def build_sessions(detector: DetectorProtocol) -> tuple[CameraSession, ...]:
         def backend_client_factory() -> BackendClient:
@@ -454,6 +498,8 @@ async def _run_manifest_report(
             evidence_max_bytes=bound.manifest.evidence_max_bytes,
             delivery_interval_seconds=bound.manifest.delivery_interval_seconds,
             experimental_model_profile=bound.manifest.experimental_model_profile,
+            supplement_model_profile=bound.manifest.supplement_model_profile,
+            supplement_emit_negatives=bound.manifest.supplement_emit_negatives,
             observation_schema_version=bound.manifest.observation_schema_version,
             preview_observers=observers if preview_port is not None else None,
         )

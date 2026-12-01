@@ -3,10 +3,15 @@
 from collections.abc import Iterable, Iterator, Mapping
 from typing import Final, Literal
 
+from smartsite_ai.domain.mask_policy_configuration_bundle import (
+    MASK_POLICY_PPE_ITEMS,
+    MaskPolicyPpeItem,
+)
 from smartsite_ai.domain.observations import PpeObservation
 from smartsite_ai.domain.regions import CameraObservationRegionConfiguration
 from smartsite_ai.domain.tracked_observations import (
     CameraPpeObservation,
+    MaskCameraPpeObservation,
     RegionalSupplementalPpeObservation,
 )
 from smartsite_ai.inference.models import NormalizedBoundingBox, NormalizedDetection
@@ -15,6 +20,7 @@ from smartsite_ai.inference.ppe_profiles import (
     NATIVE_PPE_10_PROFILE,
     UNIFIED_PPE_15_PROFILE,
     PpeModelProfile,
+    SupplementalPpeProfile,
 )
 from smartsite_ai.pipelines._geometry import (
     bottom_center,
@@ -55,17 +61,23 @@ class PpePipeline:
     def __init__(
         self,
         *,
-        class_names_by_item: Mapping[PpeItem, Iterable[str]] | None = None,
-        missing_class_names_by_item: Mapping[PpeItem, Iterable[str]] | None = None,
+        class_names_by_item: Mapping[MaskPolicyPpeItem, Iterable[str]] | None = None,
+        missing_class_names_by_item: Mapping[MaskPolicyPpeItem, Iterable[str]] | None = None,
         minimum_association_coverage: float = 0.25,
         minimum_observable_person_height: float = 0.1,
         emit_missing: bool = False,
+        allow_mask: bool = False,
     ) -> None:
         if not 0.0 <= minimum_association_coverage <= 1.0:
             raise ValueError("minimum_association_coverage must be between 0 and 1")
         if not 0.0 < minimum_observable_person_height <= 1.0:
             raise ValueError("minimum_observable_person_height must be greater than 0")
+        if type(allow_mask) is not bool:
+            raise ValueError("allow_mask must be an explicit boolean")
 
+        allowed_items: tuple[MaskPolicyPpeItem, ...] = (
+            MASK_POLICY_PPE_ITEMS if allow_mask else PPE_ITEMS  # type: ignore[assignment]
+        )
         present_mapping = (
             DEFAULT_PPE_CLASS_NAMES if class_names_by_item is None else class_names_by_item
         )
@@ -74,10 +86,12 @@ class PpePipeline:
             if missing_class_names_by_item is None
             else missing_class_names_by_item
         )
-        class_to_observation: dict[str, tuple[PpeItem, Literal["PRESENT", "MISSING"]]] = {}
+        class_to_observation: dict[
+            str, tuple[MaskPolicyPpeItem, Literal["PRESENT", "MISSING"]]
+        ] = {}
         for status, source_mapping in (("PRESENT", present_mapping), ("MISSING", missing_mapping)):
             for item, names in source_mapping.items():
-                if item not in PPE_ITEMS:
+                if item not in allowed_items:
                     raise ValueError(f"unsupported PPE item: {item}")
                 for name in names:
                     normalized_name = name.casefold().strip()
@@ -90,17 +104,23 @@ class PpePipeline:
 
         self._class_to_observation = class_to_observation
         self._items = tuple(
-            item for item in PPE_ITEMS if item in present_mapping or item in missing_mapping
+            item for item in allowed_items if item in present_mapping or item in missing_mapping
         )
         self._minimum_association_coverage = minimum_association_coverage
         self._minimum_observable_person_height = minimum_observable_person_height
         self._emit_missing = emit_missing
+        self._allow_mask = allow_mask
         self._regional_presence_enabled = False
 
     @property
-    def supported_items(self) -> tuple[PpeItem, ...]:
+    def supported_items(self) -> tuple[MaskPolicyPpeItem, ...]:
         """Declared observation families, not accuracy or wearing qualification."""
         return self._items
+
+    @property
+    def allows_mask(self) -> bool:
+        """Whether explicit opt-in Mask PRESENT/MISSING observations are enabled."""
+        return self._allow_mask
 
     @property
     def regional_presence_enabled(self) -> bool:
@@ -117,23 +137,29 @@ class PpePipeline:
         )
 
     @classmethod
-    def for_model_profile(cls, profile: PpeModelProfile) -> "PpePipeline":
+    def for_model_profile(
+        cls, profile: PpeModelProfile, *, allow_mask: bool = False
+    ) -> "PpePipeline":
         """Opt into exact native evidence; never derive negatives from absence.
 
         Association still requires one observable person owner. A profile is
         a taxonomy declaration, not model accuracy or wire-version acceptance.
         """
+        if type(allow_mask) is not bool:
+            raise ValueError("allow_mask must be an explicit boolean")
+        if allow_mask and profile != UNIFIED_PPE_15_PROFILE:
+            raise ValueError("Opt-in Mask observations require unified-ppe-15 profile")
         if profile == LEGACY_PPE_5_PROFILE:
             return cls()
         if profile not in (NATIVE_PPE_10_PROFILE, UNIFIED_PPE_15_PROFILE):
             raise ValueError("unsupported PPE model profile")
-        present = {
+        present: dict[MaskPolicyPpeItem, frozenset[str]] = {
             **DEFAULT_PPE_CLASS_NAMES,
             "GLOVES": frozenset({"gloves"}),
             "BOOTS": frozenset({"boots"}),
             "GOGGLES": frozenset({"goggles"}),
         }
-        missing = {
+        missing: dict[MaskPolicyPpeItem, frozenset[str]] = {
             "HARD_HAT": DEFAULT_MISSING_PPE_CLASS_NAMES["HARD_HAT"],
             "GLOVES": frozenset({"no-gloves"}),
             "BOOTS": frozenset({"no-boots"}),
@@ -141,14 +167,56 @@ class PpePipeline:
         }
         if profile == UNIFIED_PPE_15_PROFILE:
             missing["SAFETY_VEST"] = DEFAULT_MISSING_PPE_CLASS_NAMES["SAFETY_VEST"]
-        pipeline = cls(class_names_by_item=present, missing_class_names_by_item=missing)
+            if allow_mask:
+                present["MASK"] = frozenset({"mask"})
+                missing["MASK"] = frozenset({"no-mask"})
+        pipeline = cls(
+            class_names_by_item=present,
+            missing_class_names_by_item=missing,
+            allow_mask=allow_mask,
+        )
         pipeline._regional_presence_enabled = profile == UNIFIED_PPE_15_PROFILE
         return pipeline
+
+    @classmethod
+    def for_supplemental_profile(
+        cls, profile: SupplementalPpeProfile, *, emit_negatives: bool = False
+    ) -> "PpePipeline":
+        """Build a pipeline exposing only actually supported supplemental families.
+
+        When ``emit_negatives=False`` (default), only core ``HARD_HAT`` and
+        ``SAFETY_VEST`` remain policy-enforceable so noisy non-core negatives
+        cannot produce false MISSING alerts; visible Gloves/Boots/Goggles still
+        flow through preview ``modelObjects``. When ``emit_negatives=True``,
+        explicit ``Gloves/Boots/Goggles`` + ``NO-*`` classes are mapped while
+        ``MASK``, ``FULL_BODY_HARNESS``, and ``LANYARD_HOOK`` remain excluded.
+        """
+        if profile != "nov26-12":
+            raise ValueError("unsupported supplemental PPE profile")
+        if type(emit_negatives) is not bool:
+            raise ValueError("emit_negatives must be an explicit boolean")
+        if not emit_negatives:
+            return cls()
+        present: dict[MaskPolicyPpeItem, frozenset[str]] = {
+            **DEFAULT_PPE_CLASS_NAMES,
+            "GLOVES": frozenset({"gloves"}),
+            "BOOTS": frozenset({"boots"}),
+            "GOGGLES": frozenset({"goggles"}),
+        }
+        missing: dict[MaskPolicyPpeItem, frozenset[str]] = {
+            **DEFAULT_MISSING_PPE_CLASS_NAMES,
+            "GLOVES": frozenset({"no-gloves"}),
+            "BOOTS": frozenset({"no-boots"}),
+            "GOGGLES": frozenset({"no-goggles"}),
+        }
+        return cls(class_names_by_item=present, missing_class_names_by_item=missing)
 
     def process_regional_presence(
         self,
         tracked_frame: TrackedFrame,
         observation_region: CameraObservationRegionConfiguration,
+        *,
+        include_mask: bool = True,
     ) -> tuple[RegionalSupplementalPpeObservation, ...]:
         """Emit only explicit positive object evidence, with normal ownership guards."""
         if not self._regional_presence_enabled:
@@ -160,15 +228,17 @@ class PpePipeline:
                 bottom_center(person.bounding_box), observation_region.polygon.coordinates
             )
         )
+        mapping: dict[str, tuple[PpeEvidenceItem, Literal["PRESENT", "MISSING"]]] = {
+            "fullbody-harness": ("FULL_BODY_HARNESS", "PRESENT"),
+            "lanyard-hook": ("LANYARD_HOOK", "PRESENT"),
+        }
+        if include_mask:
+            mapping["mask"] = ("MASK", "PRESENT")
+            mapping["no-mask"] = ("MASK", "MISSING")
         associations, conflicts = self._associate(
             tracked_frame,
             eligible,
-            class_mapping={
-                "mask": ("MASK", "PRESENT"),
-                "no-mask": ("MASK", "MISSING"),
-                "fullbody-harness": ("FULL_BODY_HARNESS", "PRESENT"),
-                "lanyard-hook": ("LANYARD_HOOK", "PRESENT"),
-            },
+            class_mapping=mapping,
         )
         return tuple(
             RegionalSupplementalPpeObservation.model_validate(
@@ -186,7 +256,7 @@ class PpePipeline:
         self,
         tracked_frame: TrackedFrame,
         observation_region: CameraObservationRegionConfiguration,
-    ) -> tuple[PpeObservation, ...]:
+    ) -> tuple[PpeObservation | RegionalSupplementalPpeObservation, ...]:
         """Build PPE observations using the supplied immutable region context."""
 
         eligible_people = tuple(
@@ -197,25 +267,25 @@ class PpePipeline:
                 observation_region.polygon.coordinates,
             )
         )
-        return tuple(
-            PpeObservation.model_validate(
-                {
-                    **self._observation_fields(track_id, item, status, detection),
-                    "regionId": observation_region.region_id,
-                    "geometryVersion": observation_region.geometry_version,
-                }
-            )
-            for track_id, item, status, detection in self._observations(
-                tracked_frame, eligible_people
-            )
-        )
+        observations: list[PpeObservation | RegionalSupplementalPpeObservation] = []
+        for track_id, item, status, detection in self._observations(tracked_frame, eligible_people):
+            payload = {
+                **self._observation_fields(track_id, item, status, detection),
+                "regionId": observation_region.region_id,
+                "geometryVersion": observation_region.geometry_version,
+            }
+            if item == "MASK":
+                observations.append(RegionalSupplementalPpeObservation.model_validate(payload))
+            else:
+                observations.append(PpeObservation.model_validate(payload))
+        return tuple(observations)
 
     def process_camera(
         self,
         tracked_frame: TrackedFrame,
         regions: Iterable[CameraObservationRegionConfiguration],
-        required_ppe: Iterable[PpeItem],
-    ) -> tuple[CameraPpeObservation, ...]:
+        required_ppe: Iterable[MaskPolicyPpeItem],
+    ) -> tuple[CameraPpeObservation | MaskCameraPpeObservation, ...]:
         """Evaluate the camera default only for tracks outside all configured polygons."""
         required = frozenset(required_ppe)
         if not required:
@@ -229,17 +299,25 @@ class PpePipeline:
                 for region in scopes
             )
         )
-        return tuple(
-            CameraPpeObservation.model_validate(
-                {**self._observation_fields(track_id, item, status, detection), "scope": "CAMERA"}
-            )
-            for track_id, item, status, detection in self._observations(tracked_frame, outside)
-            if item in required
-        )
+        observations: list[CameraPpeObservation | MaskCameraPpeObservation] = []
+        for track_id, item, status, detection in self._observations(tracked_frame, outside):
+            if item not in required:
+                continue
+            payload = {
+                **self._observation_fields(track_id, item, status, detection),
+                "scope": "CAMERA",
+            }
+            if item == "MASK":
+                observations.append(MaskCameraPpeObservation.model_validate(payload))
+            else:
+                observations.append(CameraPpeObservation.model_validate(payload))
+        return tuple(observations)
 
     def _observations(
         self, tracked_frame: TrackedFrame, eligible_people: tuple[TrackedPerson, ...]
-    ) -> Iterator[tuple[int, PpeItem, Literal["PRESENT", "MISSING"], NormalizedDetection | None]]:
+    ) -> Iterator[
+        tuple[int, MaskPolicyPpeItem, Literal["PRESENT", "MISSING"], NormalizedDetection | None]
+    ]:
         if not eligible_people:
             return
         associations, conflicted = self._associate(tracked_frame, eligible_people)
@@ -252,7 +330,7 @@ class PpePipeline:
                 if association is not None:
                     status, detection = association
                     yield person.track_id, item, status, detection
-                elif self._emit_missing and self._is_observable(person):
+                elif item != "MASK" and self._emit_missing and self._is_observable(person):
                     yield person.track_id, item, "MISSING", None
 
     def _associate(

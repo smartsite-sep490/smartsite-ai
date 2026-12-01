@@ -4,6 +4,22 @@ from dataclasses import dataclass
 from typing import Literal
 
 ExperimentalPpeProfile = Literal["native-ppe-10", "unified-ppe-15"]
+SupplementalPpeProfile = Literal["nov26-12"]
+
+NOV26_12_CLASS_MAP: tuple[tuple[int, str], ...] = (
+    (0, "helmet"),
+    (1, "gloves"),
+    (2, "vest"),
+    (3, "boots"),
+    (4, "goggles"),
+    (5, "Person"),
+    (6, "no_helmet"),
+    (7, "no_goggle"),
+    (8, "no_gloves"),
+    (9, "no_boots"),
+    (10, "forklift"),
+    (11, "no_vest"),
+)
 
 
 @dataclass(frozen=True, slots=True)

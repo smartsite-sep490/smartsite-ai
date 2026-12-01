@@ -12,7 +12,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from smartsite_ai.inference.ppe_profiles import ExperimentalPpeProfile
+from smartsite_ai.inference.ppe_profiles import ExperimentalPpeProfile, SupplementalPpeProfile
 from smartsite_ai.ingestion.config import (
     _DEVICE_INDEX_RE,
     StreamConfig,
@@ -81,6 +81,7 @@ class TrackedV17Manifest(_StrictModel):
     )
     max_pending: int = Field(alias="maxPending", strict=True, ge=1, le=1024)
     max_bytes: int = Field(alias="maxBytes", strict=True, ge=1, le=20_000_000)
+    wire_version: Literal["1.7.0", "1.8.0"] = Field(default="1.7.0", alias="wireVersion")
 
 
 class SampledContinuityManifest(_StrictModel):
@@ -173,6 +174,15 @@ class CameraRuntimeManifest(_StrictModel):
     person_model_spec: str | None = Field(
         default=None, alias="personModelSpec", min_length=1, max_length=1024
     )
+    supplement_model_spec: str | None = Field(
+        default=None, alias="supplementModelSpec", min_length=1, max_length=1024
+    )
+    supplement_model_profile: SupplementalPpeProfile | None = Field(
+        default=None, alias="supplementModelProfile"
+    )
+    supplement_emit_negatives: bool = Field(
+        default=False, alias="supplementEmitNegatives", strict=True
+    )
     experimental_model_profile: ExperimentalPpeProfile | None = Field(
         default=None, alias="experimentalModelProfile"
     )
@@ -194,6 +204,24 @@ class CameraRuntimeManifest(_StrictModel):
         if (
             self.experimental_model_profile is not None
             and self.observation_schema_version != "1.1.0"
+        ):
+            raise ValueError("camera runtime manifest is invalid")
+        if (self.supplement_model_spec is None) != (self.supplement_model_profile is None):
+            raise ValueError("camera runtime manifest is invalid")
+        if self.supplement_emit_negatives and self.supplement_model_spec is None:
+            raise ValueError("camera runtime manifest is invalid")
+        if self.supplement_model_spec is not None and (
+            self.experimental_model_profile is not None
+            or self.observation_schema_version != "1.1.0"
+            or not _is_portable_absolute_path(self.supplement_model_spec)
+        ):
+            raise ValueError("camera runtime manifest is invalid")
+        if (
+            any(
+                camera.tracked_v17 is not None and camera.tracked_v17.wire_version == "1.8.0"
+                for camera in self.cameras
+            )
+            and self.experimental_model_profile != "unified-ppe-15"
         ):
             raise ValueError("camera runtime manifest is invalid")
         if not 1 <= len(self.cameras) <= 3:
@@ -245,11 +273,13 @@ class BoundManifest:
         *,
         model_spec: Path,
         person_model_spec: Path | None = None,
+        supplement_model_spec: Path | None = None,
     ) -> None:
         self.manifest = manifest
         self.cameras = cameras
         self.model_spec = model_spec
         self.person_model_spec = person_model_spec
+        self.supplement_model_spec = supplement_model_spec
 
 
 def parse_manifest(document: object) -> CameraRuntimeManifest:
@@ -281,6 +311,11 @@ def bind_manifest(
     person_model_spec = (
         _existing_file(Path(manifest.person_model_spec), "person model spec")
         if manifest.person_model_spec is not None
+        else None
+    )
+    supplement_model_spec = (
+        _existing_file(Path(manifest.supplement_model_spec), "supplement model spec")
+        if manifest.supplement_model_spec is not None
         else None
     )
     bound: list[BoundCamera] = []
@@ -323,7 +358,11 @@ def bind_manifest(
             )
         )
     return BoundManifest(
-        manifest, tuple(bound), model_spec=model_spec, person_model_spec=person_model_spec
+        manifest,
+        tuple(bound),
+        model_spec=model_spec,
+        person_model_spec=person_model_spec,
+        supplement_model_spec=supplement_model_spec,
     )
 
 

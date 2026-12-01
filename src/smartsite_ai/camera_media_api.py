@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import SecretStr
 from starlette.types import Message, Receive, Scope, Send
 
+from smartsite_ai.runtime.analysis_preview import MAX_OVERLAY_METADATA_BYTES
 from smartsite_ai.runtime.media_preview import CameraPreviewObserver
 
 _HEADERS = {
@@ -106,14 +107,51 @@ def camera_media_router(
             fail(404, "CAMERA_NOT_FOUND")
         return observer
 
-    async def reserve(request: Request) -> AsyncIterator[CameraPreviewObserver]:
-        observer = await resolve(request)
+    async def resolve_video_stream(
+        request: Request,
+    ) -> tuple[CameraPreviewObserver, int | None]:
+        authorization = request.headers.getlist("authorization")
+        if len(authorization) != 1 or not secrets.compare_digest(
+            authorization[0].encode(), expected
+        ):
+            fail(401, "UNAUTHENTICATED")
+        query = request.query_params.multi_items()
+        camera: str | None = None
+        metadata_version: int | None = None
+        seen_keys: set[str] = set()
+        for key, value in query:
+            if key in seen_keys:
+                fail(400, "INVALID_PREVIEW_QUERY")
+            seen_keys.add(key)
+            if key == "cameraExternalId":
+                if not value:
+                    fail(400, "INVALID_PREVIEW_QUERY")
+                camera = value
+            elif key == "metadataVersion":
+                if value != "1":
+                    fail(400, "INVALID_PREVIEW_QUERY")
+                metadata_version = 1
+            else:
+                fail(400, "INVALID_PREVIEW_QUERY")
+        if camera is None:
+            fail(400, "INVALID_PREVIEW_QUERY")
+        observer = observers.get(camera)
+        if observer is None or observer.camera_external_id != camera:
+            fail(404, "CAMERA_NOT_FOUND")
+        if metadata_version == 1 and observer.source_kind != "LIVE":
+            fail(400, "OVERLAY_METADATA_REQUIRES_LIVE")
+        return observer, metadata_version
+
+    async def reserve(
+        request: Request,
+    ) -> AsyncIterator[tuple[CameraPreviewObserver, int | None]]:
+        observer, metadata_version = await resolve_video_stream(request)
         camera = observer.camera_external_id
         if active.get(camera, 0) >= 2 or sum(active.values()) >= 4:
             fail(429, "PREVIEW_VIEWER_LIMIT")
         active[camera] = active.get(camera, 0) + 1
         try:
-            yield observer
+            yield observer, metadata_version
         finally:
             remaining = active[camera] - 1
             if remaining:
@@ -140,30 +178,88 @@ def camera_media_router(
         frame = await observer.analysis.latest() if observer.analysis is not None else None
         if frame is None:
             fail(503, "ANALYZED_PREVIEW_UNAVAILABLE")
-        return JSONResponse({"sourceKind": observer.source_kind, "frame": frame}, headers=_HEADERS)
+        headers = dict(_HEADERS)
+        if observer.camera_external_id in generations:
+            headers["X-SmartSite-Worker-Generation"] = generations[observer.camera_external_id]
+        return JSONResponse({"sourceKind": observer.source_kind, "frame": frame}, headers=headers)
 
     @router.get("/v1/realtime/video-stream", include_in_schema=False)
     async def video_stream(
-        observer: Annotated[CameraPreviewObserver, Depends(reserve)],
+        reserved: Annotated[tuple[CameraPreviewObserver, int | None], Depends(reserve)],
     ) -> StreamingResponse:
+        observer, metadata_version = reserved
         if observer.latest() is None:
             fail(503, "CAMERA_PREVIEW_UNAVAILABLE")
 
         async def frames() -> AsyncIterator[bytes]:
-            deadline = asyncio.get_running_loop().time() + max_stream_seconds
-            previous: tuple[str, str] | None = None
-            while asyncio.get_running_loop().time() < deadline:
-                if observers.get(observer.camera_external_id) is not observer:
-                    return
-                frame = observer.latest()
-                if frame is None:
-                    return
-                identity = frame["sessionId"], frame["sequenceNumber"]
-                if identity != previous:
-                    yield (json.dumps(frame, separators=(",", ":")) + "\n").encode("ascii")
-                    previous = identity
-                await asyncio.sleep(0.1)
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + max_stream_seconds
+            previous_media: tuple[str, str] | None = None
+            active_session: str | None = None
+            last_media_seq = -1
+            last_metadata_seq = -1
+            wakeup = asyncio.Event()
+            analysis = observer.analysis if metadata_version == 1 else None
+            observer.subscribe(wakeup)
+            if analysis is not None:
+                analysis.subscribe(wakeup)
+            try:
+                while (remaining := deadline - loop.time()) > 0:
+                    wakeup.clear()
+                    if observers.get(observer.camera_external_id) is not observer:
+                        return
+                    frame = observer.latest()
+                    if frame is None:
+                        return
+                    media_session = frame["sessionId"]
+                    media_seq_str = frame["sequenceNumber"]
+                    media_seq = int(media_seq_str)
+                    identity = media_session, media_seq_str
+                    if identity != previous_media:
+                        yield (json.dumps(frame, separators=(",", ":")) + "\n").encode("ascii")
+                        if media_session != active_session:
+                            active_session = media_session
+                            last_metadata_seq = -1
+                        last_media_seq = media_seq
+                        previous_media = identity
+                    if (
+                        metadata_version == 1
+                        and analysis is not None
+                        and active_session is not None
+                    ):
+                        metadata = await analysis.latest_metadata()
+                        if (
+                            metadata is not None
+                            and metadata.get("type") == "overlay-metadata"
+                            and metadata.get("overlayVersion") == 1
+                            and metadata.get("sourceKind") == "LIVE"
+                            and metadata.get("cameraExternalId") == observer.camera_external_id
+                            and metadata.get("sessionId") == active_session
+                        ):
+                            meta_seq = int(metadata["sequenceNumber"])
+                            if last_metadata_seq < meta_seq <= last_media_seq:
+                                line = (
+                                    json.dumps(metadata, separators=(",", ":"), ensure_ascii=False)
+                                    + "\n"
+                                ).encode("utf-8")
+                                if len(line) - 1 <= MAX_OVERLAY_METADATA_BYTES:
+                                    yield line
+                                    last_metadata_seq = meta_seq
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        return
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(wakeup.wait(), timeout=min(0.05, remaining))
+            finally:
+                observer.unsubscribe(wakeup)
+                if analysis is not None:
+                    analysis.unsubscribe(wakeup)
 
-        return _DeadlineStreamingResponse(frames(), max_stream_seconds)
+        response = _DeadlineStreamingResponse(frames(), max_stream_seconds)
+        if observer.camera_external_id in generations:
+            response.headers["X-SmartSite-Worker-Generation"] = generations[
+                observer.camera_external_id
+            ]
+        return response
 
     return router

@@ -991,6 +991,10 @@ async def test_site_operator_media_proxy_optin_metadata_query_gates_and_forwardi
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("X-SmartSite-Worker-Generation", emitted_gen)
+            if parsed.path == "/v1/realtime/video-stream":
+                self.send_header("X-Accel-Buffering", "no")
+            else:
+                self.send_header("X-Accel-Buffering", "yes")
             self.end_headers()
             self.wfile.write(body)
 
@@ -1040,6 +1044,7 @@ async def test_site_operator_media_proxy_optin_metadata_query_gates_and_forwardi
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("X-SmartSite-Worker-Generation", browser_gen)
+            self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
             self.wfile.write(body)
 
@@ -1090,6 +1095,10 @@ async def test_site_operator_media_proxy_optin_metadata_query_gates_and_forwardi
                 assert resp.status_code == 200
                 assert resp.headers.get("x-smartsite-worker-generation") == phys_gen
                 assert resp.headers.get("content-type", "").startswith(expected_ct)
+                if endpoint == "video-stream":
+                    assert resp.headers.get("x-accel-buffering") == "no"
+                else:
+                    assert "x-accel-buffering" not in resp.headers
                 assert phys_received == [
                     (f"/v1/realtime/{endpoint}", [("cameraExternalId", external)])
                 ]
@@ -1253,6 +1262,7 @@ async def test_site_operator_media_proxy_optin_metadata_query_gates_and_forwardi
                 headers=bw_headers,
             )
             assert bw_ok.status_code == 200
+            assert bw_ok.headers.get("x-accel-buffering") == "no"
             assert bw_ok.headers.get("x-smartsite-worker-generation") == browser_gen
             assert browser_received == [
                 (

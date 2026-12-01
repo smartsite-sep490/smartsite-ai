@@ -1468,6 +1468,8 @@ async def proxy_browser_media(
             forwarded_headers["Cache-Control"] = value
         elif lower == "x-smartsite-worker-generation":
             forwarded_headers["X-SmartSite-Worker-Generation"] = value
+        elif lower == "x-accel-buffering" and value.strip().lower() == "no":
+            forwarded_headers["X-Accel-Buffering"] = "no"
     return StreamingResponse(chunks(), status_code=200, headers=forwarded_headers)
 
 

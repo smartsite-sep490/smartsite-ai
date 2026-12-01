@@ -2196,6 +2196,8 @@ async def test_proxy_browser_media_optin_metadata_query_gates_and_forwarding(
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("X-SmartSite-Worker-Generation", emitted_gen)
+            if parsed.path == "/v1/realtime/video-stream":
+                self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
             self.wfile.write(body)
 
@@ -2273,6 +2275,7 @@ async def test_proxy_browser_media_optin_metadata_query_gates_and_forwarding(
                 )
                 assert resp.status_code == 200
                 assert resp.headers.get("x-smartsite-worker-generation") == gen1
+                assert resp.headers.get("x-accel-buffering") == "no"
                 assert received == [
                     (
                         "/v1/realtime/video-stream",

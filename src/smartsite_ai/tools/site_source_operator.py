@@ -530,14 +530,17 @@ def build_site_operator_app(
                 await upstream.aclose()
                 await client.aclose()
 
+        forwarded_headers: dict[str, str] = {}
+        for key, value in upstream.headers.items():
+            lower = key.lower()
+            if lower in {"content-type", "cache-control", "x-smartsite-worker-generation"}:
+                forwarded_headers[key] = value
+            elif lower == "x-accel-buffering" and value.strip().lower() == "no":
+                forwarded_headers["X-Accel-Buffering"] = "no"
         return StreamingResponse(
             chunks(),
             status_code=upstream.status_code,
-            headers={
-                key: value
-                for key, value in upstream.headers.items()
-                if key.lower() in {"content-type", "cache-control", "x-smartsite-worker-generation"}
-            },
+            headers=forwarded_headers,
         )
 
     return app, owners

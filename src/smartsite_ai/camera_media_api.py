@@ -227,7 +227,11 @@ def camera_media_router(
                         and analysis is not None
                         and active_session is not None
                     ):
-                        metadata = await analysis.latest_metadata()
+                        metadata = await analysis.latest_metadata(
+                            expected_session_id=active_session,
+                            after_sequence=last_metadata_seq,
+                            max_sequence=last_media_seq,
+                        )
                         if (
                             metadata is not None
                             and metadata.get("type") == "overlay-metadata"
@@ -242,7 +246,11 @@ def camera_media_router(
                                     json.dumps(metadata, separators=(",", ":"), ensure_ascii=False)
                                     + "\n"
                                 ).encode("utf-8")
-                                if len(line) - 1 <= MAX_OVERLAY_METADATA_BYTES:
+                                if (
+                                    len(line) - 1 <= MAX_OVERLAY_METADATA_BYTES
+                                    and observers.get(observer.camera_external_id) is observer
+                                    and observer.latest() is not None
+                                ):
                                     yield line
                                     last_metadata_seq = meta_seq
                     remaining = deadline - loop.time()

@@ -665,3 +665,144 @@ async def test_analysis_observer_latest_metadata_fails_closed_when_metadata_enco
         assert observer.state == "RUNNING"
     finally:
         assert await observer.stop()
+
+
+@pytest.mark.anyio
+async def test_p5_review_mask_filtering_short_circuit_and_wakeable_stop() -> None:
+    now = datetime.now(UTC)
+    session_id = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+    frame = make_test_frame(
+        "overlay", 30, camera_external_id="CAM-GATE-01", captured_at=now, session_id=session_id
+    )
+
+    # P1a: Confirmed non-contract MASK only -> active=False, alertState=UNKNOWN
+    mask_only_event = TechnicalObservationEvent.create(
+        event_id="33333333-3333-4333-8333-333333333333",
+        camera_external_id="CAM-GATE-01",
+        stream_session_id=str(session_id),
+        captured_at=frame.captured_at_iso,
+        frame_dimensions={"width": frame.width, "height": frame.height},
+        observations=[
+            {
+                "type": "PERSON",
+                "trackId": 4,
+                "confidence": 0.9,
+                "boundingBox": {
+                    "coordinateSpace": "NORMALIZED_0_1",
+                    "x1": 0.1,
+                    "y1": 0.1,
+                    "x2": 0.4,
+                    "y2": 0.8,
+                },
+            },
+        ],
+    )
+    payload_mask_only = encode_overlay_metadata(
+        AnalysisFrame(frame, mask_only_event, _configuration(), "ppe", frozenset({(4, "MASK")}))
+    )
+    det = payload_mask_only["detections"][0]
+    assert det["confirmedMissingItems"] == []
+    assert det["active"] is False
+    assert det["alertState"] == "UNKNOWN"
+    assert det["label"] == "PPE UNKNOWN"
+    assert "MASK" not in det["ppeStatus"]
+    assert "MASK" not in det["label"]
+
+    # P1b: Confirmed MASK + unconfirmed HARD_HAT MISSING -> PENDING_CONFIRMATION
+    mask_and_hat_event = TechnicalObservationEvent.create(
+        event_id="44444444-4444-4444-8444-444444444444",
+        camera_external_id="CAM-GATE-01",
+        stream_session_id=str(session_id),
+        captured_at=frame.captured_at_iso,
+        frame_dimensions={"width": frame.width, "height": frame.height},
+        observations=[
+            {
+                "type": "PERSON",
+                "trackId": 5,
+                "confidence": 0.92,
+                "boundingBox": {
+                    "coordinateSpace": "NORMALIZED_0_1",
+                    "x1": 0.15,
+                    "y1": 0.15,
+                    "x2": 0.45,
+                    "y2": 0.85,
+                },
+            },
+            {
+                "type": "PPE",
+                "trackId": 5,
+                "ppeItem": "HARD_HAT",
+                "status": "MISSING",
+                "regionId": "22222222-2222-4222-8222-222222222222",
+                "geometryVersion": 3,
+            },
+        ],
+    )
+    payload_pending = encode_overlay_metadata(
+        AnalysisFrame(frame, mask_and_hat_event, _configuration(), "ppe", frozenset({(5, "MASK")}))
+    )
+    det_pending = payload_pending["detections"][0]
+    assert det_pending["confirmedMissingItems"] == []
+    assert det_pending["active"] is False
+    assert det_pending["alertState"] == "PENDING_CONFIRMATION"
+    assert det_pending["label"] == "PPE CHECK PENDING"
+
+    # P2-1: latest_metadata short-circuits before _current()/encoding when caught up
+    current_calls = 0
+
+    async def counting_current(_item: AnalysisFrame) -> bool:
+        nonlocal current_calls
+        current_calls += 1
+        return True
+
+    obs = AnalysisPreviewObserver("CAM-GATE-01", current=counting_current, clock=lambda: now)
+    await obs.start()
+    try:
+        obs.offer(AnalysisFrame(frame, _sample_event(frame), _configuration(), "ppe", frozenset()))
+        first = await obs.latest_metadata(
+            expected_session_id=str(session_id), after_sequence=-1, max_sequence=30
+        )
+        assert first is not None
+        calls_after_first = current_calls
+        skipped = await obs.latest_metadata(
+            expected_session_id=str(session_id), after_sequence=30, max_sequence=30
+        )
+        assert skipped is None
+        assert current_calls == calls_after_first
+    finally:
+        assert await obs.stop()
+
+    # P2-4: bool min_encode_interval_seconds rejected & stop() wakes immediately from 1.0s sleep
+    queue = PreviewFrameQueue()
+    with pytest.raises(ValueError):
+        CameraPreviewObserver(
+            "CAM-GATE-01",
+            queue,
+            source_kind="LIVE",
+            is_streaming=lambda: True,
+            min_encode_interval_seconds=True,  # type: ignore[arg-type]
+        )
+    slow_obs = CameraPreviewObserver(
+        "CAM-GATE-01",
+        queue,
+        source_kind="LIVE",
+        is_streaming=lambda: True,
+        clock=lambda: now,
+        encoder=lambda f: {
+            "type": "media-frame",
+            "mediaVersion": 1,
+            "cameraExternalId": f.camera_external_id,
+            "sessionId": str(f.session_id),
+            "sequenceNumber": str(f.sequence_number),
+            "capturedAt": f.captured_at_iso,
+            "width": f.width,
+            "height": f.height,
+            "imageDataUrl": "data:image/jpeg;base64,/9j/2w==",
+        },
+        stop_timeout=0.3,
+        min_encode_interval_seconds=1.0,
+    )
+    await slow_obs.start()
+    queue.put(frame)
+    await until(lambda: slow_obs.latest() is not None)
+    assert await slow_obs.stop() is True

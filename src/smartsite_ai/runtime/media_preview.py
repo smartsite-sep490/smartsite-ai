@@ -6,6 +6,7 @@ import copy
 import hashlib
 import math
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Literal, TypedDict
 
@@ -76,7 +77,8 @@ class CameraPreviewObserver:
         if not math.isfinite(stop_timeout) or not 0 < stop_timeout <= 10:
             raise ValueError("Preview stop budget must be bounded")
         if (
-            not math.isfinite(min_encode_interval_seconds)
+            isinstance(min_encode_interval_seconds, bool)
+            or not math.isfinite(min_encode_interval_seconds)
             or not 0.033 <= min_encode_interval_seconds <= 1.0
         ):
             raise ValueError("Preview encode interval must be bounded")
@@ -91,6 +93,7 @@ class CameraPreviewObserver:
         self._min_encode_interval = min_encode_interval_seconds
         self._task: asyncio.Task[None] | None = None
         self._stopping = False
+        self._stop_event = asyncio.Event()
         self._latest: CameraMediaFrame | None = None
         self._latest_time: datetime | None = None
         self._revision = -1
@@ -177,8 +180,9 @@ class CameraPreviewObserver:
                     self._notify()
                 # One encoder paced by a bounded minimum interval, independent of viewers.
                 remaining = self._min_encode_interval - (loop.time() - started)
-                if remaining > 0:
-                    await asyncio.sleep(remaining)
+                if remaining > 0 and not self._stopping:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=remaining)
         except QueueClosedError:
             pass
         except asyncio.CancelledError:
@@ -194,6 +198,7 @@ class CameraPreviewObserver:
 
     async def stop(self) -> bool:
         self._stopping = True
+        self._stop_event.set()
         self._latest = self._latest_time = None
         self._frames.close()
         self._notify()

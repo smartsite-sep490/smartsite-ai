@@ -103,11 +103,15 @@ def _apply_policy_bundle_detections(
             )
 
 
+_ALLOWED_BOX_KEYS = frozenset({"x1", "y1", "x2", "y2", "coordinateSpace"})
+
+
 def _is_valid_normalized_box(box: Any) -> bool:
     if not isinstance(box, dict):
         return False
-    coord_space = box.get("coordinateSpace")
-    if coord_space is not None and coord_space != "NORMALIZED_0_1":
+    if not set(box.keys()).issubset(_ALLOWED_BOX_KEYS):
+        return False
+    if "coordinateSpace" in box and box["coordinateSpace"] != "NORMALIZED_0_1":
         return False
     coords = (box.get("x1"), box.get("y1"), box.get("x2"), box.get("y2"))
     if not all(
@@ -192,7 +196,7 @@ def encode_overlay_metadata(item: AnalysisFrame) -> dict[str, Any]:
     for person in ui["detections"]:
         box = person.get("boundingBox")
         track_id = person.get("trackId")
-        if not _is_valid_normalized_box(box) or not isinstance(track_id, int) or track_id < 0:
+        if not _is_valid_normalized_box(box) or type(track_id) is not int or track_id < 0:
             continue
         if track_id in seen_tracks:
             continue
@@ -205,21 +209,37 @@ def encode_overlay_metadata(item: AnalysisFrame) -> dict[str, Any]:
         }
         for core_item in _REQUIRED_CORE_PPE_KEYS:
             ppe_status.setdefault(core_item, "UNKNOWN")
-        confirmed_missing = [
-            k for k in (person.get("confirmedMissingItems") or ()) if k in _ALLOWED_PPE_ITEMS
-        ]
+        raw_confirmed = list(person.get("confirmedMissingItems") or ())
+        confirmed_missing = [k for k in raw_confirmed if k in _ALLOWED_PPE_ITEMS]
+        filtered_confirmed = len(confirmed_missing) != len(raw_confirmed)
         alert_state = person.get("alertState")
+        active = bool(person.get("active"))
+        label = str(person.get("label") or "PPE UNKNOWN")[:128]
         if confirmed_missing:
             alert_state = "CONFIRMED"
-        elif alert_state == "CONFIRMED":
-            alert_state = "UNKNOWN"
+            active = True
+            if filtered_confirmed:
+                label = "MISSING " + ", ".join(item.replace("_", " ") for item in confirmed_missing)
+        elif alert_state == "CONFIRMED" or filtered_confirmed:
+            active = False
+            if "MISSING" in ppe_status.values():
+                alert_state = "PENDING_CONFIRMATION"
+                label = "PPE CHECK PENDING"
+            elif all(status == "PRESENT" for status in ppe_status.values()):
+                alert_state = "COMPLIANT"
+                label = "PPE OK"
+            else:
+                alert_state = "UNKNOWN"
+                label = "PPE UNKNOWN"
         elif alert_state == "COMPLIANT" and "MISSING" in ppe_status.values():
             alert_state = "PENDING_CONFIRMATION"
+            active = False
+            label = "PPE CHECK PENDING"
         entry: dict[str, Any] = {
             "trackId": track_id,
             "confidence": float(person.get("confidence") or 0.0),
-            "active": bool(person.get("active")),
-            "label": str(person.get("label") or "PPE UNKNOWN")[:128],
+            "active": active,
+            "label": label[:128],
             "boundingBox": box,
             "ppeStatus": ppe_status,
             "alertState": alert_state,
@@ -236,7 +256,7 @@ def encode_overlay_metadata(item: AnalysisFrame) -> dict[str, Any]:
     for zone_det in ui["zoneDetections"]:
         box = zone_det.get("boundingBox")
         track_id = zone_det.get("trackId")
-        if not _is_valid_normalized_box(box) or not isinstance(track_id, int) or track_id < 0:
+        if not _is_valid_normalized_box(box) or type(track_id) is not int or track_id < 0:
             continue
         region_id = zone_det.get("regionId")
         dedup_key = (track_id, region_id.casefold() if isinstance(region_id, str) else "")
@@ -361,12 +381,27 @@ class AnalysisPreviewObserver:
             else None
         )
 
-    async def latest_metadata(self) -> dict[str, Any] | None:
+    async def latest_metadata(
+        self,
+        *,
+        expected_session_id: str | None = None,
+        after_sequence: int | None = None,
+        max_sequence: int | None = None,
+    ) -> dict[str, Any] | None:
         """Return pixel-free overlay-metadata v1 without waiting for 1280px JPEG encode."""
         if self.state != "RUNNING":
             return None
         candidate = self._pending_metadata
         if candidate is None or not self._fresh(candidate):
+            return None
+        if (
+            expected_session_id is not None
+            and str(candidate.frame.session_id) != expected_session_id
+        ):
+            return None
+        if after_sequence is not None and candidate.frame.sequence_number <= after_sequence:
+            return None
+        if max_sequence is not None and candidate.frame.sequence_number > max_sequence:
             return None
         if (
             not await self._current(candidate)
@@ -381,7 +416,8 @@ class AnalysisPreviewObserver:
         except ValueError:
             if self._pending_metadata is candidate:
                 self._pending_metadata = None
-            self._latest_metadata = None
+            if self._latest_metadata is not None and self._latest_metadata[0] is candidate:
+                self._latest_metadata = None
             return None
         if (
             self.state != "RUNNING"
@@ -389,7 +425,8 @@ class AnalysisPreviewObserver:
             or not await self._current(candidate)
         ):
             return None
-        self._latest_metadata = candidate, copy.deepcopy(payload)
+        if self._pending_metadata is candidate:
+            self._latest_metadata = candidate, copy.deepcopy(payload)
         return payload
 
     async def start(self) -> None:

@@ -8,6 +8,7 @@ import io
 import json
 import socket
 import struct
+import sys
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
@@ -102,36 +103,37 @@ class _QuietServer(uvicorn.Server):
 
 @asynccontextmanager
 async def _serve_asgi(app: FastAPI, port: int = 0) -> AsyncIterator[int]:
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.bind(("127.0.0.1", port))
-    listener.setblocking(False)
-    bound_port = int(listener.getsockname()[1])
-    server = _QuietServer(
-        uvicorn.Config(
-            app,
-            host="127.0.0.1",
-            port=bound_port,
-            log_level="error",
-            access_log=False,
-            lifespan="off",
-            ws_max_size=262_144,
-            timeout_graceful_shutdown=1,
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        if sys.platform != "win32":
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", port))
+        listener.setblocking(False)
+        bound_port = int(listener.getsockname()[1])
+        server = _QuietServer(
+            uvicorn.Config(
+                app,
+                host="127.0.0.1",
+                port=bound_port,
+                log_level="error",
+                access_log=False,
+                lifespan="off",
+                ws_max_size=262_144,
+                timeout_graceful_shutdown=1,
+            )
         )
-    )
-    task = asyncio.create_task(server.serve(sockets=[listener]))
-    try:
-        async with asyncio.timeout(3):
-            while not server.started:
-                if task.done():
-                    await task
-                    raise RuntimeError("ASGI test server exited early")
-                await asyncio.sleep(0.01)
-        yield bound_port
-    finally:
-        server.should_exit = True
-        with suppress(Exception):
-            await asyncio.wait_for(task, timeout=3)
-        listener.close()
+        task = asyncio.create_task(server.serve(sockets=[listener]))
+        try:
+            async with asyncio.timeout(3):
+                while not server.started:
+                    if task.done():
+                        await task
+                        raise RuntimeError("ASGI test server exited early")
+                    await asyncio.sleep(0.01)
+            yield bound_port
+        finally:
+            server.should_exit = True
+            with suppress(Exception):
+                await asyncio.wait_for(task, timeout=3)
 
 
 @pytest.mark.anyio
@@ -1050,3 +1052,20 @@ async def test_host_ws_relay_fails_closed_on_expiry_text_and_wrong_child_generat
     finally:
         await push_source.close()
         await manager.close()
+
+
+@pytest.mark.anyio
+async def test_asgi_helper_closes_listener_when_binding_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(socket, "socket", lambda *_args, **_kwargs: listener)
+            with pytest.raises(OSError):
+                async with _serve_asgi(FastAPI()):
+                    pytest.fail("An already-bound listener must reject another bind")
+            assert listener.fileno() == -1
+    finally:
+        listener.close()

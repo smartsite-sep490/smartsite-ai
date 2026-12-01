@@ -23,7 +23,7 @@ from smartsite_ai.ingestion.source import (
 )
 
 _JPEG_PREFIX = "data:image/jpeg;base64,"
-_JPEG_SOI_MAGIC = b"\xff\xd8\xff"
+_JPEG_SOI_MAGIC = b"\xff\xd8"
 _MAX_INT63 = 9_223_372_036_854_775_807
 _UUID_PATTERN = r"^[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$"
 _RFC3339_PATTERN = (
@@ -31,9 +31,12 @@ _RFC3339_PATTERN = (
     r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$"
 )
 
+BROWSER_PUSH_MAX_ENVELOPE_BYTES = 131_584
+BROWSER_PUSH_MIN_HEADER_BYTES = 2
+BROWSER_PUSH_MAX_HEADER_BYTES = 1_024
 BROWSER_PUSH_MAX_JPEG_BYTES = 130_000
-BROWSER_PUSH_MAX_ENVELOPE_BYTES = 160_000
-BROWSER_PUSH_MAX_HEADER_BYTES = 4_096
+BROWSER_PUSH_MAX_WIDTH = 640
+BROWSER_PUSH_MAX_HEIGHT = 480
 BROWSER_PUSH_MAX_PAST_AGE_SECONDS = 2.0
 BROWSER_PUSH_MAX_FUTURE_SKEW_SECONDS = 1.0
 
@@ -212,6 +215,14 @@ def decode_browser_uplink_frame(
         raise SourceReadError("invalid browser uplink frame") from None
 
 
+class BrowserPushFrameError(SourceReadError):
+    """Fail-closed validation error carrying a deterministic wire error code."""
+
+    def __init__(self, code: str, message: str = "invalid browser push frame") -> None:
+        super().__init__(message)
+        self.code = code
+
+
 def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result: dict[str, object] = {}
     for key, value in pairs:
@@ -224,20 +235,17 @@ def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
 class _PushBinaryHeader(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
-    type: Literal["browser-push-frame"]
-    version: int = Field(ge=1, le=1)
-    camera_external_id: str = Field(min_length=1, max_length=128, alias="cameraExternalId")
+    v: int = Field(ge=1, le=1)
     lease_id: str = Field(pattern=_UUID_PATTERN, alias="leaseId")
     sequence: int = Field(ge=1, le=_MAX_INT63)
     captured_at: str = Field(pattern=_RFC3339_PATTERN, alias="capturedAt")
-    width: int = Field(ge=1, le=640)
-    height: int = Field(ge=1, le=640)
-    byte_length: int = Field(ge=3, le=BROWSER_PUSH_MAX_JPEG_BYTES, alias="byteLength")
+    width: int = Field(ge=1, le=BROWSER_PUSH_MAX_WIDTH)
+    height: int = Field(ge=1, le=BROWSER_PUSH_MAX_HEIGHT)
+    content_type: Literal["image/jpeg"] = Field(alias="contentType")
 
 
 def encode_browser_push_binary_frame(
     *,
-    camera_external_id: str,
     lease_id: UUID | str,
     sequence: int,
     captured_at: str,
@@ -245,18 +253,16 @@ def encode_browser_push_binary_frame(
     height: int,
     jpeg_bytes: bytes,
 ) -> bytes:
-    """Pack a bounded binary push frame (4-byte header len + UTF-8 JSON header + raw JPEG)."""
+    """Pack a locked binary push frame (uint32_be headerLen + UTF-8 JSON header + raw JPEG)."""
     header_bytes = json.dumps(
         {
-            "type": "browser-push-frame",
-            "version": 1,
-            "cameraExternalId": camera_external_id,
+            "v": 1,
             "leaseId": str(lease_id),
             "sequence": sequence,
             "capturedAt": captured_at,
             "width": width,
             "height": height,
-            "byteLength": len(jpeg_bytes),
+            "contentType": "image/jpeg",
         },
         separators=(",", ":"),
     ).encode("utf-8")
@@ -269,98 +275,75 @@ def _is_fresh_push_timestamp(captured_at: datetime, now: datetime) -> bool:
 
 
 def decode_browser_push_payload(
-    payload: bytes | str,
+    payload: bytes,
     *,
     stream_id: str,
     camera_external_id: str,
     session_id: UUID,
     now: datetime,
 ) -> FrameEnvelope:
-    """Validate a bounded binary or JSON push frame and decode packed BGR24 pixels."""
+    """Validate the locked binary push frame envelope and decode packed BGR24 pixels."""
+    if not isinstance(payload, bytes):
+        raise BrowserPushFrameError("UNSUPPORTED_FRAME_TYPE", "binary WS frame required")
+    if len(payload) > BROWSER_PUSH_MAX_ENVELOPE_BYTES:
+        raise BrowserPushFrameError("FRAME_TOO_LARGE", "binary push frame exceeds 131,584 bytes")
+    if len(payload) < 4 + BROWSER_PUSH_MIN_HEADER_BYTES + 1:
+        raise BrowserPushFrameError("INVALID_FRAME", "binary push frame truncated")
+
+    header_len = struct.unpack(">I", payload[:4])[0]
+    if (
+        not BROWSER_PUSH_MIN_HEADER_BYTES <= header_len <= BROWSER_PUSH_MAX_HEADER_BYTES
+        or 4 + header_len >= len(payload)
+    ):
+        raise BrowserPushFrameError("INVALID_FRAME", "invalid binary push header length")
+
+    header_bytes = payload[4 : 4 + header_len]
+    if header_bytes.startswith(b"\xef\xbb\xbf"):
+        raise BrowserPushFrameError("INVALID_FRAME", "UTF-8 BOM rejected")
+
     try:
-        if isinstance(payload, bytes):
-            if len(payload) < 7 or len(payload) > BROWSER_PUSH_MAX_ENVELOPE_BYTES:
-                raise ValueError("envelope byte length out of bounds")
-            header_len = struct.unpack(">I", payload[:4])[0]
-            if (
-                header_len == 0
-                or header_len > BROWSER_PUSH_MAX_HEADER_BYTES
-                or 4 + header_len >= len(payload)
-            ):
-                raise ValueError("invalid binary frame header length")
-            header_bytes = payload[4 : 4 + header_len]
-            if header_bytes.startswith(b"\xef\xbb\xbf"):
-                raise ValueError("BOM rejected")
-            header_obj = json.loads(
-                header_bytes.decode("utf-8"), object_pairs_hook=_unique_json_object
-            )
-            header = _PushBinaryHeader.model_validate(header_obj)
-            jpeg = payload[4 + header_len :]
-            if len(jpeg) != header.byte_length:
-                raise ValueError("declared byteLength mismatch")
-            actual_external = header.camera_external_id
-            actual_session = header.lease_id
-            sequence_number = header.sequence
-            captured_at_raw = header.captured_at
-            width = header.width
-            height = header.height
-        elif isinstance(payload, str):
-            if payload.startswith("\ufeff"):
-                raise ValueError("BOM rejected")
-            encoded_text = payload.encode("utf-8")
-            if len(encoded_text) == 0 or len(encoded_text) > BROWSER_PUSH_MAX_ENVELOPE_BYTES:
-                raise ValueError("envelope byte length out of bounds")
-            data = json.loads(payload, object_pairs_hook=_unique_json_object)
-            packet = _MediaPacket.model_validate(data)
-            if not packet.image_data_url.startswith(_JPEG_PREFIX):
-                raise ValueError("invalid image data URL")
-            jpeg = base64.b64decode(packet.image_data_url[len(_JPEG_PREFIX) :], validate=True)
-            actual_external = packet.camera_external_id
-            actual_session = packet.session_id
-            sequence_number = int(packet.sequence_number)
-            captured_at_raw = packet.captured_at
-            width = packet.width
-            height = packet.height
-        else:
-            raise ValueError("unsupported payload type")
+        header_obj = json.loads(header_bytes.decode("utf-8"), object_pairs_hook=_unique_json_object)
+        if not isinstance(header_obj, dict):
+            raise ValueError("header must be a JSON object")
+        header = _PushBinaryHeader.model_validate(header_obj)
+    except (ValueError, UnicodeDecodeError):
+        raise BrowserPushFrameError("INVALID_FRAME", "malformed binary push header") from None
 
-        if (
-            actual_external != camera_external_id
-            or UUID(actual_session) != session_id
-            or not 1 <= sequence_number <= _MAX_INT63
-            or len(jpeg) < 3
-            or len(jpeg) > BROWSER_PUSH_MAX_JPEG_BYTES
-            or not jpeg.startswith(_JPEG_SOI_MAGIC)
-        ):
-            raise ValueError("invalid scope, sequence, or JPEG bounds")
+    jpeg = payload[4 + header_len :]
+    if len(jpeg) > BROWSER_PUSH_MAX_JPEG_BYTES:
+        raise BrowserPushFrameError("FRAME_TOO_LARGE", "JPEG payload exceeds 130,000 bytes")
+    if len(jpeg) < 2 or not jpeg.startswith(_JPEG_SOI_MAGIC):
+        raise BrowserPushFrameError("INVALID_FRAME", "invalid JPEG SOI marker")
 
-        captured_at = datetime.fromisoformat(captured_at_raw)
-        if not _is_fresh_push_timestamp(captured_at, now):
-            raise ValueError("stale or future frame timestamp")
+    if UUID(header.lease_id) != session_id:
+        raise BrowserPushFrameError("LEASE_MISMATCH", "browser push frame leaseId mismatch")
 
+    try:
+        captured_at = datetime.fromisoformat(header.captured_at)
+    except ValueError:
+        raise BrowserPushFrameError("INVALID_FRAME", "invalid capturedAt timestamp") from None
+
+    if not _is_fresh_push_timestamp(captured_at, now):
+        raise BrowserPushFrameError("FRAME_STALE", "stale or future frame timestamp")
+
+    try:
         with Image.open(BytesIO(jpeg), formats=("JPEG",)) as image:
-            if image.size != (width, height):
+            if image.size != (header.width, header.height):
                 raise ValueError("declared dimensions do not match JPEG")
             bgr_payload = image.convert("RGB").tobytes("raw", "BGR")
+    except (ValueError, OSError, Image.DecompressionBombError):
+        raise BrowserPushFrameError("INVALID_FRAME", "invalid JPEG image or dimensions") from None
 
-        return FrameEnvelope(
-            stream_id=stream_id,
-            session_id=session_id,
-            camera_external_id=camera_external_id,
-            captured_at=captured_at,
-            width=width,
-            height=height,
-            sequence_number=sequence_number,
-            payload=bgr_payload,
-        )
-    except (
-        ValueError,
-        OSError,
-        UnicodeDecodeError,
-        struct.error,
-        Image.DecompressionBombError,
-    ):
-        raise SourceReadError("invalid browser push frame") from None
+    return FrameEnvelope(
+        stream_id=stream_id,
+        session_id=session_id,
+        camera_external_id=camera_external_id,
+        captured_at=captured_at,
+        width=header.width,
+        height=header.height,
+        sequence_number=header.sequence,
+        payload=bgr_payload,
+    )
 
 
 class BrowserPushFrameSource:
@@ -441,13 +424,15 @@ class BrowserPushFrameSource:
         self._available.clear()
         self._closed_event.set()
 
-    async def push_payload(self, payload: bytes | str) -> FrameEnvelope:
+    async def push_payload(self, payload: bytes) -> FrameEnvelope:
         """Validate, decode, and store latest frame (1-in-flight, drop-old overwrite)."""
         if self._closed or self._revoked:
-            raise SourceReadError("browser push source is closed")
+            raise BrowserPushFrameError("GENERATION_REVOKED", "browser push source is closed")
+        if not isinstance(payload, bytes):
+            raise BrowserPushFrameError("UNSUPPORTED_FRAME_TYPE", "binary WS frame required")
         async with self._push_lock:
             if self._closed or self._revoked:
-                raise SourceReadError("browser push source is closed")
+                raise BrowserPushFrameError("GENERATION_REVOKED", "browser push source is closed")
             frame = await asyncio.to_thread(
                 decode_browser_push_payload,
                 payload,
@@ -457,11 +442,17 @@ class BrowserPushFrameSource:
                 now=self._clock(),
             )
             if self._closed or self._revoked:
-                raise SourceReadError("browser push source closed during decode")
+                raise BrowserPushFrameError(
+                    "GENERATION_REVOKED", "browser push source closed during decode"
+                )
             if not _is_fresh_push_timestamp(frame.captured_at, self._clock()):
-                raise SourceReadError("browser push frame expired during decode")
+                raise BrowserPushFrameError(
+                    "FRAME_STALE", "browser push frame expired during decode"
+                )
             if frame.sequence_number <= self._last_pushed_sequence:
-                raise SourceReadError("browser push frame sequence did not advance")
+                raise BrowserPushFrameError(
+                    "NON_MONOTONIC_SEQUENCE", "browser push frame sequence did not advance"
+                )
             self._last_pushed_sequence = frame.sequence_number
             self._accepted_count += 1
             if self._latest is not None:

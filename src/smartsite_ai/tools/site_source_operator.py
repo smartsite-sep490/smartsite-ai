@@ -19,6 +19,7 @@ from pydantic import SecretStr
 from smartsite_ai.browser_worker_control import (
     BrowserWorkerHostManager,
     browser_worker_router,
+    parse_realtime_media_query,
     proxy_browser_media,
 )
 from smartsite_ai.ingestion.configuration_process_lease import ConfigurationProcessLease
@@ -471,13 +472,12 @@ def build_site_operator_app(
     async def media(request: Request, operation: str) -> Response:
         if not _authorized(request, owners.preview_token):
             return _error(401, "UNAUTHENTICATED")
-        if (
-            operation not in _MEDIA
-            or list(request.query_params.keys()) != ["cameraExternalId"]
-            or len(request.query_params.getlist("cameraExternalId")) != 1
-        ):
+        if operation not in _MEDIA:
             return _error(400, "INVALID_CAMERA_BINDING")
-        external = request.query_params["cameraExternalId"]
+        parsed = parse_realtime_media_query(operation, request)
+        if parsed is None:
+            return _error(400, "INVALID_PREVIEW_QUERY")
+        external, upstream_params = parsed
         if owners.browser_workers is not None and not owners.closed:
             proxied = await proxy_browser_media(
                 owners.browser_workers, owners.preview_token, request, operation
@@ -498,7 +498,7 @@ def build_site_operator_app(
                 client.build_request(
                     "GET",
                     f"http://127.0.0.1:{owners.ports[external]}/v1/realtime/{operation}",
-                    params={"cameraExternalId": external},
+                    params=upstream_params,
                     headers={"Authorization": "Bearer " + owners.preview_token.get_secret_value()},
                 ),
                 stream=True,

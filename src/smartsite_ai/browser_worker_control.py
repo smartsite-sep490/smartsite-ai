@@ -1331,6 +1331,37 @@ class BrowserWorkerHostManager:
             raise BrowserWorkerError(503, "BROWSER_WORKER_UNCONFIRMED")
 
 
+def parse_realtime_media_query(
+    operation: str, request: Request
+) -> tuple[str, dict[str, str]] | None:
+    """Validate realtime media proxy query parameters fail-closed."""
+    if operation not in BROWSER_MEDIA_OPERATIONS:
+        return None
+    camera: str | None = None
+    metadata_version: str | None = None
+    seen_keys: set[str] = set()
+    for key, value in request.query_params.multi_items():
+        if key in seen_keys:
+            return None
+        seen_keys.add(key)
+        if key == "cameraExternalId":
+            if not value:
+                return None
+            camera = value
+        elif key == "metadataVersion":
+            if operation != "video-stream" or value != "1":
+                return None
+            metadata_version = "1"
+        else:
+            return None
+    if camera is None:
+        return None
+    params = {"cameraExternalId": camera}
+    if metadata_version is not None:
+        params["metadataVersion"] = metadata_version
+    return camera, params
+
+
 async def proxy_browser_media(
     manager: BrowserWorkerHostManager,
     preview_token: SecretStr,
@@ -1338,13 +1369,12 @@ async def proxy_browser_media(
     operation: str,
 ) -> Response | None:
     """Proxy analyzed/raw realtime media to an active owned browser worker port."""
-    if (
-        operation not in BROWSER_MEDIA_OPERATIONS
-        or list(request.query_params.keys()) != ["cameraExternalId"]
-        or len(request.query_params.getlist("cameraExternalId")) != 1
-    ):
+    if operation not in BROWSER_MEDIA_OPERATIONS:
         return _json_error(400, "INVALID_CAMERA_BINDING")
-    external = request.query_params["cameraExternalId"]
+    parsed = parse_realtime_media_query(operation, request)
+    if parsed is None:
+        return _json_error(400, "INVALID_PREVIEW_QUERY")
+    external, upstream_params = parsed
     active = manager.active_preview_slot(external)
     if active is None:
         return None
@@ -1360,7 +1390,7 @@ async def proxy_browser_media(
             client.build_request(
                 "GET",
                 url,
-                params={"cameraExternalId": external},
+                params=upstream_params,
                 headers={"Authorization": "Bearer " + preview_token.get_secret_value()},
             ),
             stream=True,

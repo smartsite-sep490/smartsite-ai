@@ -1166,9 +1166,19 @@ async def test_run_camera_runtime_passes_browser_worker_generation_to_preview(
     )
     assert code == 0
     assert captured["port"] == 62049
-    assert captured["kwargs"] == {
-        "worker_generation_ids": {camera["cameraExternalId"]: generation["workerGenerationId"]}
+    kwargs = captured["kwargs"]
+    assert isinstance(kwargs, dict)
+    assert set(kwargs) == {"worker_generation_ids", "browser_push_bindings"}
+    assert kwargs["worker_generation_ids"] == {
+        camera["cameraExternalId"]: generation["workerGenerationId"]
     }
+    push_bindings = kwargs["browser_push_bindings"]
+    assert set(push_bindings) == {camera["cameraExternalId"]}
+    binding = push_bindings[camera["cameraExternalId"]]
+    assert binding.camera_id == camera["cameraId"].lower()
+    assert binding.camera_external_id == camera["cameraExternalId"]
+    assert binding.generation_id == generation["workerGenerationId"]
+    assert binding.lease_id == assignment["leaseId"].lower()
 
 
 @pytest.mark.anyio
@@ -2135,4 +2145,230 @@ async def test_status_rejects_foreign_camera_or_site_with_active_or_stopped_gene
             assert after_stop.status_code == 409
             assert after_stop.json() == {"code": "BROWSER_WORKER_CONFLICT"}
     finally:
+        await manager.close()
+
+
+@pytest.mark.anyio
+async def test_proxy_browser_media_optin_metadata_query_gates_and_forwarding(
+    tmp_path: Path,
+) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qsl, urlsplit
+
+    mod = _mod()
+    op = _op()
+    ports = _free_ports(2)
+    profile_path, doc, env = _configure(
+        tmp_path / "media-optin", scopes=[["*", "*"]], browser_ports=ports
+    )
+    site_id = doc["siteId"]
+    profile = op.load_operator_profile(profile_path)
+    host = mod.HostManifest.model_validate_json(profile.host_manifest.read_text(encoding="utf-8"))
+    cam1 = str(uuid4())
+    cam2 = str(uuid4())
+    gen1 = str(uuid4())
+    external = "browser-optin-1"
+
+    received: list[tuple[str, list[tuple[str, str]]]] = []
+    emit_wrong_gen = False
+
+    class _SpyHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            if self.headers.get("Authorization") != f"Bearer {PREVIEW_TOKEN}":
+                self.send_error(401)
+                return
+            parsed = urlsplit(self.path)
+            query_items = parse_qsl(parsed.query, keep_blank_values=True)
+            received.append((parsed.path, query_items))
+            emitted_gen = "00000000-0000-4000-8000-000000000999" if emit_wrong_gen else gen1
+            if parsed.path == "/v1/realtime/video-stream":
+                body = (json.dumps({"ok": True, "query": query_items}) + "\n").encode("utf-8")
+                ctype = "application/x-ndjson"
+            else:
+                body = json.dumps({"ok": True, "query": query_items}).encode("utf-8")
+                ctype = "application/json"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-SmartSite-Worker-Generation", emitted_gen)
+            if parsed.path == "/v1/realtime/video-stream":
+                self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            self.wfile.write(body)
+
+    async def launcher(*_args: object, **_kwargs: object) -> _StubProcess:
+        return _StubProcess()
+
+    manager = mod.BrowserWorkerHostManager(
+        profile=profile,
+        host=host,
+        environ=env,
+        launcher=launcher,
+        stop_timeout_seconds=0.1,
+        kill_timeout_seconds=0.1,
+    )
+    api = FastAPI()
+    api.include_router(
+        mod.browser_worker_router(
+            manager,
+            mod.SecretStr(CONTROL_TOKEN),
+            preview_token=mod.SecretStr(PREVIEW_TOKEN),
+            include_media_route=True,
+        )
+    )
+
+    server: ThreadingHTTPServer | None = None
+    thread: threading.Thread | None = None
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api), base_url="http://host"
+        ) as client:
+            start_resp = await client.post(
+                f"/v1/browser-workers/{site_id}/{cam1}/{gen1}/start",
+                headers=_auth_headers(cam1),
+                json=_payload(
+                    site_id=site_id,
+                    camera_id=cam1,
+                    generation_id=gen1,
+                    camera_external_id=external,
+                ),
+            )
+            assert start_resp.status_code == 200
+
+            active = manager.active_preview_slot(external)
+            assert active is not None
+            _, _, preview_port = active
+            server = ThreadingHTTPServer(("127.0.0.1", preview_port), _SpyHandler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+
+            # 1. Default behavior (metadataVersion omitted) unchanged on all 3 endpoints
+            for endpoint, expected_ct in (
+                ("video-stream", "application/x-ndjson"),
+                ("preview/latest", "application/json"),
+                ("configuration-image", "application/json"),
+            ):
+                received.clear()
+                resp = await client.get(
+                    f"/v1/realtime/{endpoint}?cameraExternalId={external}",
+                    headers=_preview_headers(cam1),
+                )
+                assert resp.status_code == 200
+                assert resp.headers.get("x-smartsite-worker-generation") == gen1
+                assert resp.headers.get("content-type", "").startswith(expected_ct)
+                assert received == [(f"/v1/realtime/{endpoint}", [("cameraExternalId", external)])]
+
+            # 2. Opt-in metadataVersion=1 allowed & forwarded on video-stream (either param order)
+            for raw_qs in (
+                f"cameraExternalId={external}&metadataVersion=1",
+                f"metadataVersion=1&cameraExternalId={external}",
+            ):
+                received.clear()
+                resp = await client.get(
+                    f"/v1/realtime/video-stream?{raw_qs}",
+                    headers=_preview_headers(cam1),
+                )
+                assert resp.status_code == 200
+                assert resp.headers.get("x-smartsite-worker-generation") == gen1
+                assert resp.headers.get("x-accel-buffering") == "no"
+                assert received == [
+                    (
+                        "/v1/realtime/video-stream",
+                        [("cameraExternalId", external), ("metadataVersion", "1")],
+                    )
+                ]
+
+            # 3. Reject metadataVersion on preview/latest and configuration-image before upstream
+            for endpoint in ("preview/latest", "configuration-image"):
+                received.clear()
+                bad_op = await client.get(
+                    f"/v1/realtime/{endpoint}?cameraExternalId={external}&metadataVersion=1",
+                    headers=_preview_headers(cam1),
+                )
+                assert bad_op.status_code == 400
+                assert bad_op.json() == {"code": "INVALID_PREVIEW_QUERY"}
+                assert received == []
+
+            # 4. Reject invalid values, whitespace, duplicates, unknown keys, missing/empty camera
+            invalid_queries = (
+                f"cameraExternalId={external}&metadataVersion=",
+                f"cameraExternalId={external}&metadataVersion",
+                f"cameraExternalId={external}&metadataVersion=0",
+                f"cameraExternalId={external}&metadataVersion=2",
+                f"cameraExternalId={external}&metadataVersion=1.0",
+                f"cameraExternalId={external}&metadataVersion=%201",
+                f"cameraExternalId={external}&metadataVersion=1%20",
+                f"cameraExternalId={external}&metadataVersion=%091",
+                f"cameraExternalId={external}&cameraExternalId={external}",
+                f"cameraExternalId={external}&cameraExternalId=other-cam",
+                f"cameraExternalId={external}&metadataVersion=1&metadataVersion=1",
+                f"cameraExternalId={external}&metadataVersion=1&metadataVersion=2",
+                f"cameraExternalId={external}&extra=1",
+                f"cameraExternalId={external}&metadataVersion=1&extra=1",
+                f"cameraExternalId={external}&metadataversion=1",
+                "metadataVersion=1",
+                "cameraExternalId=&metadataVersion=1",
+                "",
+            )
+            for raw_qs in invalid_queries:
+                received.clear()
+                url = (
+                    f"/v1/realtime/video-stream?{raw_qs}" if raw_qs else "/v1/realtime/video-stream"
+                )
+                bad = await client.get(url, headers=_preview_headers(cam1))
+                assert bad.status_code == 400, f"expected 400 for {raw_qs!r}, got {bad.status_code}"
+                assert bad.json() == {"code": "INVALID_PREVIEW_QUERY"}, (
+                    f"unexpected error code for {raw_qs!r}: {bad.json()}"
+                )
+                assert received == [], f"upstream contacted for invalid query {raw_qs!r}"
+
+            # 5. Preserve auth, op, camera binding, unknown camera, and generation fence
+            received.clear()
+            unauth = await client.get(
+                f"/v1/realtime/video-stream?cameraExternalId={external}&metadataVersion=1"
+            )
+            assert unauth.status_code == 401
+            assert received == []
+
+            bad_endpoint = await client.get(
+                f"/v1/realtime/not-a-media-op?cameraExternalId={external}",
+                headers=_preview_headers(cam1),
+            )
+            assert bad_endpoint.status_code == 400
+            assert bad_endpoint.json() == {"code": "INVALID_CAMERA_BINDING"}
+            assert received == []
+
+            wrong_cam = await client.get(
+                f"/v1/realtime/video-stream?cameraExternalId={external}&metadataVersion=1",
+                headers=_preview_headers(cam2),
+            )
+            assert wrong_cam.status_code == 400
+            assert wrong_cam.json() == {"code": "INVALID_CAMERA_BINDING"}
+            assert received == []
+
+            unknown_cam = await client.get(
+                "/v1/realtime/video-stream?cameraExternalId=missing-cam&metadataVersion=1",
+                headers=_preview_headers(cam1),
+            )
+            assert unknown_cam.status_code == 404
+            assert received == []
+
+            emit_wrong_gen = True
+            bad_gen = await client.get(
+                f"/v1/realtime/video-stream?cameraExternalId={external}&metadataVersion=1",
+                headers=_preview_headers(cam1),
+            )
+            assert bad_gen.status_code == 503
+            assert bad_gen.json() == {"code": "SOURCE_UNAVAILABLE"}
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        if thread is not None:
+            thread.join(timeout=2)
         await manager.close()

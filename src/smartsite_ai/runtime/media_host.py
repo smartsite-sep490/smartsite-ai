@@ -11,6 +11,10 @@ import uvicorn
 from fastapi import FastAPI
 from pydantic import SecretStr
 
+from smartsite_ai.browser_push_ingest_api import (
+    BrowserPushIngestBinding,
+    browser_push_ingest_router,
+)
 from smartsite_ai.camera_media_api import camera_media_router
 from smartsite_ai.runtime.manifest import CameraRuntimeError
 from smartsite_ai.runtime.media_preview import CameraPreviewObserver
@@ -38,6 +42,7 @@ async def run_with_camera_preview(
     port: int,
     on_bound: Callable[[int], None] | None = None,
     worker_generation_ids: Mapping[str, str] | None = None,
+    browser_push_bindings: Mapping[str, BrowserPushIngestBinding] | None = None,
 ) -> RuntimeReport:
     address = ipaddress.ip_address(host)
     if type(port) is not int or not 0 <= port <= 65535:
@@ -46,6 +51,8 @@ async def run_with_camera_preview(
     app.include_router(
         camera_media_router(observers, service_token, worker_generation_ids=worker_generation_ids)
     )
+    if browser_push_bindings is not None:
+        app.include_router(browser_push_ingest_router(browser_push_bindings, service_token))
     listener = socket.socket(
         socket.AF_INET6 if address.version == 6 else socket.AF_INET, socket.SOCK_STREAM
     )
@@ -61,6 +68,9 @@ async def run_with_camera_preview(
             listener.setblocking(False)
         except OSError:
             raise CameraRuntimeError("Preview bind is unavailable") from None
+        config_kwargs: dict[str, object] = {}
+        if browser_push_bindings is not None:
+            config_kwargs["ws_max_size"] = 262_144
         server = _MediaServer(
             uvicorn.Config(
                 app,
@@ -70,6 +80,7 @@ async def run_with_camera_preview(
                 access_log=False,
                 lifespan="off",
                 timeout_graceful_shutdown=1,
+                **config_kwargs,
             )
         )
         server_task = asyncio.create_task(
@@ -93,6 +104,9 @@ async def run_with_camera_preview(
                 raise CameraRuntimeError("Preview host stopped during camera operation")
         return runtime_task.result()
     finally:
+        if browser_push_bindings is not None:
+            for binding in browser_push_bindings.values():
+                binding.source.revoke()
         if server is not None:
             server.should_exit = True
         try:

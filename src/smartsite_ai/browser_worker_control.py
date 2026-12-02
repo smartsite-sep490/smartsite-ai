@@ -21,11 +21,18 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
-from fastapi import APIRouter, Request
+import websockets
+from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
+from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
 
+from smartsite_ai.browser_push_ingest_api import (
+    extract_browser_ingest_headers,
+    format_browser_ingest_error,
+)
 from smartsite_ai.domain.configuration_bundle import _validate_utc_millisecond_timestamp
+from smartsite_ai.ingestion.browser_uplink import BROWSER_PUSH_MAX_ENVELOPE_BYTES
 from smartsite_ai.integrations.backend_configuration_client import BackendConfigurationClient
 from smartsite_ai.integrations.worker_generation import WorkerGenerationCredential
 from smartsite_ai.runtime.browser_reader_assignment import BrowserReaderAssignment
@@ -305,6 +312,7 @@ class _BrowserWorkerSlot:
         camera_id: str,
         camera_external_id: str,
         generation_id: str,
+        lease_id: str,
         request_sha256: str,
         expires_at: datetime,
         preview_port: int,
@@ -316,6 +324,7 @@ class _BrowserWorkerSlot:
         self.camera_id = camera_id
         self.camera_external_id = camera_external_id
         self.generation_id = generation_id
+        self.lease_id = lease_id
         self.request_sha256 = request_sha256
         self.expires_at = expires_at
         self.preview_port = preview_port
@@ -326,6 +335,8 @@ class _BrowserWorkerSlot:
         self.uncertain = False
         self.stop_task: asyncio.Task[bool] | None = None
         self.watchdog_task: asyncio.Task[None] | None = None
+        self.ingest_active = False
+        self.ingest_cancel_event = asyncio.Event()
 
 
 def _ensure_private_directory(path: Path) -> Path:
@@ -835,6 +846,7 @@ class BrowserWorkerHostManager:
         ]
         for cam_id in dead:
             slot = self._slots[cam_id]
+            slot.ingest_cancel_event.set()
             if slot.watchdog_task is not None and slot.watchdog_task is not asyncio.current_task():
                 slot.watchdog_task.cancel()
             _unlink_files(slot.secret_files)
@@ -906,6 +918,7 @@ class BrowserWorkerHostManager:
         self, slot: _BrowserWorkerSlot, *, cancel_watchdog: bool
     ) -> asyncio.Task[bool]:
         slot.stopping = True
+        slot.ingest_cancel_event.set()
         if slot.stop_task is None:
             slot.stop_task = asyncio.create_task(
                 self._terminate_and_release(slot, cancel_watchdog=cancel_watchdog)
@@ -1213,6 +1226,7 @@ class BrowserWorkerHostManager:
             camera_id=camera_id,
             camera_external_id=camera_external_id,
             generation_id=generation_id,
+            lease_id=str(reader_payload["leaseId"]),
             request_sha256=fingerprint,
             expires_at=expiry_dt,
             preview_port=available_port,
@@ -1310,6 +1324,30 @@ class BrowserWorkerHostManager:
                 return slot.camera_id, slot.generation_id, slot.preview_port
         return None
 
+    def active_ingest_slot(
+        self,
+        *,
+        camera_id: str,
+        camera_external_id: str,
+        generation_id: str,
+        lease_id: str,
+    ) -> _BrowserWorkerSlot | None:
+        if self._closed:
+            return None
+        slot = self._slots.get(camera_id)
+        if (
+            slot is None
+            or slot.camera_external_id != camera_external_id
+            or slot.generation_id != generation_id
+            or slot.lease_id != lease_id
+            or slot.stopping
+            or slot.uncertain
+            or slot.process.returncode is not None
+            or self._clock() >= slot.expires_at
+        ):
+            return None
+        return slot
+
     async def close(self) -> None:
         uncertain_present = False
         async with self._lock:
@@ -1331,6 +1369,37 @@ class BrowserWorkerHostManager:
             raise BrowserWorkerError(503, "BROWSER_WORKER_UNCONFIRMED")
 
 
+def parse_realtime_media_query(
+    operation: str, request: Request
+) -> tuple[str, dict[str, str]] | None:
+    """Validate realtime media proxy query parameters fail-closed."""
+    if operation not in BROWSER_MEDIA_OPERATIONS:
+        return None
+    camera: str | None = None
+    metadata_version: str | None = None
+    seen_keys: set[str] = set()
+    for key, value in request.query_params.multi_items():
+        if key in seen_keys:
+            return None
+        seen_keys.add(key)
+        if key == "cameraExternalId":
+            if not value:
+                return None
+            camera = value
+        elif key == "metadataVersion":
+            if operation != "video-stream" or value != "1":
+                return None
+            metadata_version = "1"
+        else:
+            return None
+    if camera is None:
+        return None
+    params = {"cameraExternalId": camera}
+    if metadata_version is not None:
+        params["metadataVersion"] = metadata_version
+    return camera, params
+
+
 async def proxy_browser_media(
     manager: BrowserWorkerHostManager,
     preview_token: SecretStr,
@@ -1338,13 +1407,12 @@ async def proxy_browser_media(
     operation: str,
 ) -> Response | None:
     """Proxy analyzed/raw realtime media to an active owned browser worker port."""
-    if (
-        operation not in BROWSER_MEDIA_OPERATIONS
-        or list(request.query_params.keys()) != ["cameraExternalId"]
-        or len(request.query_params.getlist("cameraExternalId")) != 1
-    ):
+    if operation not in BROWSER_MEDIA_OPERATIONS:
         return _json_error(400, "INVALID_CAMERA_BINDING")
-    external = request.query_params["cameraExternalId"]
+    parsed = parse_realtime_media_query(operation, request)
+    if parsed is None:
+        return _json_error(400, "INVALID_PREVIEW_QUERY")
+    external, upstream_params = parsed
     active = manager.active_preview_slot(external)
     if active is None:
         return None
@@ -1360,7 +1428,7 @@ async def proxy_browser_media(
             client.build_request(
                 "GET",
                 url,
-                params={"cameraExternalId": external},
+                params=upstream_params,
                 headers={"Authorization": "Bearer " + preview_token.get_secret_value()},
             ),
             stream=True,
@@ -1400,7 +1468,187 @@ async def proxy_browser_media(
             forwarded_headers["Cache-Control"] = value
         elif lower == "x-smartsite-worker-generation":
             forwarded_headers["X-SmartSite-Worker-Generation"] = value
+        elif lower == "x-accel-buffering" and value.strip().lower() == "no":
+            forwarded_headers["X-Accel-Buffering"] = "no"
     return StreamingResponse(chunks(), status_code=200, headers=forwarded_headers)
+
+
+def _single_ws_header(websocket: WebSocket, name: str) -> str | None:
+    values = websocket.headers.getlist(name)
+    if len(values) != 1:
+        return None
+    return values[0]
+
+
+async def proxy_browser_ingest(
+    manager: BrowserWorkerHostManager,
+    preview_token: SecretStr,
+    websocket: WebSocket,
+) -> None:
+    """Bidirectional authenticated WSS relay between Backend and assigned child worker."""
+    expected_auth = ("Bearer " + preview_token.get_secret_value()).encode("ascii")
+    auth = _single_ws_header(websocket, "authorization")
+    if auth is None or not secrets.compare_digest(auth.encode("utf-8"), expected_auth):
+        await websocket.close(code=1008)
+        return
+
+    parsed_headers = extract_browser_ingest_headers(websocket)
+    if parsed_headers is None:
+        await websocket.close(code=1008)
+        return
+    camera_id, generation_id, lease_id, external = parsed_headers
+
+    slot = manager.active_ingest_slot(
+        camera_id=camera_id,
+        camera_external_id=external,
+        generation_id=generation_id,
+        lease_id=lease_id,
+    )
+    if slot is None or slot.ingest_active:
+        await websocket.close(code=1008)
+        return
+
+    def _slot_is_live() -> bool:
+        return (
+            manager.active_ingest_slot(
+                camera_id=camera_id,
+                camera_external_id=external,
+                generation_id=generation_id,
+                lease_id=lease_id,
+            )
+            is slot
+        )
+
+    slot.ingest_active = True
+    upstream: Any | None = None
+    accepted = False
+    close_code: int | None = None
+    error_code: str | None = None
+    try:
+        upstream_uri = f"ws://127.0.0.1:{slot.preview_port}/v1/realtime/browser-ingest"
+        try:
+            upstream = await websockets.connect(
+                upstream_uri,
+                additional_headers={
+                    "Authorization": "Bearer " + preview_token.get_secret_value(),
+                    "X-SmartSite-Camera-Id": camera_id,
+                    "X-SmartSite-Worker-Generation": generation_id,
+                    "X-SmartSite-Browser-Lease-Id": lease_id,
+                    "X-SmartSite-Camera-External-Id": external,
+                },
+                proxy=None,
+                compression=None,
+                max_size=BROWSER_PUSH_MAX_ENVELOPE_BYTES,
+                max_queue=2,
+                open_timeout=3,
+                close_timeout=1,
+            )
+        except (InvalidStatus, WebSocketException, OSError, TimeoutError):
+            await websocket.close(code=1008)
+            return
+
+        upstream_headers = getattr(getattr(upstream, "response", None), "headers", None)
+        if (
+            upstream_headers is None
+            or upstream_headers.get("x-smartsite-worker-generation") != generation_id
+            or not _slot_is_live()
+        ):
+            await websocket.close(code=1008)
+            return
+
+        await websocket.accept(
+            headers=[(b"x-smartsite-worker-generation", generation_id.encode("ascii"))]
+        )
+        accepted = True
+
+        async def _client_to_child() -> None:
+            nonlocal close_code, error_code
+            while True:
+                # Live fail-closed authority check before every frame (zero timer cache).
+                if not _slot_is_live():
+                    error_code = "GENERATION_REVOKED"
+                    close_code = 1008
+                    return
+                try:
+                    message = await websocket.receive()
+                except WebSocketDisconnect:
+                    return
+                if message.get("type") == "websocket.disconnect":
+                    return
+                if not _slot_is_live():
+                    error_code = "GENERATION_REVOKED"
+                    close_code = 1008
+                    return
+                raw_bytes = message.get("bytes")
+                if raw_bytes is None or message.get("text") is not None:
+                    error_code = "UNSUPPORTED_FRAME_TYPE"
+                    close_code = 1008
+                    return
+                if len(raw_bytes) == 0:
+                    error_code = "INVALID_FRAME"
+                    close_code = 1008
+                    return
+                if len(raw_bytes) > BROWSER_PUSH_MAX_ENVELOPE_BYTES:
+                    error_code = "FRAME_TOO_LARGE"
+                    close_code = 1009
+                    return
+                try:
+                    await upstream.send(raw_bytes)
+                except (ConnectionClosed, WebSocketException, OSError):
+                    return
+
+        async def _child_to_client() -> None:
+            nonlocal close_code, error_code
+            try:
+                async for msg in upstream:
+                    if not isinstance(msg, str) or len(msg.encode("utf-8")) > 4_096:
+                        error_code = "INVALID_FRAME"
+                        close_code = 1008
+                        return
+                    if not _slot_is_live():
+                        error_code = "GENERATION_REVOKED"
+                        close_code = 1008
+                        return
+                    await websocket.send_text(msg)
+            except (ConnectionClosed, WebSocketException, WebSocketDisconnect, OSError):
+                pass
+            child_code = getattr(upstream, "close_code", None)
+            if close_code is None:
+                close_code = child_code if isinstance(child_code, int) else 1008
+
+        client_task = asyncio.create_task(_client_to_child())
+        child_task = asyncio.create_task(_child_to_client())
+        cancel_task = asyncio.create_task(slot.ingest_cancel_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (client_task, child_task, cancel_task),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if cancel_task in done:
+                error_code = "GENERATION_REVOKED"
+                close_code = 1008
+            elif client_task in done and child_task not in done and error_code is None:
+                # Allow child_task a tiny window to flush any error JSON sent right before close.
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(child_task), timeout=0.1)
+        finally:
+            for task in (client_task, child_task, cancel_task):
+                if not task.done():
+                    task.cancel()
+            with suppress(Exception):
+                await asyncio.gather(client_task, child_task, cancel_task, return_exceptions=True)
+    finally:
+        if upstream is not None:
+            with suppress(Exception):
+                await upstream.close(code=close_code or 1000)
+        slot.ingest_active = False
+        if accepted:
+            if error_code is not None:
+                with suppress(Exception):
+                    await websocket.send_text(format_browser_ingest_error(error_code))
+            if close_code is not None:
+                with suppress(Exception):
+                    await websocket.close(code=close_code)
 
 
 async def _read_bounded_json(request: Request) -> object:
@@ -1534,5 +1782,9 @@ def browser_worker_router(
             if proxied is None:
                 return _json_error(404, "SOURCE_SCOPE_NOT_FOUND")
             return proxied
+
+        @router.websocket("/v1/realtime/browser-ingest")
+        async def browser_ingest_proxy(websocket: WebSocket) -> None:
+            await proxy_browser_ingest(manager, checked_preview, websocket)
 
     return router

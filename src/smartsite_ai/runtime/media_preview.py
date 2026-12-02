@@ -6,6 +6,7 @@ import copy
 import hashlib
 import math
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Literal, TypedDict
 
@@ -67,6 +68,7 @@ class CameraPreviewObserver:
         encoder: Callable[[FrameEnvelope], CameraMediaFrame] = encode_media_frame,
         stop_timeout: float = 2.0,
         analysis: AnalysisPreviewObserver | None = None,
+        min_encode_interval_seconds: float = 1 / 30,
     ) -> None:
         if not camera_external_id or len(camera_external_id) > 128:
             raise ValueError("Preview camera identity is invalid")
@@ -74,6 +76,12 @@ class CameraPreviewObserver:
             raise ValueError("Preview source kind must be explicit")
         if not math.isfinite(stop_timeout) or not 0 < stop_timeout <= 10:
             raise ValueError("Preview stop budget must be bounded")
+        if (
+            isinstance(min_encode_interval_seconds, bool)
+            or not math.isfinite(min_encode_interval_seconds)
+            or not 0.033 <= min_encode_interval_seconds <= 1.0
+        ):
+            raise ValueError("Preview encode interval must be bounded")
         self.camera_external_id = camera_external_id
         self.analysis = analysis
         self.source_kind = source_kind
@@ -82,11 +90,24 @@ class CameraPreviewObserver:
         self.encodes_completed = 0
         self._frames, self._is_streaming = frames, is_streaming
         self._clock, self._encoder, self._stop_timeout = clock, encoder, stop_timeout
+        self._min_encode_interval = min_encode_interval_seconds
         self._task: asyncio.Task[None] | None = None
         self._stopping = False
+        self._stop_event = asyncio.Event()
         self._latest: CameraMediaFrame | None = None
         self._latest_time: datetime | None = None
         self._revision = -1
+        self._subscribers: set[asyncio.Event] = set()
+
+    def subscribe(self, event: asyncio.Event) -> None:
+        self._subscribers.add(event)
+
+    def unsubscribe(self, event: asyncio.Event) -> None:
+        self._subscribers.discard(event)
+
+    def _notify(self) -> None:
+        for event in tuple(self._subscribers):
+            event.set()
 
     def _fresh(self, captured: datetime) -> bool:
         return -1 <= (self._clock() - captured).total_seconds() < 2
@@ -135,9 +156,11 @@ class CameraPreviewObserver:
         }
 
     async def _run(self) -> None:
+        loop = asyncio.get_running_loop()
         try:
             while not self._stopping:
                 frame = await self._frames.get()
+                started = loop.time()
                 revision = self._frames.revision
                 if frame.camera_external_id != self.camera_external_id:
                     raise ValueError("Preview camera identity mismatch")
@@ -154,8 +177,12 @@ class CameraPreviewObserver:
                 ):
                     self._latest = copy.deepcopy(payload)
                     self._latest_time, self._revision = frame.captured_at, revision
-                # One encoder and at most ten encodes/second, independent of viewers.
-                await asyncio.sleep(0.1)
+                    self._notify()
+                # One encoder paced by a bounded minimum interval, independent of viewers.
+                remaining = self._min_encode_interval - (loop.time() - started)
+                if remaining > 0 and not self._stopping:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=remaining)
         except QueueClosedError:
             pass
         except asyncio.CancelledError:
@@ -167,11 +194,14 @@ class CameraPreviewObserver:
             self._frames.close()
             if self.state != "FAILED":
                 self.state = "STOPPED"
+            self._notify()
 
     async def stop(self) -> bool:
         self._stopping = True
+        self._stop_event.set()
         self._latest = self._latest_time = None
         self._frames.close()
+        self._notify()
         analysis_stopped = True
         if self.analysis is not None:
             analysis_stopped = await self.analysis.stop()

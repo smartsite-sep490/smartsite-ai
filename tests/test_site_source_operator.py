@@ -942,3 +942,351 @@ async def test_physical_and_browser_mutual_exclusion_before_allocation(
             assert not (workers_root / cam_c).exists()
     finally:
         await owners.close()
+
+
+@pytest.mark.anyio
+async def test_site_operator_media_proxy_optin_metadata_query_gates_and_forwarding(
+    tmp_path: Path,
+) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qsl, urlsplit
+
+    import httpx
+
+    from smartsite_ai import browser_worker_control as bw_mod
+
+    path, doc, env = _operator_bundle(tmp_path)
+    host_path = Path(str(doc["hostManifest"]))
+    host_doc = json.loads(host_path.read_text(encoding="utf-8"))
+    host_doc["scopes"] = [[doc["siteId"], "*"]]
+    host_path.write_text(json.dumps(host_doc), encoding="utf-8")
+
+    # Allocate dedicated loopback ports for physical spy server and browser worker spy server.
+    phys_received: list[tuple[str, list[tuple[str, str]]]] = []
+    phys_gen = str(uuid4())
+    phys_wrong_gen = False
+    preview_token = env["SMARTSITE_AI_PREVIEW_SERVICE_TOKEN"]
+
+    class _PhysSpyHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            if self.headers.get("Authorization") != f"Bearer {preview_token}":
+                self.send_error(401)
+                return
+            parsed = urlsplit(self.path)
+            query_items = parse_qsl(parsed.query, keep_blank_values=True)
+            phys_received.append((parsed.path, query_items))
+            emitted_gen = "00000000-0000-4000-8000-000000000888" if phys_wrong_gen else phys_gen
+            if parsed.path == "/v1/realtime/video-stream":
+                body = (json.dumps({"ok": True, "query": query_items}) + "\n").encode("utf-8")
+                ctype = "application/x-ndjson"
+            else:
+                body = json.dumps({"ok": True, "query": query_items}).encode("utf-8")
+                ctype = "application/json"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-SmartSite-Worker-Generation", emitted_gen)
+            if parsed.path == "/v1/realtime/video-stream":
+                self.send_header("X-Accel-Buffering", "no")
+            else:
+                self.send_header("X-Accel-Buffering", "yes")
+            self.end_headers()
+            self.wfile.write(body)
+
+    import socket
+
+    with (
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1,
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2,
+    ):
+        s1.bind(("127.0.0.1", 0))
+        s2.bind(("127.0.0.1", 0))
+        browser_port_1 = s1.getsockname()[1]
+        browser_port_2 = s2.getsockname()[1]
+
+    doc["enrollmentPreviewPorts"] = [62037, 62038]
+    doc["browserWorkerPreviewPorts"] = [browser_port_1, browser_port_2]
+    path.write_text(json.dumps(doc), encoding="utf-8")
+
+    app, owners = _op().build_operator_app(path, env)
+    external = str(doc["cameraExternalId"])
+    camera_id = str(doc["cameraId"])
+    other_camera_id = str(uuid4())
+
+    phys_server = ThreadingHTTPServer(("127.0.0.1", 0), _PhysSpyHandler)
+    phys_thread = threading.Thread(target=phys_server.serve_forever, daemon=True)
+    phys_thread.start()
+
+    browser_received: list[tuple[str, list[tuple[str, str]]]] = []
+    browser_gen = str(uuid4())
+    browser_cam = str(uuid4())
+    browser_ext = "op-browser-optin-1"
+
+    class _BrowserSpyHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            if self.headers.get("Authorization") != f"Bearer {preview_token}":
+                self.send_error(401)
+                return
+            parsed = urlsplit(self.path)
+            query_items = parse_qsl(parsed.query, keep_blank_values=True)
+            browser_received.append((parsed.path, query_items))
+            body = (json.dumps({"ok": True, "query": query_items}) + "\n").encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-SmartSite-Worker-Generation", browser_gen)
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            self.wfile.write(body)
+
+    browser_server: ThreadingHTTPServer | None = None
+    browser_thread: threading.Thread | None = None
+
+    class _FakeProc:
+        returncode = None
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+    async def _phys_gen_id(_scope: object) -> str:
+        return phys_gen
+
+    owners.ports[external] = phys_server.server_port
+    owners.drivers[external].process = _FakeProc()  # type: ignore[assignment]
+    owners.drivers[external]._current_source = "0"
+    owners.drivers[external].generation_id = _phys_gen_id  # type: ignore[method-assign]
+
+    preview_headers = {
+        "Authorization": f"Bearer {preview_token}",
+        "X-SmartSite-Camera-Id": camera_id,
+    }
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://operator"
+        ) as client:
+            # 1. Default omitted metadataVersion on physical path unchanged for all 3 endpoints
+            for endpoint, expected_ct in (
+                ("video-stream", "application/x-ndjson"),
+                ("preview/latest", "application/json"),
+                ("configuration-image", "application/json"),
+            ):
+                phys_received.clear()
+                resp = await client.get(
+                    f"/v1/realtime/{endpoint}?cameraExternalId={external}",
+                    headers=preview_headers,
+                )
+                assert resp.status_code == 200
+                assert resp.headers.get("x-smartsite-worker-generation") == phys_gen
+                assert resp.headers.get("content-type", "").startswith(expected_ct)
+                if endpoint == "video-stream":
+                    assert resp.headers.get("x-accel-buffering") == "no"
+                else:
+                    assert "x-accel-buffering" not in resp.headers
+                assert phys_received == [
+                    (f"/v1/realtime/{endpoint}", [("cameraExternalId", external)])
+                ]
+
+            # 2. Opt-in metadataVersion=1 forwarded strictly on video-stream (either param order)
+            for raw_qs in (
+                f"cameraExternalId={external}&metadataVersion=1",
+                f"metadataVersion=1&cameraExternalId={external}",
+            ):
+                phys_received.clear()
+                resp = await client.get(
+                    f"/v1/realtime/video-stream?{raw_qs}",
+                    headers=preview_headers,
+                )
+                assert resp.status_code == 200
+                assert resp.headers.get("x-smartsite-worker-generation") == phys_gen
+                assert phys_received == [
+                    (
+                        "/v1/realtime/video-stream",
+                        [("cameraExternalId", external), ("metadataVersion", "1")],
+                    )
+                ]
+
+            # 3. Reject metadataVersion on preview/latest and configuration-image before upstream
+            for endpoint in ("preview/latest", "configuration-image"):
+                phys_received.clear()
+                bad_op = await client.get(
+                    f"/v1/realtime/{endpoint}?cameraExternalId={external}&metadataVersion=1",
+                    headers=preview_headers,
+                )
+                assert bad_op.status_code == 400
+                assert bad_op.json() == {"code": "INVALID_PREVIEW_QUERY"}
+                assert phys_received == []
+
+            # 4. Reject invalid values, whitespace, duplicates, unknown keys, missing/empty camera
+            invalid_queries = (
+                f"cameraExternalId={external}&metadataVersion=",
+                f"cameraExternalId={external}&metadataVersion",
+                f"cameraExternalId={external}&metadataVersion=0",
+                f"cameraExternalId={external}&metadataVersion=2",
+                f"cameraExternalId={external}&metadataVersion=1.0",
+                f"cameraExternalId={external}&metadataVersion=%201",
+                f"cameraExternalId={external}&metadataVersion=1%20",
+                f"cameraExternalId={external}&metadataVersion=%091",
+                f"cameraExternalId={external}&cameraExternalId={external}",
+                f"cameraExternalId={external}&cameraExternalId=other-cam",
+                f"cameraExternalId={external}&metadataVersion=1&metadataVersion=1",
+                f"cameraExternalId={external}&metadataVersion=1&metadataVersion=2",
+                f"cameraExternalId={external}&extra=1",
+                f"cameraExternalId={external}&metadataVersion=1&extra=1",
+                f"cameraExternalId={external}&metadataversion=1",
+                "metadataVersion=1",
+                "cameraExternalId=&metadataVersion=1",
+                "",
+            )
+            for raw_qs in invalid_queries:
+                phys_received.clear()
+                url = (
+                    f"/v1/realtime/video-stream?{raw_qs}" if raw_qs else "/v1/realtime/video-stream"
+                )
+                bad = await client.get(url, headers=preview_headers)
+                assert bad.status_code == 400, f"expected 400 for {raw_qs!r}, got {bad.status_code}"
+                assert bad.json() == {"code": "INVALID_PREVIEW_QUERY"}, (
+                    f"unexpected error code for {raw_qs!r}: {bad.json()}"
+                )
+                assert phys_received == [], f"upstream contacted for invalid query {raw_qs!r}"
+
+            # 5. Preserve auth, unknown op, camera binding header, unknown camera, generation fence
+            phys_received.clear()
+            assert (
+                await client.get(
+                    f"/v1/realtime/video-stream?cameraExternalId={external}&metadataVersion=1"
+                )
+            ).status_code == 401
+            assert phys_received == []
+
+            bad_op = await client.get(
+                f"/v1/realtime/not-a-media-op?cameraExternalId={external}",
+                headers=preview_headers,
+            )
+            assert bad_op.status_code == 400
+            assert bad_op.json() == {"code": "INVALID_CAMERA_BINDING"}
+            assert phys_received == []
+
+            wrong_cam = await client.get(
+                f"/v1/realtime/video-stream?cameraExternalId={external}&metadataVersion=1",
+                headers={
+                    "Authorization": f"Bearer {preview_token}",
+                    "X-SmartSite-Camera-Id": other_camera_id,
+                },
+            )
+            assert wrong_cam.status_code == 400
+            assert wrong_cam.json() == {"code": "INVALID_CAMERA_BINDING"}
+            assert phys_received == []
+
+            unknown_cam = await client.get(
+                "/v1/realtime/video-stream?cameraExternalId=missing-cam&metadataVersion=1",
+                headers=preview_headers,
+            )
+            assert unknown_cam.status_code == 404
+            assert phys_received == []
+
+            phys_wrong_gen = True
+            bad_gen = await client.get(
+                f"/v1/realtime/video-stream?cameraExternalId={external}&metadataVersion=1",
+                headers=preview_headers,
+            )
+            assert bad_gen.status_code == 503
+            assert bad_gen.json() == {"code": "SOURCE_UNAVAILABLE"}
+            phys_wrong_gen = False
+
+            # 6. Combined site_source_operator -> proxy_browser_media forwarding & rejection
+            assert owners.browser_workers is not None
+
+            async def _stub_launcher(*_args: object, **_kwargs: object) -> _FakeProc:
+                return _FakeProc()
+
+            owners.browser_workers._launcher = _stub_launcher
+            lease_id = str(uuid4())
+            expires = (
+                (datetime.now(UTC) + timedelta(seconds=120))
+                .isoformat(timespec="milliseconds")
+                .replace("+00:00", "Z")
+            )
+            start_bw = await client.post(
+                f"/v1/browser-workers/{doc['siteId']}/{browser_cam}/{browser_gen}/start",
+                headers={
+                    "Authorization": f"Bearer {CONTROL_TOKEN}",
+                    "X-SmartSite-Camera-Id": browser_cam,
+                },
+                json={
+                    "cameraExternalId": browser_ext,
+                    "reader": {
+                        "siteId": doc["siteId"],
+                        "cameraId": browser_cam,
+                        "leaseId": lease_id,
+                        "readerSecret": "r" * 43,
+                    },
+                    "generation": {
+                        "workerGenerationId": browser_gen,
+                        "streamSessionId": lease_id,
+                        "secret": "g" * 43,
+                        "expiresAt": expires,
+                    },
+                },
+            )
+            assert start_bw.status_code == 200
+            active_bw = owners.browser_workers.active_preview_slot(browser_ext)
+            assert active_bw is not None
+            _, _, active_bw_port = active_bw
+            browser_server = ThreadingHTTPServer(("127.0.0.1", active_bw_port), _BrowserSpyHandler)
+            browser_thread = threading.Thread(target=browser_server.serve_forever, daemon=True)
+            browser_thread.start()
+
+            bw_headers = {
+                "Authorization": f"Bearer {preview_token}",
+                "X-SmartSite-Camera-Id": browser_cam,
+            }
+            bw_ok = await client.get(
+                f"/v1/realtime/video-stream?cameraExternalId={browser_ext}&metadataVersion=1",
+                headers=bw_headers,
+            )
+            assert bw_ok.status_code == 200
+            assert bw_ok.headers.get("x-accel-buffering") == "no"
+            assert bw_ok.headers.get("x-smartsite-worker-generation") == browser_gen
+            assert browser_received == [
+                (
+                    "/v1/realtime/video-stream",
+                    [("cameraExternalId", browser_ext), ("metadataVersion", "1")],
+                )
+            ]
+
+            browser_received.clear()
+            bw_bad = await client.get(
+                f"/v1/realtime/preview/latest?cameraExternalId={browser_ext}&metadataVersion=1",
+                headers=bw_headers,
+            )
+            assert bw_bad.status_code == 400
+            assert bw_bad.json() == {"code": "INVALID_PREVIEW_QUERY"}
+            assert browser_received == []
+            assert isinstance(bw_mod.BROWSER_MEDIA_OPERATIONS, frozenset)
+    finally:
+        if browser_server is not None:
+            browser_server.shutdown()
+            browser_server.server_close()
+        if browser_thread is not None:
+            browser_thread.join(timeout=2)
+        phys_server.shutdown()
+        phys_server.server_close()
+        phys_thread.join(timeout=2)
+        await owners.close()

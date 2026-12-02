@@ -12,13 +12,15 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import SecretStr
 
 from smartsite_ai.browser_worker_control import (
     BrowserWorkerHostManager,
     browser_worker_router,
+    parse_realtime_media_query,
+    proxy_browser_ingest,
     proxy_browser_media,
 )
 from smartsite_ai.ingestion.configuration_process_lease import ConfigurationProcessLease
@@ -467,17 +469,23 @@ def build_site_operator_app(
             if lease is not None:
                 lease.release()
 
+    @app.websocket("/v1/realtime/browser-ingest")
+    async def browser_ingest(websocket: WebSocket) -> None:
+        if owners.browser_workers is None or owners.closed:
+            await websocket.close(code=1008)
+            return
+        await proxy_browser_ingest(owners.browser_workers, owners.preview_token, websocket)
+
     @app.get("/v1/realtime/{operation:path}")
     async def media(request: Request, operation: str) -> Response:
         if not _authorized(request, owners.preview_token):
             return _error(401, "UNAUTHENTICATED")
-        if (
-            operation not in _MEDIA
-            or list(request.query_params.keys()) != ["cameraExternalId"]
-            or len(request.query_params.getlist("cameraExternalId")) != 1
-        ):
+        if operation not in _MEDIA:
             return _error(400, "INVALID_CAMERA_BINDING")
-        external = request.query_params["cameraExternalId"]
+        parsed = parse_realtime_media_query(operation, request)
+        if parsed is None:
+            return _error(400, "INVALID_PREVIEW_QUERY")
+        external, upstream_params = parsed
         if owners.browser_workers is not None and not owners.closed:
             proxied = await proxy_browser_media(
                 owners.browser_workers, owners.preview_token, request, operation
@@ -498,7 +506,7 @@ def build_site_operator_app(
                 client.build_request(
                     "GET",
                     f"http://127.0.0.1:{owners.ports[external]}/v1/realtime/{operation}",
-                    params={"cameraExternalId": external},
+                    params=upstream_params,
                     headers={"Authorization": "Bearer " + owners.preview_token.get_secret_value()},
                 ),
                 stream=True,
@@ -522,14 +530,17 @@ def build_site_operator_app(
                 await upstream.aclose()
                 await client.aclose()
 
+        forwarded_headers: dict[str, str] = {}
+        for key, value in upstream.headers.items():
+            lower = key.lower()
+            if lower in {"content-type", "cache-control", "x-smartsite-worker-generation"}:
+                forwarded_headers[key] = value
+            elif lower == "x-accel-buffering" and value.strip().lower() == "no":
+                forwarded_headers["X-Accel-Buffering"] = "no"
         return StreamingResponse(
             chunks(),
             status_code=upstream.status_code,
-            headers={
-                key: value
-                for key, value in upstream.headers.items()
-                if key.lower() in {"content-type", "cache-control", "x-smartsite-worker-generation"}
-            },
+            headers=forwarded_headers,
         )
 
     return app, owners

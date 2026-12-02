@@ -144,7 +144,7 @@ async def test_browser_push_frame_source_locked_binary_envelope_backpressure_and
     assert BROWSER_PUSH_MAX_JPEG_BYTES == 130_000
     assert BROWSER_PUSH_MAX_WIDTH == 640
     assert BROWSER_PUSH_MAX_HEIGHT == 480
-    assert BROWSER_PUSH_RECOMMENDED_INTERVAL_MS == 67
+    assert BROWSER_PUSH_RECOMMENDED_INTERVAL_MS == 33
 
     now = datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC)
     lease = uuid4()
@@ -567,7 +567,7 @@ async def test_browser_push_ingest_router_headers_ack_error_text_reject_and_isol
                 assert ack_a["type"] == "ack"
                 assert ack_a["v"] == 1
                 assert ack_a["sequence"] == 1
-                assert ack_a["recommendedIntervalMs"] == 67
+                assert ack_a["recommendedIntervalMs"] == 33
                 assert datetime.fromisoformat(ack_a["receivedAt"]).tzinfo is not None
 
                 await ws_b.send(
@@ -839,7 +839,7 @@ async def test_host_ws_relay_15fps_1_in_flight_acks_and_immediate_stop_revocatio
                             assert ack["type"] == "ack"
                             assert ack["v"] == 1
                             assert ack["sequence"] == idx
-                            assert ack["recommendedIntervalMs"] == 67
+                            assert ack["recommendedIntervalMs"] == 33
                         await asyncio.wait_for(pump_task, timeout=3.0)
                         elapsed = time.perf_counter() - t0
                         await asyncio.wait_for(sample_task, timeout=1.0)

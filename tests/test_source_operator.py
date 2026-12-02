@@ -1450,11 +1450,24 @@ async def test_runtime_outcome_handles_junctions_o_excl_temp_cleanup_and_unlink_
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("assigned", [False, True])
+@pytest.mark.parametrize("mask_policy", [False, True])
+@pytest.mark.parametrize("mismatched_policy", [False, True])
 async def test_operator_resume_binds_current_assignment_only_when_opted_in(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, assigned: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    assigned: bool,
+    mask_policy: bool,
+    mismatched_policy: bool,
 ) -> None:
+    from test_policy_configuration_bundle import packet
     from test_tracked_policy_pipeline import policy_bundle
 
+    from smartsite_ai.domain.mask_policy_configuration_bundle import (
+        MaskCameraPolicyConfigurationBundle,
+    )
+    from smartsite_ai.integrations.backend_configuration_client import (
+        BackendConfigurationResponseError,
+    )
     from smartsite_ai.source_resume_models import ResumeManifest
 
     op = _op()
@@ -1462,8 +1475,17 @@ async def test_operator_resume_binds_current_assignment_only_when_opted_in(
     runtime_path = Path(str(doc["runtimeManifest"]))
     runtime_doc = json.loads(runtime_path.read_text(encoding="utf-8"))
     runtime_doc["cameras"][0]["assignedConfiguration"] = assigned
+    if mask_policy:
+        runtime_doc["experimentalModelProfile"] = "unified-ppe-15"
+        runtime_doc["observationSchemaVersion"] = "1.1.0"
+        runtime_doc["cameras"][0]["trackedV17"]["wireVersion"] = "1.8.0"
     runtime_path.write_text(json.dumps(runtime_doc), encoding="utf-8")
     bundle = policy_bundle(outside=True)
+    if mask_policy != mismatched_policy:
+        body = bundle.model_dump(mode="json", by_alias=True, exclude={"bundle_sha256"})
+        body["schemaVersion"] = "2.1.0"
+        body["cameraPpePolicy"]["requiredPpe"].append("MASK")
+        bundle = MaskCameraPolicyConfigurationBundle.from_wire_bytes(packet(body))
     generation = _valid_child_generation()
     calls: list[httpx.Request] = []
     real_client = op.BackendConfigurationClient
@@ -1505,6 +1527,11 @@ async def test_operator_resume_binds_current_assignment_only_when_opted_in(
         }
     )
     assert driver.resume_configuration_loader is not None
+    if mismatched_policy:
+        with pytest.raises(BackendConfigurationResponseError):
+            await driver.resume_configuration_loader(expected, generation)
+        assert len(calls) == 1
+        return
     loaded = await driver.resume_configuration_loader(expected, generation)
     assert loaded == expected.configuration
     assert len(calls) == 1

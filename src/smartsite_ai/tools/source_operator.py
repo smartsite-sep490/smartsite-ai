@@ -213,7 +213,7 @@ def _secret(environ: Mapping[str, str], name: str) -> SecretStr:
 
 def _load_bindings(
     profile: OperatorProfile, environ: Mapping[str, str], *, selected: bool = False
-) -> tuple[HostManifest, HostConfiguration, bool]:
+) -> tuple[HostManifest, HostConfiguration, bool, bool]:
     scope = (str(profile.site_id), profile.camera_external_id)
     host = HostManifest.model_validate_json(_read_document(profile.host_manifest, 65_536))
     capture_document = json.loads(_read_document(profile.capture_manifest, 16_384))
@@ -244,7 +244,12 @@ def _load_bindings(
         or camera.tracked_v17.site_id != profile.site_id
     ):
         raise ValueError("Operator manifests disagree on Camera, Site, source or preview scope")
-    return host, capture, camera.assigned_configuration
+    return (
+        host,
+        capture,
+        camera.assigned_configuration,
+        camera.tracked_v17.wire_version == "1.8.0",
+    )
 
 
 def build_operator_app(
@@ -263,8 +268,8 @@ def build_operator_app(
     registry_key = _secret(environ, "SMARTSITE_AI_SOURCE_REGISTRY_KEY")
     backend_url = environ["SMARTSITE_AI_BACKEND_INGESTION_URL"]
     # Constructor validates the canonical URL without creating an HTTP client or socket.
-    BackendConfigurationClient(backend_url, backend_token, policy_v2=True)
-    host, capture, assigned_configuration = _load_bindings(profile, environ)
+    host, capture, assigned_configuration, mask_policy = _load_bindings(profile, environ)
+    BackendConfigurationClient(backend_url, backend_token, policy_v2=True, policy_v21=mask_policy)
     origin = f"http://127.0.0.1:{profile.preview_port}"
 
     async def ready(generation_id: str) -> bool:
@@ -275,7 +280,9 @@ def build_operator_app(
     async def load_configuration(
         expected: ResumeManifest, generation: Mapping[str, str]
     ) -> ResumeConfiguration:
-        client = BackendConfigurationClient(backend_url, backend_token, policy_v2=True)
+        client = BackendConfigurationClient(
+            backend_url, backend_token, policy_v2=True, policy_v21=mask_policy
+        )
         try:
             if assigned_configuration:
                 credential = WorkerGenerationCredential.model_validate(
@@ -578,7 +585,9 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
     """Own capture first, then inference only for an accepted exact resume binding."""
     values = dict(os.environ if environ is None else environ)
     profile = load_operator_profile(profile_path)
-    host, capture, _assigned_configuration = _load_bindings(profile, values, selected=True)
+    host, capture, _assigned_configuration, mask_policy = _load_bindings(
+        profile, values, selected=True
+    )
     source = values["SMARTSITE_AI_SOURCE_RUNTIME_SOURCE"]
     if not source or len(source) > 4096:
         raise ValueError("Invalid selected source")
@@ -613,6 +622,7 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
             values.get("SMARTSITE_AI_BACKEND_INGESTION_URL"),
             _secret(values, "SMARTSITE_AI_BACKEND_SERVICE_TOKEN"),
             policy_v2=True,
+            policy_v21=mask_policy,
         )
     stop_file = profile.state_directory / "STOP"
     if stop_file.is_symlink() or stop_file.exists():

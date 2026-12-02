@@ -1106,3 +1106,86 @@ accuracy, prove that PPE is worn correctly, or infer missing PPE from absence.
 ## Academic Context
 
 SmartSite AI is developed as part of the SmartSite SEP490 capstone project. The service is currently a prototype and engineering platform; it must not be interpreted as a certified safety system or as a replacement for qualified safety personnel.
+
+
+### Opt-in Site Camera enrollment on the source operator
+
+An operator profile can add `"enrollmentPreviewPorts": [62037, 62038]` to the existing
+`smartsite_ai.tools.source_operator` command. Omit this field to retain exact single-Camera
+operation. The template HostManifest must explicitly include `["<template-site-uuid>", "*"]`.
+The pool admits at most two additional Cameras alongside the existing template Camera;
+these are operator-chosen private loopback preview ports, not advertised camera capacity.
+All enrolled captures conservatively share the template's physical-resource UUID/lock
+directory. Two Camera bindings therefore cannot open that resource concurrently.
+
+The trusted Backend supplies one server-only `X-SmartSite-Camera-Id` UUID header on
+source-control calls, after applying its user role and exact Site/Camera/host checks.
+The existing exact template Camera still accepts legacy calls without the header.
+Missing/malformed/duplicate headers, external-ID/UUID rebinding and other Sites fail
+closed. Capability reads validate this binding and advertise the template without
+reserving a slot, writing files or starting capture. The first valid mutating probe
+reserves a private binding; allocation does not establish that a probe or activation
+succeeded. Source selection still uses the configured device/video/network policy,
+and existing receipt-bound prepare/commit and generation renewal remain required.
+
+Derived capture/runtime/operator manifests live under
+`stateDirectory/enrolled/<cameraUUID>/`. They inherit the reviewed model and source
+policy and use distinct outbox/evidence/state paths; HTTP accepts no manifest path,
+command, model or preview port. Dynamic physical tracked manifests select
+`assignedConfiguration: true`; their accepted-configuration fetch and ACK use the
+issued generation credentials. Capture-only setup frames also use the existing
+generation-bound source adapter, preserving the issued session with expiry and
+underlying-source continuity checks. The inherited legacy `ppeRegionId` is not a
+new Region: tracked v2 processing resolves the accepted Backend policy/geometry.
+
+Already-bound, currently owned Cameras can be observed through the source gateway's
+existing `/v1/realtime/configuration-image`, `/video-stream` and `/preview/latest`
+paths with `cameraExternalId`. These reads use the private preview service token,
+never allocate/start a source, and preserve generation/session/frame metadata.
+The Backend's service token must match this preview token for its configured host;
+source-control authorization can use a separate token. Generation-bound media
+responses include `X-SmartSite-Worker-Generation` on all three paths.
+
+Shutdown stops every owned child and waits for cooperative release. Restart restores
+bounded binding attribution and encrypted source state, never adopts an unknown PID
+or listening port, and requires existing stopped-owner reconciliation/resume rules.
+Slots and uncertain partial state are not automatically removed or reassigned; an
+operator must reconcile them. Restrict the configured state directory to the host
+service account (including Windows ACLs). Generated profile documents contain no
+service token; existing source registries remain encrypted and credentials stay at
+the existing server-only process boundary. This source change does not deploy a
+host, qualify GPU/model throughput, or prove live camera/product acceptance.
+
+A tracked browser manifest may also opt into `assignedConfiguration: true`.
+The runtime still requires a private browser-reader handoff and a current worker
+generation for the exact Camera/Site, with the generation stream session matching
+the browser capture lease. Missing or mismatched leases fail before configuration
+requests, model loading or capture. This permits the scoped client path; it does
+not create a host assignment or start a worker automatically. Backend support for
+the corresponding browser assignment authority must be installed before using it.
+
+### Browser worker control host and restart reconciliation
+
+An operator profile may opt into automatic Backend-assigned browser workers by
+configuring `"browserWorkerPreviewPorts": [62041, 62042]` (default empty `[]` OFF,
+max 2 distinct ports disjoint from `previewPort` and `enrollmentPreviewPorts`, with
+explicit Site wildcard scope `["<site-uuid>", "*"]` or opt-in shared-provider global
+scope `["*", "*"]` plus `X-SmartSite-Camera-Id`).
+Each active start persists a non-secret ownership marker
+`stateDirectory/browser-workers/<cameraUUID>/<generationUUID>-owner.json` (and durable
+non-secret camera-to-Site attribution in `camera-attributions.json`) before
+spawning, and removes both private credentials and the ownership marker only after
+confirming the worker exited. Every confirmed `stop` (including never-started
+generations) also persists a durable non-secret STOPPED tombstone in
+`stateDirectory/browser-workers/stopped-tombstones.json` before replying `STOPPED`,
+retained across restarts for at least 5 minutes within a bounded 256-entry map
+(failing closed with `503` rather than evicting unexpired tombstones) so delayed `start`
+retries for stopped generations are rejected. On host restart, leftover secret/manifest
+files are scrubbed without blindly deleting `*-owner.json`, `camera-attributions.json`,
+or `stopped-tombstones.json`; persisted Site+Camera attributions restore exact Sites
+without cross-Site rebinding, and any remaining `*-owner.json` (or persisted binding
+whose Site is no longer authorized) fails closed (`503` unconfirmed or startup error,
+blocking new starts and port reuse without PID adoption). Full container restart terminates
+children in its PID namespace so operators may remove stale `*-owner.json` markers
+only after verifying no container/worker survived; a plain OS host restart cannot
+assume old children died and requires explicit operator process reconciliation.

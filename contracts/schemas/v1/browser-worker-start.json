@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://smartsite.fun/contracts/v1/browser-worker-start.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["cameraExternalId", "reader", "generation"],
+  "properties": {
+    "cameraExternalId": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "reader": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["siteId", "cameraId", "leaseId", "readerSecret"],
+      "properties": {
+        "siteId": { "type": "string", "format": "uuid" },
+        "cameraId": { "type": "string", "format": "uuid" },
+        "leaseId": { "type": "string", "format": "uuid" },
+        "readerSecret": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" }
+      }
+    },
+    "generation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workerGenerationId", "streamSessionId", "secret", "expiresAt"],
+      "properties": {
+        "workerGenerationId": { "type": "string", "format": "uuid" },
+        "streamSessionId": { "type": "string", "format": "uuid" },
+        "secret": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" },
+        "expiresAt": { "type": "string", "format": "date-time" }
+      }
+    }
+  }
+}

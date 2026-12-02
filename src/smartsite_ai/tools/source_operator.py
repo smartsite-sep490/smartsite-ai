@@ -1,32 +1,43 @@
 """Explicit single-camera operator composition; imports never start camera work."""
 
+from __future__ import annotations
+
 import argparse
 import asyncio
 import json
 import os
 import re
+import secrets
 import signal
 import sys
 from collections.abc import Mapping
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import httpx
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
-from smartsite_ai.configuration_runtime import ConfigurationCaptureRuntime
+from smartsite_ai.browser_worker_control import (
+    BrowserWorkerHostManager,
+    browser_worker_router,
+)
+from smartsite_ai.configuration_runtime import ConfigurationCaptureRuntime, _opencv_source
 from smartsite_ai.ingestion.configuration_process_lease import ConfigurationProcessLease
 from smartsite_ai.integrations.backend_configuration_client import (
     BackendConfigurationClient,
     ConfigurationBundleResult,
 )
-from smartsite_ai.integrations.worker_generation import WorkerGenerationCredential
+from smartsite_ai.integrations.worker_generation import (
+    GenerationBoundSource,
+    WorkerGenerationCredential,
+)
 from smartsite_ai.runtime.manifest import load_manifest_bytes
 from smartsite_ai.runtime.source_control_child import _require_live_source
 from smartsite_ai.runtime.supervisor import _finish_cleanup
@@ -42,8 +53,12 @@ from smartsite_ai.tools.run_source_control import (
     ActiveSource,
     HostManifest,
     build_source_control_app,
+    scope_allows_camera,
 )
 from smartsite_ai.training.dataset_integrity import DatasetIntegrityError, is_link_like
+
+if TYPE_CHECKING:
+    from smartsite_ai.tools.site_source_operator import SiteSourceOperators
 
 
 class OperatorProfile(BaseModel):
@@ -57,6 +72,13 @@ class OperatorProfile(BaseModel):
     runtime_manifest: Path = Field(alias="runtimeManifest")
     state_directory: Path = Field(alias="stateDirectory")
     preview_port: int = Field(alias="previewPort", ge=1, le=65535)
+
+    enrollment_preview_ports: tuple[Annotated[int, Field(ge=1, le=65535)], ...] = Field(
+        default=(), alias="enrollmentPreviewPorts", max_length=2
+    )
+    browser_worker_preview_ports: tuple[Annotated[int, Field(ge=1, le=65535)], ...] = Field(
+        default=(), alias="browserWorkerPreviewPorts", max_length=2
+    )
 
     @field_validator("camera_external_id")
     @classmethod
@@ -97,6 +119,15 @@ def _read_document(path: Path, maximum: int) -> bytes:
 
 def load_operator_profile(path: Path) -> OperatorProfile:
     profile = OperatorProfile.model_validate_json(_read_document(path, 16_384))
+    all_preview_ports = (
+        profile.preview_port,
+        *profile.enrollment_preview_ports,
+        *profile.browser_worker_preview_ports,
+    )
+    if len(set(all_preview_ports)) != len(all_preview_ports):
+        raise ValueError(
+            "All operator, enrollment and browser worker preview ports must be distinct"
+        )
     for linked in (profile.host_manifest, profile.capture_manifest, profile.runtime_manifest):
         _local_path(linked)
     _local_path(profile.state_directory, directory=True)
@@ -182,7 +213,7 @@ def _secret(environ: Mapping[str, str], name: str) -> SecretStr:
 
 def _load_bindings(
     profile: OperatorProfile, environ: Mapping[str, str], *, selected: bool = False
-) -> tuple[HostManifest, HostConfiguration]:
+) -> tuple[HostManifest, HostConfiguration, bool]:
     scope = (str(profile.site_id), profile.camera_external_id)
     host = HostManifest.model_validate_json(_read_document(profile.host_manifest, 65_536))
     capture_document = json.loads(_read_document(profile.capture_manifest, 16_384))
@@ -202,8 +233,7 @@ def _load_bindings(
         raise ValueError("Operator must bind exactly one tracked LIVE camera")
     camera = runtime.cameras[0]
     if (
-        scope not in host.scopes
-        and (scope[0], "*") not in host.scopes
+        not scope_allows_camera(host.scopes, scope[0], scope[1])
         or capture.stream.camera_external_id != profile.camera_external_id
         or capture.source_kind != "LIVE"
         or capture.port != profile.preview_port
@@ -214,14 +244,18 @@ def _load_bindings(
         or camera.tracked_v17.site_id != profile.site_id
     ):
         raise ValueError("Operator manifests disagree on Camera, Site, source or preview scope")
-    return host, capture
+    return host, capture, camera.assigned_configuration
 
 
 def build_operator_app(
-    profile_path: Path, environ: Mapping[str, str]
-) -> tuple[FastAPI, SourceProcessDriver]:
+    profile_path: Path, environ: Mapping[str, str], *, _single: bool = False
+) -> tuple[FastAPI, SourceProcessDriver | SiteSourceOperators]:
     """Compose owned control only. User commands explicitly start capture/inference later."""
     profile = load_operator_profile(profile_path)
+    if profile.enrollment_preview_ports and not _single:
+        from smartsite_ai.tools.site_source_operator import build_site_operator_app
+
+        return build_site_operator_app(profile_path, environ)
     scope = (str(profile.site_id), profile.camera_external_id)
     control_token = _secret(environ, "SMARTSITE_AI_SOURCE_CONTROL_TOKEN")
     preview_token = _secret(environ, "SMARTSITE_AI_PREVIEW_SERVICE_TOKEN")
@@ -230,7 +264,7 @@ def build_operator_app(
     backend_url = environ["SMARTSITE_AI_BACKEND_INGESTION_URL"]
     # Constructor validates the canonical URL without creating an HTTP client or socket.
     BackendConfigurationClient(backend_url, backend_token, policy_v2=True)
-    host, capture = _load_bindings(profile, environ)
+    host, capture, assigned_configuration = _load_bindings(profile, environ)
     origin = f"http://127.0.0.1:{profile.preview_port}"
 
     async def ready(generation_id: str) -> bool:
@@ -239,10 +273,15 @@ def build_operator_app(
         )
 
     async def load_configuration(
-        expected: ResumeManifest, _generation: Mapping[str, str]
+        expected: ResumeManifest, generation: Mapping[str, str]
     ) -> ResumeConfiguration:
         client = BackendConfigurationClient(backend_url, backend_token, policy_v2=True)
         try:
+            if assigned_configuration:
+                credential = WorkerGenerationCredential.model_validate(
+                    {"schemaVersion": "1.0.0", "cameraId": str(profile.camera_id), **generation}
+                )
+                client.bind_assigned_configuration(profile.site_id, credential)
             fetched = await client.fetch_bundle(
                 profile.camera_id, expected_camera_external_id=profile.camera_external_id
             )
@@ -322,6 +361,94 @@ def build_operator_app(
         owned_source=lambda requested: driver.current_source if requested == scope else None,
         preview_service_token=preview_token,
     )
+    if not _single and profile.browser_worker_preview_ports:
+        from collections.abc import AsyncIterator
+        from contextlib import asynccontextmanager
+
+        physical_site = str(profile.site_id).lower()
+        physical_camera = str(profile.camera_id).lower()
+        physical_external = profile.camera_external_id
+
+        def _has_physical_binding_conflict(
+            site_id: str, camera_id: str, camera_external_id: str
+        ) -> bool:
+            if camera_external_id == physical_external and (
+                camera_id != physical_camera or site_id != physical_site
+            ):
+                return True
+            return camera_id == physical_camera and (
+                camera_external_id != physical_external or site_id != physical_site
+            )
+
+        browser_workers = BrowserWorkerHostManager(
+            profile=profile,
+            host=host,
+            environ=environ,
+            has_active_physical_camera=lambda cid: (
+                cid == physical_camera
+                and (
+                    driver.current_source is not None
+                    or driver.process is not None
+                    or driver._reconciliation_required
+                )
+            ),
+            has_physical_binding_conflict=_has_physical_binding_conflict,
+        )
+        if browser_workers.has_camera_site_conflict(
+            physical_site, physical_camera, physical_external
+        ):
+            raise ValueError("Conflicting physical and browser worker Site attribution")
+        expected_control = ("Bearer " + control_token.get_secret_value()).encode("ascii")
+        control_prefix = f"/v1/source-control/{physical_site}/{physical_external}/"
+        physical_post_ops = frozenset(
+            {"probe", "prepare", "commit", "resume-status", "prepare-resume", "commit-resume"}
+        )
+
+        @app.middleware("http")
+        async def _reject_active_browser_worker_for_physical(
+            request: Request, call_next
+        ) -> Response:
+            if request.method == "POST" and request.url.path.startswith(control_prefix):
+                operation = request.url.path[len(control_prefix) :]
+                if operation in physical_post_ops:
+                    auth = request.headers.getlist("authorization")
+                    if (
+                        len(auth) == 1
+                        and secrets.compare_digest(auth[0].encode("utf-8"), expected_control)
+                        and browser_workers.has_active_or_unresolved_camera(
+                            physical_camera, physical_external
+                        )
+                    ):
+                        return JSONResponse(
+                            {"code": "CAMERA_BINDING_CONFLICT"},
+                            status_code=409,
+                            headers={
+                                "Cache-Control": "no-store",
+                                "X-Content-Type-Options": "nosniff",
+                            },
+                        )
+            return await call_next(request)
+
+        app.include_router(
+            browser_worker_router(
+                browser_workers,
+                control_token,
+                preview_token=preview_token,
+                include_media_route=True,
+            )
+        )
+        app.state.browser_workers = browser_workers
+        prior_lifespan = app.router.lifespan_context
+
+        @asynccontextmanager
+        async def _operator_lifespan(target_app: FastAPI) -> AsyncIterator[None]:
+            async with prior_lifespan(target_app):
+                try:
+                    yield
+                finally:
+                    await browser_workers.close()
+
+        app.router.lifespan_context = _operator_lifespan
     return app, driver
 
 
@@ -451,7 +578,7 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
     """Own capture first, then inference only for an accepted exact resume binding."""
     values = dict(os.environ if environ is None else environ)
     profile = load_operator_profile(profile_path)
-    host, capture = _load_bindings(profile, values, selected=True)
+    host, capture, _assigned_configuration = _load_bindings(profile, values, selected=True)
     source = values["SMARTSITE_AI_SOURCE_RUNTIME_SOURCE"]
     if not source or len(source) > 4096:
         raise ValueError("Invalid selected source")
@@ -529,6 +656,12 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
                 outcome_path.unlink(missing_ok=True)
         watcher = asyncio.create_task(_watch_stop_file(stop_file, requested))
         if raw_resume is None:
+            runtime = load_manifest_bytes(_read_document(profile.runtime_manifest, 65_536))
+            capture_options = {}
+            if runtime.cameras[0].assigned_configuration:
+                capture_options["source_factory"] = lambda stream: GenerationBoundSource(
+                    _opencv_source(stream), credential
+                )
             result = await serve_host(
                 capture,
                 runtime_factory=lambda config: ConfigurationCaptureRuntime(
@@ -538,6 +671,7 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
                     lock_directory=config.lock_directory,
                     service_token=config.token,
                     worker_generation_id=credential.worker_generation_id,
+                    **capture_options,
                 ),
                 stop_requested=requested,
             )
@@ -626,12 +760,24 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
                     signal.signal(number, handler)
 
 
-async def _serve_operator(server: uvicorn.Server, driver: SourceProcessDriver) -> None:
+async def _serve_operator(
+    server: uvicorn.Server, driver: SourceProcessDriver | SiteSourceOperators
+) -> None:
     try:
         await server.serve()
     finally:
-        if driver.process is not None:
-            await driver.stop(driver.scope)
+        if isinstance(driver, SourceProcessDriver):
+            browser_workers = getattr(
+                getattr(server.config.app, "state", None), "browser_workers", None
+            )
+            try:
+                if driver.process is not None:
+                    await driver.stop(driver.scope)
+            finally:
+                if browser_workers is not None:
+                    await _finish_cleanup(browser_workers.close())
+        else:
+            await _finish_cleanup(driver.close())
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -646,7 +792,12 @@ def main(argv: list[str] | None = None) -> int:
         if not 1 <= args.port <= 65535:
             raise ValueError("Invalid control port")
         app, driver = build_operator_app(args.profile, os.environ)
-        if args.port == load_operator_profile(args.profile).preview_port:
+        profile = load_operator_profile(args.profile)
+        if args.port in (
+            profile.preview_port,
+            *profile.enrollment_preview_ports,
+            *profile.browser_worker_preview_ports,
+        ):
             raise ValueError("Control and preview must use distinct ports")
         server = uvicorn.Server(
             uvicorn.Config(

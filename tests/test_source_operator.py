@@ -1446,3 +1446,206 @@ async def test_runtime_outcome_handles_junctions_o_excl_temp_cleanup_and_unlink_
     }
     assert await op.run_operator_child(profile_path, child_env) == 1
     assert json.loads(outcome_path.read_text(encoding="utf-8")) == {"errorClass": "TransientProbe"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("assigned", [False, True])
+async def test_operator_resume_binds_current_assignment_only_when_opted_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, assigned: bool
+) -> None:
+    from test_tracked_policy_pipeline import policy_bundle
+
+    from smartsite_ai.source_resume_models import ResumeManifest
+
+    op = _op()
+    profile_path, doc, environ = _operator_bundle(tmp_path)
+    runtime_path = Path(str(doc["runtimeManifest"]))
+    runtime_doc = json.loads(runtime_path.read_text(encoding="utf-8"))
+    runtime_doc["cameras"][0]["assignedConfiguration"] = assigned
+    runtime_path.write_text(json.dumps(runtime_doc), encoding="utf-8")
+    bundle = policy_bundle(outside=True)
+    generation = _valid_child_generation()
+    calls: list[httpx.Request] = []
+    real_client = op.BackendConfigurationClient
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if assigned:
+            assert request.headers.get("x-worker-site-id") == str(doc["siteId"])
+            assert request.headers.get("x-worker-generation-id") == generation["workerGenerationId"]
+            assert (
+                request.headers.get("x-worker-stream-session-id") == generation["streamSessionId"]
+            )
+            assert request.headers.get("x-worker-generation-secret") == generation["secret"]
+        else:
+            assert "x-worker-generation-secret" not in request.headers
+        return httpx.Response(
+            200,
+            json=bundle.model_dump(mode="json", by_alias=True),
+            headers={"ETag": f'"sha256:{bundle.bundle_sha256}"'},
+        )
+
+    def client(*args, **kwargs):
+        return real_client(*args, **kwargs, transport=httpx.MockTransport(respond))
+
+    monkeypatch.setattr(op, "BackendConfigurationClient", client)
+    _, driver = op.build_operator_app(profile_path, environ)
+    expected = ResumeManifest.model_validate(
+        {
+            "generationBinding": {
+                "cameraId": str(doc["cameraId"]),
+                "workerGenerationId": generation["workerGenerationId"],
+                "streamSessionId": generation["streamSessionId"],
+            },
+            "configuration": {
+                "configurationVersion": bundle.configuration_version,
+                "viewRevision": bundle.view_revision,
+                "bundleSha256": bundle.bundle_sha256,
+            },
+        }
+    )
+    assert driver.resume_configuration_loader is not None
+    loaded = await driver.resume_configuration_loader(expected, generation)
+    assert loaded == expected.configuration
+    assert len(calls) == 1
+    if assigned:
+        expired = {**generation, "expiresAt": "2020-01-01T00:00:00.000Z"}
+        with pytest.raises(RuntimeError):
+            await driver.resume_configuration_loader(expected, expired)
+        assert len(calls) == 1
+
+
+@pytest.mark.anyio
+async def test_single_operator_browser_worker_enforces_binding_startup_and_physical_exclusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_browser_worker_control import FIXTURE_CHILD, _configure, _free_ports, _payload
+
+    op = _op()
+    ports = _free_ports(1)
+    profile_path, doc, environ = _configure(
+        tmp_path / "single-browser",
+        scopes=[["*", "*"]],
+        browser_ports=ports,
+    )
+    bw_mod = __import__("smartsite_ai.browser_worker_control", fromlist=["BROWSER_RUNTIME_TARGET"])
+    monkeypatch.setattr(bw_mod, "BROWSER_RUNTIME_TARGET", (str(FIXTURE_CHILD),))
+    monkeypatch.setattr(
+        "smartsite_ai.tools.run_source_control.capture_source",
+        lambda _s, _l: pytest.fail(
+            "capture_source must not execute while browser worker conflicts"
+        ),
+    )
+
+    app, driver = op.build_operator_app(profile_path, environ)
+    assert isinstance(driver, SourceProcessDriver)
+    site_id = str(doc["siteId"])
+    camera_id = str(doc["cameraId"])
+    camera_ext = str(doc["cameraExternalId"])
+    foreign_site = str(uuid4())
+    foreign_cam = str(uuid4())
+    gen1, gen_ok = str(uuid4()), str(uuid4())
+    hdr_auth = {"Authorization": f"Bearer {CONTROL_TOKEN}"}
+    workers_root = Path(str(doc["stateDirectory"])) / "browser-workers"
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://host"
+        ) as client:
+            # 1. Cross-site rebind for physical camera_id or colliding cameraExternalId must 409
+            r_cross_site = await client.post(
+                f"/v1/browser-workers/{foreign_site}/{camera_id}/{gen1}/start",
+                headers={**hdr_auth, "X-SmartSite-Camera-Id": camera_id},
+                json=_payload(
+                    site_id=foreign_site,
+                    camera_id=camera_id,
+                    generation_id=gen1,
+                    camera_external_id="other-ext",
+                ),
+            )
+            assert r_cross_site.status_code == 409
+            assert r_cross_site.json() == {"code": "BROWSER_WORKER_CONFLICT"}
+            assert not (workers_root / camera_id).exists()
+
+            r_ext_collide = await client.post(
+                f"/v1/browser-workers/{site_id}/{foreign_cam}/{gen1}/start",
+                headers={**hdr_auth, "X-SmartSite-Camera-Id": foreign_cam},
+                json=_payload(
+                    site_id=site_id,
+                    camera_id=foreign_cam,
+                    generation_id=gen1,
+                    camera_external_id=camera_ext,
+                ),
+            )
+            assert r_ext_collide.status_code == 409
+            assert r_ext_collide.json() == {"code": "BROWSER_WORKER_CONFLICT"}
+            assert not (workers_root / foreign_cam).exists()
+
+            # 2. Physical driver reconciliation / process != None blocks browser worker start
+            driver._reconciliation_required = True
+            r_recon = await client.post(
+                f"/v1/browser-workers/{site_id}/{camera_id}/{gen_ok}/start",
+                headers={**hdr_auth, "X-SmartSite-Camera-Id": camera_id},
+                json=_payload(
+                    site_id=site_id,
+                    camera_id=camera_id,
+                    generation_id=gen_ok,
+                    camera_external_id=camera_ext,
+                ),
+            )
+            assert r_recon.status_code == 409
+            assert r_recon.json() == {"code": "CAMERA_PHYSICAL_SOURCE_ACTIVE"}
+            driver._reconciliation_required = False
+
+            # 3. Matching (site, camera, external) browser start works and blocks physical probe
+            r_ok = await client.post(
+                f"/v1/browser-workers/{site_id}/{camera_id}/{gen_ok}/start",
+                headers={**hdr_auth, "X-SmartSite-Camera-Id": camera_id},
+                json=_payload(
+                    site_id=site_id,
+                    camera_id=camera_id,
+                    generation_id=gen_ok,
+                    camera_external_id=camera_ext,
+                ),
+            )
+            assert r_ok.status_code == 200
+
+            unauth_phys = await client.post(
+                f"/v1/source-control/{site_id}/{camera_ext}/probe",
+                json={"kind": "WEBCAM", "deviceId": "usb0"},
+            )
+            assert unauth_phys.status_code == 401
+
+            auth_phys = await client.post(
+                f"/v1/source-control/{site_id}/{camera_ext}/probe",
+                headers=hdr_auth,
+                json={"kind": "WEBCAM", "deviceId": "usb0"},
+            )
+            assert auth_phys.status_code == 409
+            assert auth_phys.json() == {"code": "CAMERA_BINDING_CONFLICT"}
+
+            assert (
+                await client.post(
+                    f"/v1/browser-workers/{site_id}/{camera_id}/{gen_ok}/stop",
+                    headers={**hdr_auth, "X-SmartSite-Camera-Id": camera_id},
+                    json={},
+                )
+            ).status_code == 200
+    finally:
+        await app.state.browser_workers.close()
+
+    # 4. Persisted conflicting site attribution in browser-workers fails closed on startup
+    attr_file = workers_root / "camera-attributions.json"
+    attr_file.write_text(
+        json.dumps(
+            {
+                "schemaVersion": "1.0.0",
+                "cameras": {camera_id: {"siteId": foreign_site, "cameraId": camera_id}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        ValueError, match="Conflicting physical and browser worker Site attribution"
+    ):
+        op.build_operator_app(profile_path, environ)

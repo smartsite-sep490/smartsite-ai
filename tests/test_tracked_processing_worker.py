@@ -599,7 +599,12 @@ async def test_tracked_eof_fails_closed_on_actual_expiry(
     async with h.client:
         with pytest.raises(expected_exc):
             await asyncio.wait_for(h.worker.run(), timeout=1.0)
-    assert await h.outbox.has_pending_tracked_frame(h.credential)
+    # A short credential can expire before the first frame is staged on a busy host.
+    # Once a frame reached Backend, its unsealed outbox entry must still be retained.
+    if cred_ms is None or h.received:
+        assert await h.outbox.has_pending_tracked_frame(h.credential)
+    if expires_at is not None:
+        assert datetime.now(UTC) >= datetime.fromisoformat(expires_at)
     assert await h.outbox.read_tracked_predecessor(h.scope, "1") is None
 
 

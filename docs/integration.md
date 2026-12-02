@@ -406,3 +406,19 @@ cleanup before releasing the resource; uncertainty keeps recovery fail-closed.
 This composition does not qualify model accuracy, authorize Zone access, deploy a gateway,
 or prove event delivery, R2 evidence, grouped cases or recipient notifications. Those
 require an actual authorized Backend/camera release and separate end-to-end acceptance.
+
+## Generation-scoped configuration for assigned physical cameras
+
+A physical tracked camera manifest can opt in with `assignedConfiguration: true`.
+Preflight loads the existing private generation credential and binds the v2 policy
+client to its camera, the manifest Site, generation ID and stream session. Each GET
+and configuration ACK includes `x-worker-site-id`, `x-worker-generation-id`,
+`x-worker-stream-session-id` and `x-worker-generation-secret`, alongside the existing
+Backend service token. Secrets remain in headers and private runtime files, never URLs.
+A different camera or expired credential is rejected locally before transport.
+
+The Backend must support this assigned path before enabling the option. It checks
+current generation ownership and the persisted physical source assignment; an AI
+credential alone does not enroll or authorize a camera. Browser capture and legacy
+manifests keep their existing configuration path. This option adds configuration
+transport, not model qualification or end-to-end readiness.

@@ -3,20 +3,58 @@
 import argparse
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import httpx
 import uvicorn
 from fastapi import FastAPI
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 from smartsite_ai.source_activation import SourceActivator
 from smartsite_ai.source_control_api import source_control_router
 from smartsite_ai.source_control_models import SourcePolicy
 from smartsite_ai.source_control_probe import capture_source
+
+GLOBAL_SITE_SCOPE: tuple[str, str] = ("*", "*")
+
+
+def _is_canonical_uuid(value: str) -> bool:
+    try:
+        return str(UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def _valid_external_id(value: str) -> bool:
+    return bool(value.strip()) and value.isprintable() and len(value) <= 128
+
+
+def has_global_site_scope(scopes: Iterable[tuple[str, str]]) -> bool:
+    return GLOBAL_SITE_SCOPE in scopes
+
+
+def scope_allows_site_wildcard(scopes: Iterable[tuple[str, str]], site_id: str) -> bool:
+    return _is_canonical_uuid(site_id) and ((site_id, "*") in scopes or GLOBAL_SITE_SCOPE in scopes)
+
+
+def scope_allows_camera(
+    scopes: Iterable[tuple[str, str]], site_id: str, camera_external_id: str
+) -> bool:
+    if (
+        not _is_canonical_uuid(site_id)
+        or camera_external_id == "*"
+        or not _valid_external_id(camera_external_id)
+    ):
+        return False
+    return (
+        (site_id, camera_external_id) in scopes
+        or (site_id, "*") in scopes
+        or GLOBAL_SITE_SCOPE in scopes
+    )
 
 
 class ActiveSource(BaseModel):
@@ -25,6 +63,13 @@ class ActiveSource(BaseModel):
     camera_external_id: str
     source: SecretStr
     preview_origin: str
+
+    @field_validator("site_id")
+    @classmethod
+    def validate_site_id(cls, value: str) -> str:
+        if not _is_canonical_uuid(value):
+            raise ValueError("Active source site_id must be a canonical lowercase UUID")
+        return value
 
 
 class HostManifest(BaseModel):
@@ -36,6 +81,18 @@ class HostManifest(BaseModel):
     videos: dict[str, Path] = Field(default_factory=dict, max_length=128)
     networks: tuple[str, ...] = ()
     active_sources: list[ActiveSource] = Field(default_factory=list, max_length=16)
+
+    @field_validator("scopes")
+    @classmethod
+    def validate_scopes(cls, value: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        for site_id, external in value:
+            if site_id == "*":
+                if external != "*":
+                    raise ValueError("Global wildcard scope must be exactly ['*', '*']")
+                continue
+            if not _is_canonical_uuid(site_id) or not _valid_external_id(external):
+                raise ValueError("Host scope must target a canonical Site UUID and camera scope")
+        return value
 
 
 def build_source_control_app(
@@ -68,10 +125,7 @@ def build_source_control_app(
             )
         ):
             raise ValueError("Invalid configured preview origin")
-        if (active.site_id, active.camera_external_id) not in manifest.scopes and (
-            active.site_id,
-            "*",
-        ) not in manifest.scopes:
+        if not scope_allows_camera(manifest.scopes, active.site_id, active.camera_external_id):
             raise ValueError("Active preview must belong to an assigned source scope")
     policy = SourcePolicy(manifest.webcams, manifest.videos, manifest.networks)
 

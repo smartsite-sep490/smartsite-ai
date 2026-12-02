@@ -362,13 +362,13 @@ async def test_camera_media_router_freezes_validates_and_scopes_generation_heade
             )
             assert preview_ok.status_code == 200
             assert preview_ok.json() == {"sourceKind": "LIVE", "frame": {"detections": []}}
-            assert HEADER not in preview_ok.headers
+            assert preview_ok.headers[HEADER] == GEN1
 
             async with client.stream(
                 "GET", "/v1/realtime/video-stream?cameraExternalId=ext-a", headers=AUTH
             ) as stream_res:
                 assert stream_res.status_code == 200
-                assert HEADER not in stream_res.headers
+                assert stream_res.headers[HEADER] == GEN1
                 line = json.loads(await stream_res.aiter_lines().__anext__())
                 assert line["cameraExternalId"] == frame_a.camera_external_id
                 assert line["sequenceNumber"] == "0"
@@ -474,7 +474,7 @@ async def test_run_with_camera_preview_forwards_generation_bindings_after_valida
                 "GET", "/v1/realtime/video-stream?cameraExternalId=ext-media", headers=AUTH
             ) as ndjson:
                 assert ndjson.status_code == 200
-                assert HEADER not in ndjson.headers
+                assert ndjson.headers[HEADER] == GEN1
         stop.set()
         report = await task
         assert report.model_closed

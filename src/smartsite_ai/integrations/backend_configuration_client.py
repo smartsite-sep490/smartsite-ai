@@ -2,6 +2,7 @@ import asyncio
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Literal, TypeVar
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -27,6 +28,7 @@ from smartsite_ai.integrations.backend_client import (
     DEFAULT_TIMEOUT,
     INGESTION_ENDPOINT_PATH,
 )
+from smartsite_ai.integrations.worker_generation import WorkerGenerationCredential
 
 CONFIGURATION_ENDPOINT_PREFIX = "/api/v1/integrations/ai/cameras"
 MAX_ETAG_LENGTH = 512
@@ -209,6 +211,32 @@ class BackendConfigurationClient:
         self._max_retries = max_retries
         self._backoff_factor = backoff_factor
         self._client: httpx.AsyncClient | None = None
+        self._assigned: tuple[str, WorkerGenerationCredential] | None = None
+
+    def bind_assigned_configuration(
+        self, site_id: UUID | str, credential: WorkerGenerationCredential
+    ) -> None:
+        if not self._policy_v2 or self._assigned is not None:
+            raise ValueError("Assigned configuration requires an unbound policy client")
+        if not isinstance(credential, WorkerGenerationCredential):
+            raise ValueError("Invalid assigned configuration credential")
+        normalized = WorkerGenerationCredential.model_validate(credential.model_dump(by_alias=True))
+        normalized.ensure_current(datetime.now(UTC))
+        self._assigned = (str(UUID(str(site_id))), normalized)
+
+    def _assigned_headers(self, camera_id: str) -> dict[str, str]:
+        if self._assigned is None:
+            return {}
+        site_id, credential = self._assigned
+        if credential.camera_id != camera_id:
+            raise ValueError("Assigned configuration camera scope mismatch")
+        credential.ensure_current(datetime.now(UTC))
+        return {
+            "x-worker-site-id": site_id,
+            "x-worker-generation-id": credential.worker_generation_id,
+            "x-worker-stream-session-id": credential.stream_session_id,
+            "x-worker-generation-secret": credential.secret.get_secret_value(),
+        }
 
     @classmethod
     def from_settings(
@@ -355,6 +383,14 @@ class BackendConfigurationClient:
             "Accept": "application/json",
             "Content-Type": "application/json",
         }
+        assigned_headers = self._assigned_headers(normalized_id)
+        if (
+            assigned_headers
+            and assigned_headers["x-worker-generation-secret"]
+            != generation_secret.get_secret_value()
+        ):
+            raise ValueError("Assigned configuration acknowledgement scope mismatch")
+        headers.update(assigned_headers)
         client = await self._get_client()
         url = f"{self._origin}{CONFIGURATION_ENDPOINT_PREFIX}/{normalized_id}/configuration-ack"
         attempts = self._max_retries + 1
@@ -428,6 +464,7 @@ class BackendConfigurationClient:
             "Authorization": f"Bearer {self._service_token.get_secret_value()}",
             "Accept": "application/json",
         }
+        headers.update(self._assigned_headers(normalized_camera_id))
         if etag is not None:
             try:
                 headers["If-None-Match"] = _validated_etag(etag, source="request")

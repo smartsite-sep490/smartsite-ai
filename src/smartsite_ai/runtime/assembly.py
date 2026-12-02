@@ -115,6 +115,12 @@ async def preflight_manifest(
                     raise CameraRuntimeError(
                         "Browser reader lease does not match the worker generation"
                     )
+                if camera.entry.assigned_configuration:
+                    if generation is None or camera.entry.tracked_v17 is None:
+                        raise CameraRuntimeError(
+                            "Assigned configuration requires a worker generation"
+                        )
+                    client.bind_assigned_configuration(camera.entry.tracked_v17.site_id, generation)
                 if generation is not None and not check_only:
                     await SqliteEventOutbox(camera.outbox).claim_worker_session(
                         camera.entry.camera_id,

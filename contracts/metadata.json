@@ -132,5 +132,13 @@
       "sourceExamplePath": "contracts/schemas/v2.1/examples/mask-policy-configuration-bundle.json",
       "exampleSha256": "6231ffc24d17382cb001e7ca59c26c9d856ccf2dbc03ac261490667c50ecaa6c"
     }
+  },
+  "browserWorkerStart": {
+    "schemaVersion": "1.0.0",
+    "sourceRepository": "smartsite-sep490/smartsite",
+    "sourceCommitSha": "6c6637e60f13f4705c426531fc6f60ac566c0c8a",
+    "path": "contracts/schemas/v1/browser-worker-start.json",
+    "sourcePath": "contracts/schemas/v1/browser-worker-start.json",
+    "schemaSha256": "39b9b1393b99b68ae1c7630210d36fbfff03583ce18ee66caf3b9dd7bd379aa3"
   }
 }

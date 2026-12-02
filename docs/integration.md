@@ -325,7 +325,17 @@ The observer-only routes use the server Bearer token and accept exactly one came
   does not start the separate capture-only configuration runtime. Manager/Site authorization and
   version/reference persistence remain in the Backend's existing configuration-image flow.
 
-Encoding is off the event loop, at most10encodes/second per camera, with at most one pending frame.
+Raw-video encoding is off the event loop, paced at no more than 30 encodes/second by
+default, with at most one pending frame. Slow encoding drops superseded frames;
+it does not build a playback backlog. This is a ceiling, not a throughput promise:
+source capture, browser uplink, network and viewer rendering must also sustain the
+cadence. Model inference and analyzed overlays retain their independent cadence;
+the raw-video ceiling does not mean 30 new AI results per second.
+Browser ingest ACKs recommend 33 ms while retaining their existing v1 fields.
+This requires the paired Backend parser and pacing support: older Backend builds
+reject ACK intervals below 50 ms. Deploy the compatible Web first, Backend second,
+then AI; roll back AI before restoring an older Backend. Do not activate this AI
+revision independently against an incompatible Backend.
 When no current raw frame is available, the route returns503; a request never activates a camera/model. Raw display pixels
 are not retained evidence and are not an AI overlay. The analyzed-frame `/preview/latest` surface is now supplied by the same opt-in host.
 Physical camera/browser acceptance, independent detection quality and rollout remain separate gates.

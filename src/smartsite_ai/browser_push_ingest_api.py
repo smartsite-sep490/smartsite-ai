@@ -21,7 +21,7 @@ from smartsite_ai.ingestion.browser_uplink import (
     BrowserPushFrameSource,
 )
 
-BROWSER_PUSH_RECOMMENDED_INTERVAL_MS = 67
+BROWSER_PUSH_RECOMMENDED_INTERVAL_MS = 33
 _LOWER_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 

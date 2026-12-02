@@ -4,6 +4,7 @@ import hashlib
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -14,6 +15,7 @@ from smartsite_ai.camera_media_api import camera_media_router
 from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.ingestion.queue import PreviewFrameQueue
 from smartsite_ai.ingestion.testing import make_test_frame
+from smartsite_ai.runtime import media_preview
 from smartsite_ai.runtime.media_preview import (
     CameraMediaFrame,
     CameraPreviewObserver,
@@ -41,6 +43,57 @@ def encoded(frame: FrameEnvelope) -> CameraMediaFrame:
         "height": 2,
         "imageDataUrl": "data:image/jpeg;base64,/9j/2Q==",
     }
+
+
+@pytest.mark.anyio
+async def test_default_preview_pacing_does_not_throttle_30fps_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = PreviewFrameQueue()
+    waits: list[float] = []
+    done = asyncio.Event()
+    frame = make_test_frame("media", 0)
+    observer = CameraPreviewObserver(
+        "ext-media", queue, source_kind="LIVE", is_streaming=lambda: True, encoder=encoded
+    )
+
+    async def immediate_encode(function, *args):
+        return function(*args)
+
+    async def record_pacing(awaitable, *, timeout):
+        # Observe the real encoder loop's requested cadence without a wall-clock
+        # throughput assertion or depending on a GPU, camera or scheduler load.
+        awaitable.close()
+        waits.append(timeout)
+        if len(waits) < 3:
+            queue.put(frame.model_copy(update={"sequence_number": len(waits)}))
+        else:
+            done.set()
+        raise TimeoutError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            media_preview,
+            "asyncio",
+            SimpleNamespace(
+                **{
+                    **vars(asyncio),
+                    "to_thread": immediate_encode,
+                    "wait_for": record_pacing,
+                    "get_running_loop": lambda: SimpleNamespace(time=lambda: 0.0),
+                }
+            ),
+        )
+        await observer.start()
+        queue.put(frame)
+        await done.wait()
+    try:
+        assert observer.encodes_completed == 3
+        assert len(waits) == 3
+        assert all(0 < delay <= 1 / 30 for delay in waits)
+        assert observer.latest()["sequenceNumber"] == "2"
+    finally:
+        assert await observer.stop()
 
 
 @pytest.mark.anyio

@@ -68,7 +68,7 @@ class CameraPreviewObserver:
         encoder: Callable[[FrameEnvelope], CameraMediaFrame] = encode_media_frame,
         stop_timeout: float = 2.0,
         analysis: AnalysisPreviewObserver | None = None,
-        min_encode_interval_seconds: float = 0.05,
+        min_encode_interval_seconds: float = 1 / 30,
     ) -> None:
         if not camera_external_id or len(camera_external_id) > 128:
             raise ValueError("Preview camera identity is invalid")

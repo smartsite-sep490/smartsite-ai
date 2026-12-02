@@ -1,6 +1,9 @@
 """Explicit-lifecycle Ultralytics adapter for packed BGR24 frames."""
 
+import ast
+import hashlib
 import os
+import struct
 from collections.abc import Callable, Mapping
 from importlib.metadata import version as distribution_version
 from math import isfinite
@@ -17,10 +20,14 @@ from smartsite_ai.ingestion.envelope import FrameEnvelope
 
 _MAX_RAW_DETECTIONS = 1_024
 _RAW_RESULT_LIMIT = _MAX_RAW_DETECTIONS + 1
+_MAX_PROMPT_EMBEDDING_BYTES = 1_048_576
 # Provider construction patches process-global offline guards, including after cancellation.
 _PROVIDER_LOAD_LOCK = Lock()
 
 ModelFactory = Callable[[Path], object]
+YoloeModelFactory = Callable[
+    [Path, tuple[str, ...], tuple[float, ...], tuple[int, int, int]], object
+]
 ImageFactory = Callable[[FrameEnvelope], object]
 ProviderVersionFactory = Callable[[], str]
 
@@ -319,3 +326,261 @@ def _verify_class_name(names: object, class_id: int, class_map: dict[int, str]) 
         raise InferenceResultError(
             f"Ultralytics provider class name disagrees for class ID {class_id}"
         )
+
+
+class UltralyticsYoloePresentOnlyRunner:
+    """Offline, clip-free YOLOE runner using a pinned .pt checkpoint and .npy text embeddings."""
+
+    concurrent_inference_safe = False
+
+    def __init__(
+        self,
+        *,
+        prompt_embedding_path: Path,
+        prompt_embedding_sha256: str,
+        prompt_names: tuple[str, ...],
+        model_factory: YoloeModelFactory | None = None,
+        image_factory: ImageFactory | None = None,
+        provider_version_factory: ProviderVersionFactory | None = None,
+    ) -> None:
+        self._prompt_embedding_path = Path(prompt_embedding_path)
+        self._prompt_embedding_sha256 = prompt_embedding_sha256
+        self._prompt_names = tuple(prompt_names)
+        self._model_factory = model_factory or _default_yoloe_model_factory
+        self._image_factory = image_factory or _bgr_image
+        self._provider_version_factory = provider_version_factory or _ultralytics_version
+        self._model: object | None = None
+        self._artifact: VerifiedModelArtifact | None = None
+
+    @property
+    def provider_metadata(self) -> dict[str, object]:
+        model = self._model
+        if model is None:
+            raise DetectorUnavailableError("Ultralytics YOLOE runner is not loaded")
+        return _extract_yoloe_provider_metadata(model, self._provider_version_factory())
+
+    def load(self, artifact: VerifiedModelArtifact) -> None:
+        if self._model is not None:
+            raise DetectorUnavailableError("Ultralytics YOLOE runner is already loaded")
+        values, shape = _read_verified_prompt_embedding_npy(
+            self._prompt_embedding_path,
+            expected_sha256=self._prompt_embedding_sha256,
+            expected_prompt_count=len(self._prompt_names),
+        )
+        try:
+            model = self._model_factory(artifact.resolved_path, self._prompt_names, values, shape)
+        except DetectorUnavailableError:
+            raise
+        except Exception as error:
+            raise DetectorUnavailableError("Ultralytics YOLOE construction failed") from error
+        self._model = model
+        self._artifact = artifact
+
+    def predict(self, frame: FrameEnvelope) -> tuple[RawYoloDetection, ...]:
+        model = self._model
+        artifact = self._artifact
+        if model is None or artifact is None:
+            raise DetectorUnavailableError("Ultralytics YOLOE runner is not loaded")
+        if frame.pixel_format != "BGR24":
+            raise DetectorUnavailableError("Ultralytics YOLOE runner requires BGR24 frames")
+        image = self._image_factory(frame)
+        try:
+            results = model.predict(
+                source=image,
+                conf=artifact.confidence_threshold,
+                iou=artifact.iou_threshold,
+                imgsz=_provider_image_size(artifact.image_size),
+                device=artifact.device,
+                verbose=False,
+            )
+        except Exception as error:
+            raise DetectorUnavailableError("Ultralytics YOLOE prediction failed") from error
+        try:
+            return _translate_first_result(results, artifact)
+        except InferenceResultError:
+            raise
+        except Exception as error:
+            raise DetectorUnavailableError(
+                "Ultralytics YOLOE provider returned an invalid result"
+            ) from error
+
+    def close(self) -> None:
+        self._model = None
+        self._artifact = None
+
+
+def _read_verified_prompt_embedding_npy(
+    path: Path, *, expected_sha256: str, expected_prompt_count: int
+) -> tuple[tuple[float, ...], tuple[int, int, int]]:
+    """Read and validate a standard little-endian float32/float16 .npy tensor without pickle."""
+    _require_exact_local_file(path)
+    try:
+        if path.stat().st_size > _MAX_PROMPT_EMBEDDING_BYTES:
+            raise DetectorUnavailableError("prompt embedding file exceeds 1 MiB limit")
+        raw = path.read_bytes()
+    except DetectorUnavailableError:
+        raise
+    except OSError as error:
+        raise DetectorUnavailableError("prompt embedding file cannot be read") from error
+
+    if hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise DetectorUnavailableError("prompt embedding SHA-256 mismatch")
+    if len(raw) < 10 or raw[:6] != b"\x93NUMPY":
+        raise DetectorUnavailableError("prompt embedding is not a valid .npy file")
+    major, minor = raw[6], raw[7]
+    if (major, minor) == (1, 0):
+        header_len = struct.unpack_from("<H", raw, 8)[0]
+        header_start = 10
+    elif (major, minor) == (2, 0) and len(raw) >= 12:
+        header_len = struct.unpack_from("<I", raw, 8)[0]
+        header_start = 12
+    else:
+        raise DetectorUnavailableError("unsupported .npy format version")
+    data_start = header_start + header_len
+    if data_start > len(raw):
+        raise DetectorUnavailableError("truncated .npy header")
+    try:
+        header = ast.literal_eval(raw[header_start:data_start].decode("latin1").strip())
+    except (SyntaxError, ValueError, UnicodeDecodeError) as error:
+        raise DetectorUnavailableError("invalid .npy header metadata") from error
+    if not isinstance(header, dict):
+        raise DetectorUnavailableError("invalid .npy header structure")
+    if header.get("fortran_order") is not False:
+        raise DetectorUnavailableError("prompt embedding must use C-contiguous order")
+    descr = header.get("descr")
+    if descr == "<f4":
+        fmt_char, itemsize = "f", 4
+    elif descr == "<f2":
+        fmt_char, itemsize = "e", 2
+    else:
+        raise DetectorUnavailableError(
+            "prompt embedding dtype must be little-endian float32/float16"
+        )
+    shape = header.get("shape")
+    if (
+        not isinstance(shape, tuple)
+        or len(shape) != 3
+        or any(isinstance(dim, bool) or not isinstance(dim, int) for dim in shape)
+        or shape[0] != 1
+        or shape[1] != expected_prompt_count
+        or not 1 <= shape[2] <= 4096
+    ):
+        raise DetectorUnavailableError(
+            f"prompt embedding shape must be (1, {expected_prompt_count}, D)"
+        )
+    count = shape[0] * shape[1] * shape[2]
+    payload = raw[data_start:]
+    if len(payload) != count * itemsize:
+        raise DetectorUnavailableError("prompt embedding byte size does not match shape")
+    values = struct.unpack(f"<{count}{fmt_char}", payload)
+    if not all(isfinite(value) for value in values):
+        raise DetectorUnavailableError("prompt embedding contains non-finite values")
+    return tuple(float(value) for value in values), (shape[0], shape[1], shape[2])
+
+
+def _extract_yoloe_provider_metadata(model: object, provider_version: str) -> dict[str, object]:
+    task = getattr(model, "task", None)
+    names = getattr(model, "names", None)
+    network = getattr(model, "model", None)
+    yaml = getattr(network, "yaml", None)
+    if not isinstance(yaml, Mapping):
+        raise DetectorUnavailableError("Ultralytics YOLOE checkpoint metadata is unavailable")
+    scale = yaml.get("scale")
+    if scale not in {"n", "s", "m", "l", "x"}:
+        raise DetectorUnavailableError("Ultralytics YOLOE checkpoint has an invalid variant")
+    yaml_file = yaml.get("yaml_file")
+    yaml_stem = Path(yaml_file).stem if isinstance(yaml_file, str) else ""
+    valid_stems = {"yoloe-11", "yoloe-11-seg", f"yoloe-11{scale}", f"yoloe-11{scale}-seg"}
+    if yaml_stem not in valid_stems:
+        raise DetectorUnavailableError(
+            "Ultralytics checkpoint does not prove a YOLOE-11 architecture"
+        )
+    if task not in {"detect", "segment"}:
+        raise DetectorUnavailableError("Ultralytics YOLOE task metadata is invalid")
+    if not isinstance(names, Mapping):
+        raise DetectorUnavailableError("Ultralytics YOLOE class metadata is unavailable")
+    class_map: dict[str, str] = {}
+    for class_id, class_name in names.items():
+        if isinstance(class_id, bool) or not isinstance(class_id, int):
+            raise DetectorUnavailableError("Ultralytics YOLOE class IDs must be integers")
+        if not isinstance(class_name, str):
+            raise DetectorUnavailableError("Ultralytics YOLOE class names must be strings")
+        class_map[str(class_id)] = class_name
+    return {
+        "providerName": "ultralytics",
+        "providerVersion": provider_version,
+        "architecture": "yoloe11",
+        "variant": scale,
+        "task": task,
+        "classMap": class_map,
+    }
+
+
+def _default_yoloe_model_factory(
+    path: Path,
+    prompt_names: tuple[str, ...],
+    embedding_values: tuple[float, ...],
+    embedding_shape: tuple[int, int, int],
+) -> object:
+    """Load verified YOLOE checkpoint and bind pre-extracted embeddings offline (clip-free)."""
+    _require_exact_local_file(path)
+    with _PROVIDER_LOAD_LOCK:
+        import torch
+        import ultralytics.nn.tasks as tasks
+        import ultralytics.utils as ultralytics_utils
+        import ultralytics.utils.checks as checks
+        import ultralytics.utils.downloads as downloads
+        from ultralytics import YOLOE
+
+        exact = Path(path)
+
+        def exact_asset(file: str | Path, *_args: object, **_kwargs: object) -> str:
+            if _path_key(file) != _path_key(exact):
+                raise DetectorUnavailableError("provider requested a different model file")
+            _require_exact_local_file(exact)
+            return str(exact)
+
+        original_requirements = checks.check_requirements
+
+        def offline_requirements(*args: object, **kwargs: object) -> bool:
+            install = bool(kwargs.get("install", True))
+            satisfied = original_requirements(*args, **{**kwargs, "install": False})
+            if install and satisfied is False:
+                raise DetectorUnavailableError(
+                    "verified model requires a missing dependency and auto-install is disabled"
+                )
+            return bool(satisfied)
+
+        previous_autoinstall = os.environ.get("YOLO_AUTOINSTALL")
+        previous_offline = os.environ.get("YOLO_OFFLINE")
+        original_download = downloads.attempt_download_asset
+        original_tasks_requirements = tasks.check_requirements
+        original_utils_autoinstall = ultralytics_utils.AUTOINSTALL
+        original_checks_autoinstall = checks.AUTOINSTALL
+        os.environ["YOLO_AUTOINSTALL"] = "false"
+        os.environ["YOLO_OFFLINE"] = "true"
+        downloads.attempt_download_asset = exact_asset
+        checks.check_requirements = offline_requirements
+        tasks.check_requirements = offline_requirements
+        ultralytics_utils.AUTOINSTALL = False
+        checks.AUTOINSTALL = False
+        try:
+            _require_exact_local_file(exact)
+            model = YOLOE(exact)
+            pe_tensor = torch.tensor(embedding_values, dtype=torch.float32).reshape(embedding_shape)
+            model.set_classes(list(prompt_names), pe_tensor)
+            return model
+        finally:
+            downloads.attempt_download_asset = original_download
+            checks.check_requirements = original_requirements
+            tasks.check_requirements = original_tasks_requirements
+            ultralytics_utils.AUTOINSTALL = original_utils_autoinstall
+            checks.AUTOINSTALL = original_checks_autoinstall
+            if previous_autoinstall is None:
+                os.environ.pop("YOLO_AUTOINSTALL", None)
+            else:
+                os.environ["YOLO_AUTOINSTALL"] = previous_autoinstall
+            if previous_offline is None:
+                os.environ.pop("YOLO_OFFLINE", None)
+            else:
+                os.environ["YOLO_OFFLINE"] = previous_offline

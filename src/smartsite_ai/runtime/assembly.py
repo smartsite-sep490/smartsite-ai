@@ -17,6 +17,7 @@ from smartsite_ai.domain.policy_configuration_bundle import CameraPolicyConfigur
 from smartsite_ai.evidence.local_publisher import LocalEvidencePublisher
 from smartsite_ai.inference.ppe_profiles import (
     ExperimentalPpeProfile,
+    PresentOnlyObjectProfile,
     SupplementalPpeProfile,
     experimental_ppe_profile,
 )
@@ -73,7 +74,14 @@ def _ppe_pipeline_for_runtime(
     supplement_model_profile: SupplementalPpeProfile | None,
     supplement_emit_negatives: bool,
     allow_mask: bool,
+    present_only_object_model_profile: PresentOnlyObjectProfile | None = None,
 ) -> PpePipeline:
+    if present_only_object_model_profile is not None and (
+        experimental_model_profile is not None or allow_mask
+    ):
+        raise CameraRuntimeError(
+            "Present-only object profile cannot combine with experimental or v1.8 Mask profiles"
+        )
     if supplement_model_profile is not None:
         if experimental_model_profile is not None or allow_mask:
             raise CameraRuntimeError(
@@ -176,6 +184,9 @@ async def preflight_manifest(
                         getattr(bound.manifest, "supplement_emit_negatives", False)
                     ),
                     allow_mask=is_v18,
+                    present_only_object_model_profile=getattr(
+                        bound.manifest, "present_only_object_model_profile", None
+                    ),
                 )
                 store = RegionConfigurationStore(
                     allow_policy_v2=tracked and not is_v18,
@@ -245,6 +256,7 @@ def assemble_sessions(
     experimental_model_profile: ExperimentalPpeProfile | None = None,
     supplement_model_profile: SupplementalPpeProfile | None = None,
     supplement_emit_negatives: bool = False,
+    present_only_object_model_profile: PresentOnlyObjectProfile | None = None,
     observation_schema_version: Literal["1.0.0", "1.1.0"] = "1.0.0",
     preview_observers: dict[str, CameraPreviewObserver] | None = None,
 ) -> tuple[CameraSession, ...]:
@@ -260,11 +272,15 @@ def assemble_sessions(
         raise CameraRuntimeError("unsupported experimental PPE profile")
     if supplement_model_profile not in (None, "nov26-12"):
         raise CameraRuntimeError("unsupported supplemental PPE profile")
+    if present_only_object_model_profile not in (None, "yoloe-present-mhh-3"):
+        raise CameraRuntimeError("unsupported present-only object profile")
     if type(supplement_emit_negatives) is not bool:
         raise CameraRuntimeError("supplement_emit_negatives must be a boolean")
-    if supplement_model_profile is not None and experimental_model_profile is not None:
+    if (
+        supplement_model_profile is not None or present_only_object_model_profile is not None
+    ) and experimental_model_profile is not None:
         raise CameraRuntimeError(
-            "Supplemental nov26 profile cannot combine with experimental PPE profile"
+            "Supplemental profiles cannot combine with experimental PPE profile"
         )
     if observation_schema_version not in ("1.0.0", "1.1.0"):
         raise CameraRuntimeError("unsupported observation schema version")
@@ -342,6 +358,7 @@ def assemble_sessions(
                 supplement_model_profile=supplement_model_profile,
                 supplement_emit_negatives=supplement_emit_negatives,
                 allow_mask=is_v18,
+                present_only_object_model_profile=present_only_object_model_profile,
             ),
             zones=RestrictedZonePipeline(
                 continuity_policy=continuity_policy, anchor=camera.entry.zone_anchor
@@ -422,6 +439,7 @@ def assemble_sessions(
             experimental_object_preview=(
                 experimental_model_profile == "unified-ppe-15"
                 or supplement_model_profile == "nov26-12"
+                or present_only_object_model_profile == "yoloe-present-mhh-3"
             ),
             delivery_context_provider=plan.poller.snapshot_delivery_context
             if tracked_capture is not None or camera.entry.generation_bound_event_delivery

@@ -20,7 +20,7 @@ from smartsite_ai.inference.loading import (
     load_yolo11_detector,
     load_yolo11_person_detector,
     load_yolo11_supplemental_detector,
-    load_yoloe_present_only_detector,
+    load_yoloe_present_only_artifact,
 )
 from smartsite_ai.inference.person_anchored import (
     CompositeSupplementalDetector,
@@ -436,10 +436,9 @@ async def _run_manifest_report(
                         prompt_names=tuple(name for _, name in spec.artifact.class_map),
                     )
 
-                raw_present, loaded_present_only_runner, _, _ = load_yoloe_present_only_detector(
-                    bound.present_only_object_model_spec,
+                raw_present, loaded_present_only_runner, _, _ = load_yoloe_present_only_artifact(
+                    present_spec,
                     runner_factory=_yoloe_runner_factory,
-                    profile=present_profile,
                 )
                 if not isinstance(loaded_present_only_runner, UltralyticsYoloePresentOnlyRunner):
                     raise TypeError("runtime present-only loader returned an unexpected runner")

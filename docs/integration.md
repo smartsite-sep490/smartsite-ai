@@ -375,7 +375,13 @@ using a separate Person model. Both batches must match the same frame and declar
 taxonomies; failures propagate and do not silently become compliant or degraded output.
 The composition digest binds both artifacts and their versions. It does not load or
 admit a model, change a default manifest, or enable new policy families. Mask, Harness
-and Hook remain raw object evidence where wearer/policy support is unavailable.
+and Hook remain raw object evidence where wearer/policy support is unavailable. When an
+opt-in present-only YOLOE object supplement (`yoloe-present-mhh-3`) participates in the
+composition, the immutable v1 preview `modelObjects.modelFamily` field remains the legacy
+`"yolo11s"` envelope value strictly for Backend/Web wire compatibility; true composed
+provenance (including the YOLOE `.pt` SHA-256, pinned `.npy` prompt-embedding SHA-256,
+and prompt map) is bound in `modelObjects.artifactId` and `modelObjects.artifactSha256`
+rather than `modelFamily`.
 Additional inference can change latency and frame cadence: unchanged core objects do
 not prove unchanged tracking or alert metrics. Benchmark and qualify before rollout.
 

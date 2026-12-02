@@ -1244,6 +1244,13 @@ Truthful boundaries:
 - Core `legacy-ppe-5` (`0..4`) weights, preprocessing, and `v1.7.0` five-PPE wearer policy ingestion
   remain unchanged; the runtime never claims core `unified-ppe-15` weights or enables `v1.8.0` Mask
   policy writes from this profile.
+- Legacy preview envelope compatibility: immutable v1 preview and `overlay-metadata` payloads
+  retain the fixed field `modelObjects.modelFamily: "yolo11s"` strictly for Backend/Web wire
+  compatibility without changing the canonical wire contract. That legacy envelope field is NOT a
+  claim that every composed box comes from a single `yolo11s` checkpoint; exact composed provenance
+  (core `legacy-ppe-5`, `nov26-12`, YOLOE `.pt`, pinned `.npy` embedding digest, and prompt map) is
+  cryptographically bound in `modelObjects.artifactId` and `modelObjects.artifactSha256` (and
+  exposed structurally via `composed_runtime_capabilities(...)`).
 - `Mask`, `fullbody-Harness`, and `Lanyard-Hook` outputs from this adapter are strictly positive
   object proposals (`PRESENT_ONLY`) and NEVER emit `NO-Mask`, `MISSING`, wearing compliance,
   or fall-arrest anchorage conclusions; absence never implies a violation.

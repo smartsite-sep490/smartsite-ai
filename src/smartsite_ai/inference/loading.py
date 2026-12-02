@@ -493,15 +493,27 @@ def _verify_prompt_embedding_file(path: Path, expected_sha256: str) -> None:
         raise ArtifactValidationError("prompt embedding SHA-256 checksum mismatch")
 
 
-def load_yoloe_present_only_detector(
-    path: Path,
+def load_yoloe_present_only_artifact(
+    spec: PresentOnlyArtifactSpec,
     *,
     runner_factory: PresentOnlyRunnerFactory,
-    profile: PresentOnlyObjectProfile = "yoloe-present-mhh-3",
 ) -> LoadedDetectorStack:
-    """Verify and load an opted-in pinned YOLOE (.pt + .npy) present-only detector."""
+    """Verify and load an already-validated pinned YOLOE (.pt + .npy) spec without re-reading."""
 
-    spec = load_present_only_artifact_spec(path, profile=profile)
+    if spec.artifact.model_family not in _YOLOE_MODEL_FAMILIES:
+        raise ArtifactValidationError("modelFamily must be an exact yoloe11 detector family")
+    if tuple(sorted(cid for cid, _ in spec.artifact.class_map)) != (0, 1, 2) or any(
+        not name.strip() for _, name in spec.artifact.class_map
+    ):
+        raise ArtifactValidationError(
+            "classMap must match the exact 3-prompt yoloe-present-mhh-3 taxonomy (keys 0, 1, 2)"
+        )
+    if len(spec.prompt_embedding_sha256) != 64 or any(
+        ch not in "0123456789abcdef" for ch in spec.prompt_embedding_sha256
+    ):
+        raise ArtifactValidationError(
+            "promptEmbeddingSha256 must be a 64-character lowercase hex SHA-256"
+        )
     _verify_prompt_embedding_file(spec.prompt_embedding_path, spec.prompt_embedding_sha256)
     artifact = verify_model_artifact(spec.artifact)
     runner = runner_factory(spec)
@@ -516,6 +528,18 @@ def load_yoloe_present_only_detector(
 
     class_map = MappingProxyType(dict(artifact.class_map))
     return detector, runner, artifact, class_map
+
+
+def load_yoloe_present_only_detector(
+    path: Path,
+    *,
+    runner_factory: PresentOnlyRunnerFactory,
+    profile: PresentOnlyObjectProfile = "yoloe-present-mhh-3",
+) -> LoadedDetectorStack:
+    """Verify and load an opted-in pinned YOLOE (.pt + .npy) present-only detector."""
+
+    spec = load_present_only_artifact_spec(path, profile=profile)
+    return load_yoloe_present_only_artifact(spec, runner_factory=runner_factory)
 
 
 def _validate_yoloe_provider_matches_spec(

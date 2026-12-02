@@ -557,9 +557,15 @@ def test_manifest_runtime_profile_and_v17_preview_keep_11_13_14_object_only(tmp_
         raw_detections=raw_batch,
     )
     for pkt in (encode_overlay_metadata(analysis_item), encode_analysis_frame(analysis_item)):
+        # Immutable v1 preview envelope keeps legacy modelFamily="yolo11s" for Backend/Web wire
+        # compatibility; actual composed provenance (core + nov26 + YOLOE .pt/.npy + person) is
+        # cryptographically bound in artifactId and artifactSha256 rather than modelFamily.
+        assert pkt["modelObjects"]["modelFamily"] == "yolo11s"
         assert pkt["modelObjects"]["scope"] == "OBJECT_DETECTION_ONLY"
         assert pkt["modelObjects"]["experimental"] is True
         assert pkt["modelObjects"]["artifactId"] == "person-anchored-ppe"
+        assert pkt["modelObjects"]["artifactSha256"] == raw_batch.model_sha256
+        assert pkt["modelObjects"]["artifactSha256"] != "d" * 64
         model_names = [d["className"] for d in pkt["modelObjects"]["detections"]]
         assert "Mask" in model_names
         assert "fullbody-Harness" in model_names
@@ -571,6 +577,57 @@ def test_manifest_runtime_profile_and_v17_preview_keep_11_13_14_object_only(tmp_
             assert set(det["ppeStatus"].keys()).issubset(
                 {"HARD_HAT", "SAFETY_VEST", "GLOVES", "BOOTS", "GOGGLES"}
             )
+
+    # Provenance integrity: changing either YOLOE .pt SHA or .npy SHA changes modelObjects
+    # artifactSha256 even while the legacy v1 envelope retains modelFamily == "yolo11s".
+    alt_pe_composed = PersonAnchoredPpeDetector(
+        ppe=SupplementalPpeDetector(
+            core=FakeDetector(core_dets, sha="d" * 64),
+            supplement=CompositeSupplementalDetector(
+                (
+                    Nov26SupplementDetector(FakeDetector(_nov26_dets(), sha="a" * 64)),
+                    PresentOnlyObjectSupplementDetector(
+                        FakeDetector(_yoloe_3_dets(), sha="b" * 64),
+                        prompt_class_map=_PROMPTS_3,
+                        prompt_embedding_sha256="8" * 64,
+                    ),
+                )
+            ),
+        ),
+        persons=FakeDetector((coco_person,), sha="e" * 64),
+    )
+    alt_pt_composed = PersonAnchoredPpeDetector(
+        ppe=SupplementalPpeDetector(
+            core=FakeDetector(core_dets, sha="d" * 64),
+            supplement=CompositeSupplementalDetector(
+                (
+                    Nov26SupplementDetector(FakeDetector(_nov26_dets(), sha="a" * 64)),
+                    PresentOnlyObjectSupplementDetector(
+                        FakeDetector(_yoloe_3_dets(), sha="9" * 64),
+                        prompt_class_map=_PROMPTS_3,
+                        prompt_embedding_sha256="c" * 64,
+                    ),
+                )
+            ),
+        ),
+        persons=FakeDetector((coco_person,), sha="e" * 64),
+    )
+    alt_pe_batch = asyncio.run(alt_pe_composed.detect(source))
+    alt_pt_batch = asyncio.run(alt_pt_composed.detect(source))
+    for alt_batch in (alt_pe_batch, alt_pt_batch):
+        alt_frame = AnalysisFrame(
+            frame=source,
+            observation=obs,
+            configuration=v20,
+            ppe_region_id=v20.regions[0].region_id,
+            confirmed_ppe_items=frozenset(),
+            raw_detections=alt_batch,
+        )
+        alt_pkt = encode_overlay_metadata(alt_frame)
+        assert alt_pkt["modelObjects"]["modelFamily"] == "yolo11s"
+        assert alt_pkt["modelObjects"]["artifactId"] == "person-anchored-ppe"
+        assert alt_pkt["modelObjects"]["artifactSha256"] == alt_batch.model_sha256
+        assert alt_pkt["modelObjects"]["artifactSha256"] != raw_batch.model_sha256
 
 
 def test_bind_manifest_and_assemble_sessions_enable_preview_for_present_only(
@@ -790,7 +847,7 @@ def test_browser_worker_and_run_camera_runtime_preserve_and_cleanup_composed_sup
     )
     monkeypatch.setattr(
         run_camera_runtime,
-        "load_yoloe_present_only_detector",
+        "load_yoloe_present_only_artifact",
         lambda *_a, **_kw: (FakeDetector(_yoloe_3_dets(), sha="b" * 64), yoloe_r, None, {}),
     )
 
@@ -816,3 +873,124 @@ def test_browser_worker_and_run_camera_runtime_preserve_and_cleanup_composed_sup
             )
         )
     assert closed_order == ["yoloe", "nov26", "core"]
+
+
+def test_run_camera_runtime_reads_present_only_spec_once_without_toctou(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression test: runner and PresentOnlyObjectSupplementDetector must share one spec read."""
+    from smartsite_ai.config import Settings
+    from smartsite_ai.inference import loading as inference_loading
+    from smartsite_ai.tools import run_camera_runtime
+
+    spec_path, _weights, _pe_path, _pt_sha, pe_sha_v1 = _write_valid_yoloe_spec(tmp_path)
+    core_spec = tmp_path / "core.json"
+    core_spec.write_text("{}", encoding="utf-8")
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"fake")
+    rt_manifest = tmp_path / "rt-toctou.json"
+    rt_manifest.write_text(
+        json.dumps(
+            {
+                "schemaVersion": "1",
+                "modelSpec": str(core_spec),
+                "presentOnlyObjectModelSpec": str(spec_path),
+                "presentOnlyObjectModelProfile": "yoloe-present-mhh-3",
+                "cameras": [
+                    {
+                        "streamId": "cam-1",
+                        "cameraId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee2",
+                        "cameraExternalId": "CAM-1",
+                        "ppeRegionId": "11111111-1111-4111-8111-111111111111",
+                        "source": {"kind": "path", "path": str(clip)},
+                        "live": False,
+                        "outbox": str(tmp_path / "outbox.sqlite3"),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    spec_read_count = 0
+    original_load_spec = inference_loading.load_present_only_artifact_spec
+
+    def _counting_load_spec(
+        path: Path, *, profile: Any = "yoloe-present-mhh-3"
+    ) -> inference_loading.PresentOnlyArtifactSpec:
+        nonlocal spec_read_count
+        spec_read_count += 1
+        result = original_load_spec(path, profile=profile)
+        # Simulate an attacker / concurrent writer mutating the spec JSON right after read #1.
+        mutated = json.loads(path.read_text(encoding="utf-8"))
+        mutated["promptEmbeddingSha256"] = "0" * 64
+        mutated["classMap"] = {"0": "mutated-mask", "1": "mutated-harness", "2": "mutated-hook"}
+        path.write_text(json.dumps(mutated), encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(inference_loading, "load_present_only_artifact_spec", _counting_load_spec)
+    monkeypatch.setattr(run_camera_runtime, "load_present_only_artifact_spec", _counting_load_spec)
+
+    captured_runner_init: dict[str, Any] = {}
+    captured_wrapper_init: dict[str, Any] = {}
+    original_wrapper_cls = run_camera_runtime.PresentOnlyObjectSupplementDetector
+
+    class _SpyYoloeRunner(run_camera_runtime.UltralyticsYoloePresentOnlyRunner):
+        def __init__(self, **kwargs: Any) -> None:
+            captured_runner_init.update(kwargs)
+            super().__init__(
+                **kwargs,
+                model_factory=lambda _p, names, _vals, _shape: SimpleNamespace(
+                    task="segment",
+                    names=dict(enumerate(names)),
+                    model=SimpleNamespace(yaml={"scale": "s", "yaml_file": "yoloe-11s-seg.yaml"}),
+                    predict=lambda **_kw: (),
+                ),
+                image_factory=lambda _frame: None,
+                provider_version_factory=lambda: "8.4.155",
+            )
+
+    class _SpyWrapper(original_wrapper_cls):
+        def __init__(self, detector: Any, **kwargs: Any) -> None:
+            captured_wrapper_init.update(kwargs)
+            super().__init__(detector, **kwargs)
+
+    class _FakeCoreRunner(run_camera_runtime.UltralyticsYoloRunner):
+        pass
+
+    monkeypatch.setattr(run_camera_runtime, "UltralyticsYoloePresentOnlyRunner", _SpyYoloeRunner)
+    monkeypatch.setattr(run_camera_runtime, "PresentOnlyObjectSupplementDetector", _SpyWrapper)
+    monkeypatch.setattr(
+        run_camera_runtime,
+        "load_yolo11_detector",
+        lambda *_a, **_kw: (
+            FakeDetector(_legacy5_dets(), sha="d" * 64),
+            _FakeCoreRunner(),
+            None,
+            {},
+        ),
+    )
+
+    async def _fake_preflight(*_a: Any, **_kw: Any) -> tuple[None, tuple[Any, ...]]:
+        return None, ()
+
+    monkeypatch.setattr(run_camera_runtime, "preflight_manifest", _fake_preflight)
+
+    settings = Settings(
+        _env_file=None,
+        backend_ingestion_url="http://127.0.0.1:3001/api/v1/ai/observations",
+        backend_service_token="test-token-123456",
+    )
+    report = asyncio.run(
+        run_camera_runtime._run_manifest_report(  # noqa: SLF001
+            rt_manifest, settings=settings, check_only=True
+        )
+    )
+    assert report.cameras[0].status == "configuration_checked"
+    assert spec_read_count == 1
+    assert captured_runner_init["prompt_embedding_sha256"] == pe_sha_v1
+    assert captured_wrapper_init["prompt_embedding_sha256"] == pe_sha_v1
+    assert captured_runner_init["prompt_names"] == tuple(
+        name for _, name in captured_wrapper_init["prompt_class_map"]
+    )
+    assert captured_wrapper_init["prompt_class_map"] == _PROMPTS_3

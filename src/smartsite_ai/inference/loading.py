@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
@@ -28,6 +29,7 @@ from smartsite_ai.inference.artifacts import (
     ArtifactValidationError,
     ModelArtifactSpec,
     VerifiedModelArtifact,
+    _has_link_like_component,
     verify_model_artifact,
 )
 from smartsite_ai.inference.ppe_profiles import (
@@ -482,14 +484,33 @@ def load_present_only_artifact_spec(
 def _verify_prompt_embedding_file(path: Path, expected_sha256: str) -> None:
     if not path.is_absolute():
         raise ArtifactValidationError("prompt embedding path must be absolute")
-    if path.is_symlink() or not path.is_file():
-        if not path.exists():
-            raise ArtifactNotFoundError("prompt embedding file does not exist")
-        raise ArtifactValidationError("prompt embedding path must be a regular non-symlink file")
-    if path.stat().st_size > _MAX_PROMPT_EMBEDDING_BYTES:
+    try:
+        if _has_link_like_component(path):
+            raise ArtifactValidationError(
+                "prompt embedding path must not traverse a symlink, junction, or reparse point"
+            )
+    except ArtifactValidationError:
+        raise
+    except OSError as error:
+        raise ArtifactValidationError(
+            "prompt embedding path boundary cannot be inspected"
+        ) from error
+    if not path.exists():
+        raise ArtifactNotFoundError("prompt embedding file does not exist")
+    if not path.is_file():
+        raise ArtifactValidationError("prompt embedding path must be a regular file")
+    try:
+        resolved_path = path.resolve(strict=True)
+        with resolved_path.open("rb") as embedding_file:
+            raw = embedding_file.read(_MAX_PROMPT_EMBEDDING_BYTES + 1)
+    except FileNotFoundError as error:
+        raise ArtifactNotFoundError("prompt embedding file does not exist") from error
+    except OSError as error:
+        raise ArtifactValidationError("prompt embedding file cannot be read") from error
+    if len(raw) > _MAX_PROMPT_EMBEDDING_BYTES:
         raise ArtifactValidationError("prompt embedding file exceeds the 1 MiB limit")
-    actual_sha = hashlib.sha256(path.read_bytes()).hexdigest()
-    if actual_sha != expected_sha256:
+    actual_sha = hashlib.sha256(raw).hexdigest()
+    if not hmac.compare_digest(expected_sha256, actual_sha):
         raise ArtifactValidationError("prompt embedding SHA-256 checksum mismatch")
 
 

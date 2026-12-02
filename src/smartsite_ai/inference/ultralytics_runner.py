@@ -2,6 +2,7 @@
 
 import ast
 import hashlib
+import hmac
 import os
 import struct
 from collections.abc import Callable, Mapping
@@ -10,7 +11,7 @@ from math import isfinite
 from pathlib import Path
 from threading import Lock
 
-from smartsite_ai.inference.artifacts import VerifiedModelArtifact
+from smartsite_ai.inference.artifacts import VerifiedModelArtifact, _has_link_like_component
 from smartsite_ai.inference.yolo import (
     DetectorUnavailableError,
     InferenceResultError,
@@ -413,17 +414,31 @@ def _read_verified_prompt_embedding_npy(
     path: Path, *, expected_sha256: str, expected_prompt_count: int
 ) -> tuple[tuple[float, ...], tuple[int, int, int]]:
     """Read and validate a standard little-endian float32/float16 .npy tensor without pickle."""
-    _require_exact_local_file(path)
+    if not path.is_absolute():
+        raise DetectorUnavailableError("prompt embedding path must be absolute")
     try:
-        if path.stat().st_size > _MAX_PROMPT_EMBEDDING_BYTES:
-            raise DetectorUnavailableError("prompt embedding file exceeds 1 MiB limit")
-        raw = path.read_bytes()
+        if _has_link_like_component(path):
+            raise DetectorUnavailableError(
+                "prompt embedding path must not traverse a symlink, junction, or reparse point"
+            )
     except DetectorUnavailableError:
         raise
     except OSError as error:
+        raise DetectorUnavailableError(
+            "prompt embedding path boundary cannot be inspected"
+        ) from error
+    if not path.exists() or not path.is_file():
+        raise DetectorUnavailableError("prompt embedding file is unavailable")
+    try:
+        resolved_path = path.resolve(strict=True)
+        with resolved_path.open("rb") as embedding_file:
+            raw = embedding_file.read(_MAX_PROMPT_EMBEDDING_BYTES + 1)
+    except OSError as error:
         raise DetectorUnavailableError("prompt embedding file cannot be read") from error
+    if len(raw) > _MAX_PROMPT_EMBEDDING_BYTES:
+        raise DetectorUnavailableError("prompt embedding file exceeds 1 MiB limit")
 
-    if hashlib.sha256(raw).hexdigest() != expected_sha256:
+    if not hmac.compare_digest(expected_sha256, hashlib.sha256(raw).hexdigest()):
         raise DetectorUnavailableError("prompt embedding SHA-256 mismatch")
     if len(raw) < 10 or raw[:6] != b"\x93NUMPY":
         raise DetectorUnavailableError("prompt embedding is not a valid .npy file")

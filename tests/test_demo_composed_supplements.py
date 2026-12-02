@@ -994,3 +994,163 @@ def test_run_camera_runtime_reads_present_only_spec_once_without_toctou(
         name for _, name in captured_wrapper_init["prompt_class_map"]
     )
     assert captured_wrapper_init["prompt_class_map"] == _PROMPTS_3
+
+
+def test_prompt_embedding_verification_hardening_parity_in_loading_and_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-1 regressions: parent link/junction, broken leaf link, bounded read, compare_digest."""
+    import hmac
+    import subprocess
+    import sys
+
+    from smartsite_ai.inference import loading as inference_loading
+    from smartsite_ai.inference import ultralytics_runner
+
+    max_bytes = 1_048_576
+    real_dir = tmp_path / "real-dir"
+    real_dir.mkdir()
+    pe_file = real_dir / "prompts.npy"
+    pe_sha = _write_npy_f32(pe_file, (1, 3, 512))
+
+    # 1) Parent directory junction / symlink rejected in BOTH loading and runner
+    linked_parent = tmp_path / "linked-parent"
+    created_real_parent_link = False
+    if sys.platform == "win32":
+        completed = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(linked_parent), str(real_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        created_real_parent_link = completed.returncode == 0 and linked_parent.exists()
+    else:
+        try:
+            linked_parent.symlink_to(real_dir, target_is_directory=True)
+            created_real_parent_link = True
+        except OSError:
+            created_real_parent_link = False
+
+    try:
+        assert created_real_parent_link, "test environment must create parent junction/symlink"
+        via_link = linked_parent / "prompts.npy"
+        with pytest.raises(ArtifactValidationError, match="symlink, junction, or reparse") as exc:
+            inference_loading._verify_prompt_embedding_file(via_link, pe_sha)  # noqa: SLF001
+        assert type(exc.value) is ArtifactValidationError
+        with pytest.raises(DetectorUnavailableError, match="symlink, junction, or reparse"):
+            ultralytics_runner._read_verified_prompt_embedding_npy(  # noqa: SLF001
+                via_link, expected_sha256=pe_sha, expected_prompt_count=3
+            )
+    finally:
+        if created_real_parent_link and linked_parent.exists():
+            if sys.platform == "win32":
+                linked_parent.rmdir()
+            else:
+                linked_parent.unlink()
+
+    # 2) Broken leaf symlink fails with ArtifactValidationError (NEVER ArtifactNotFoundError)
+    #    in loading and DetectorUnavailableError ("symlink, junction, or reparse") in runner.
+    missing_target = tmp_path / "does-not-exist.npy"
+    broken_link = tmp_path / "broken-leaf.npy"
+    try:
+        broken_link.symlink_to(missing_target)
+        created_broken_symlink = True
+    except OSError:
+        created_broken_symlink = False
+
+    if created_broken_symlink:
+        with pytest.raises(ArtifactValidationError, match="symlink, junction, or reparse") as exc:
+            inference_loading._verify_prompt_embedding_file(broken_link, pe_sha)  # noqa: SLF001
+        assert not isinstance(exc.value, ArtifactNotFoundError)
+        with pytest.raises(DetectorUnavailableError, match="symlink, junction, or reparse"):
+            ultralytics_runner._read_verified_prompt_embedding_npy(  # noqa: SLF001
+                broken_link, expected_sha256=pe_sha, expected_prompt_count=3
+            )
+    else:
+        # Fallback if OS privilege blocks file symlinks: simulate broken leaf link via lstat.
+        orig_is_symlink = Path.is_symlink
+        orig_lstat = Path.lstat
+
+        def _fake_is_symlink(self: Path) -> bool:
+            if self == broken_link:
+                return True
+            return orig_is_symlink(self)
+
+        def _fake_lstat(self: Path) -> Any:
+            if self == broken_link:
+                return SimpleNamespace(st_file_attributes=0)
+            return orig_lstat(self)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "is_symlink", _fake_is_symlink)
+            mp.setattr(Path, "lstat", _fake_lstat)
+            with pytest.raises(
+                ArtifactValidationError, match="symlink, junction, or reparse"
+            ) as exc:
+                inference_loading._verify_prompt_embedding_file(broken_link, pe_sha)  # noqa: SLF001
+            assert not isinstance(exc.value, ArtifactNotFoundError)
+            with pytest.raises(DetectorUnavailableError, match="symlink, junction, or reparse"):
+                ultralytics_runner._read_verified_prompt_embedding_npy(  # noqa: SLF001
+                    broken_link, expected_sha256=pe_sha, expected_prompt_count=3
+                )
+
+    # 3) Bounded read (max + 1) without unbounded read_bytes() or stat()-only trust
+    oversized = real_dir / "oversized.npy"
+    oversized.write_bytes(b"\x00" * (max_bytes + 64))
+    oversized_sha = hashlib.sha256(oversized.read_bytes()).hexdigest()
+
+    read_limits: list[int | None] = []
+    orig_open = Path.open
+
+    class _TrackingReader:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def read(self, size: int = -1) -> bytes:
+            read_limits.append(size)
+            return self._inner.read(size)
+
+        def __enter__(self) -> _TrackingReader:
+            return self
+
+        def __exit__(self, *args: Any) -> Any:
+            return self._inner.__exit__(*args)
+
+    def _tracking_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        fh = orig_open(self, *args, **kwargs)
+        if self.name in {"oversized.npy", "prompts.npy"}:
+            return _TrackingReader(fh)
+        return fh
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "open", _tracking_open)
+        mp.setattr(
+            Path,
+            "read_bytes",
+            lambda _self: (_ for _ in ()).throw(AssertionError("unbounded read_bytes forbidden")),
+        )
+        with pytest.raises(ArtifactValidationError, match="1 MiB"):
+            inference_loading._verify_prompt_embedding_file(oversized, oversized_sha)  # noqa: SLF001
+        with pytest.raises(DetectorUnavailableError, match="1 MiB"):
+            ultralytics_runner._read_verified_prompt_embedding_npy(  # noqa: SLF001
+                oversized, expected_sha256=oversized_sha, expected_prompt_count=3
+            )
+    assert read_limits == [max_bytes + 1, max_bytes + 1]
+
+    # 4) Constant-time hmac.compare_digest used in BOTH loading and runner
+    compare_calls: list[tuple[str, str]] = []
+    orig_compare = hmac.compare_digest
+
+    def _spy_compare(a: Any, b: Any) -> bool:
+        compare_calls.append((str(a), str(b)))
+        return orig_compare(a, b)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(hmac, "compare_digest", _spy_compare)
+        inference_loading._verify_prompt_embedding_file(pe_file, pe_sha)  # noqa: SLF001
+        values, shape = ultralytics_runner._read_verified_prompt_embedding_npy(  # noqa: SLF001
+            pe_file, expected_sha256=pe_sha, expected_prompt_count=3
+        )
+    assert shape == (1, 3, 512)
+    assert len(values) == 3 * 512
+    assert compare_calls == [(pe_sha, pe_sha), (pe_sha, pe_sha)]

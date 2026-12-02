@@ -2,7 +2,12 @@ import asyncio
 from enum import StrEnum
 
 from smartsite_ai.core.canonical_hash import compute_canonical_payload_hash
-from smartsite_ai.domain.configuration_bundle import PPE_ITEMS, CameraConfigurationBundle, PpeItem
+from smartsite_ai.domain.configuration_bundle import PPE_ITEMS, CameraConfigurationBundle
+from smartsite_ai.domain.mask_policy_configuration_bundle import (
+    MASK_POLICY_PPE_ITEMS,
+    MaskCameraPolicyConfigurationBundle,
+    MaskPolicyPpeItem,
+)
 from smartsite_ai.domain.policy_configuration_bundle import CameraPolicyConfigurationBundle
 from smartsite_ai.domain.regions import (
     CameraRegionConfiguration,
@@ -19,7 +24,11 @@ class RegionConfigurationConflict(ValueError):
     """Raised when one camera/version pair is associated with different content."""
 
 
-CameraBundle = CameraConfigurationBundle | CameraPolicyConfigurationBundle
+CameraBundle = (
+    CameraConfigurationBundle
+    | CameraPolicyConfigurationBundle
+    | MaskCameraPolicyConfigurationBundle
+)
 
 
 class RegionConfigurationStore:
@@ -27,16 +36,21 @@ class RegionConfigurationStore:
         self,
         *,
         allow_policy_v2: bool = False,
-        supported_ppe_items: frozenset[PpeItem] | None = None,
+        allow_policy_v21: bool = False,
+        supported_ppe_items: frozenset[MaskPolicyPpeItem] | None = None,
     ) -> None:
         if not isinstance(allow_policy_v2, bool):
             raise ValueError("Policy v2 support must be an explicit boolean")
+        if not isinstance(allow_policy_v21, bool):
+            raise ValueError("Policy v2.1 support must be an explicit boolean")
+        allowed_vocabulary = MASK_POLICY_PPE_ITEMS if allow_policy_v21 else PPE_ITEMS
         if supported_ppe_items is not None and (
             not isinstance(supported_ppe_items, frozenset)
-            or not supported_ppe_items.issubset(PPE_ITEMS)
+            or not supported_ppe_items.issubset(allowed_vocabulary)
         ):
             raise ValueError("Supported PPE items must be a canonical immutable set")
         self._allow_policy_v2 = allow_policy_v2
+        self._allow_policy_v21 = allow_policy_v21
         self._supported_ppe_items = supported_ppe_items
         self._lock = asyncio.Lock()
         self._snapshots: dict[str, tuple[CameraRegionConfiguration, str, CameraBundle | None]] = {}
@@ -71,10 +85,17 @@ class RegionConfigurationStore:
             )
 
     async def apply_bundle(self, bundle: CameraBundle) -> RegionConfigurationApplyOutcome:
+        if isinstance(bundle, MaskCameraPolicyConfigurationBundle) and not self._allow_policy_v21:
+            raise RegionConfigurationConflict(
+                "Policy bundle v2.1 requires explicit consumer support"
+            )
         if isinstance(bundle, CameraPolicyConfigurationBundle) and not self._allow_policy_v2:
             raise RegionConfigurationConflict("Policy bundle v2 requires explicit consumer support")
+        is_policy_bundle = isinstance(
+            bundle, (CameraPolicyConfigurationBundle, MaskCameraPolicyConfigurationBundle)
+        )
         if self._supported_ppe_items is not None:
-            if isinstance(bundle, CameraPolicyConfigurationBundle):
+            if is_policy_bundle:
                 policies = (
                     bundle.camera_ppe_policy,
                     *(region.ppe_policy for region in bundle.regions),
@@ -98,9 +119,13 @@ class RegionConfigurationStore:
             current = self._snapshots.get(bundle.camera_external_id)
             if current is not None:
                 old_projection, old_hash, old_bundle = current
-                if isinstance(old_bundle, CameraPolicyConfigurationBundle) and not isinstance(
-                    bundle, CameraPolicyConfigurationBundle
+                if isinstance(old_bundle, MaskCameraPolicyConfigurationBundle) and not isinstance(
+                    bundle, MaskCameraPolicyConfigurationBundle
                 ):
+                    raise RegionConfigurationConflict(
+                        "Legacy bundle cannot replace v2.1 Mask policy"
+                    )
+                if isinstance(old_bundle, CameraPolicyConfigurationBundle) and not is_policy_bundle:
                     raise RegionConfigurationConflict("Legacy bundle cannot replace v2 policy")
                 if old_bundle is not None and old_bundle.camera_id != bundle.camera_id:
                     raise RegionConfigurationConflict("Bundle camera identity changed")

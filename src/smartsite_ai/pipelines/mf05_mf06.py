@@ -5,6 +5,7 @@ from uuid import UUID
 
 from smartsite_ai.core.region_configuration_store import CameraBundle
 from smartsite_ai.domain.configuration_bundle import CameraConfigurationBundle
+from smartsite_ai.domain.mask_policy_configuration_bundle import MaskCameraPolicyConfigurationBundle
 from smartsite_ai.domain.observations import (
     FrameDimensions,
     PersonObservation,
@@ -33,6 +34,7 @@ class Mf05Mf06Pipeline:
         ppe_region_id: str,
         schema_version: Literal["1.0.0", "1.1.0"] = "1.0.0",
         tracked_v17: bool = False,
+        tracked_wire_version: Literal["1.7.0", "1.8.0"] = "1.7.0",
     ) -> None:
         if not ppe_region_id:
             raise ValueError("ppe_region_id must not be empty")
@@ -40,15 +42,28 @@ class Mf05Mf06Pipeline:
             raise ValueError("unsupported observation schema version")
         if schema_version == "1.0.0" and ppe.minimum_schema_version == "1.1.0":
             raise ValueError("expanded PPE requires a configured v1.1.0 consumer")
+        if tracked_wire_version not in ("1.7.0", "1.8.0"):
+            raise ValueError("unsupported tracked observation wire version")
+        if tracked_wire_version == "1.8.0" and (not tracked_v17 or not ppe.allows_mask):
+            raise ValueError("Tracked v1.8 requires tracked mode and opt-in Mask PPE support")
         self._tracker = tracker
         self._ppe = ppe
         self._zones = zones
         self._ppe_region_id = ppe_region_id.casefold()
         self._schema_version = schema_version
         self._tracked_v17 = tracked_v17
+        self._tracked_wire_version: Literal["1.7.0", "1.8.0"] = tracked_wire_version
         self._tracked_scope: (
             tuple[str, str, UUID, int, str, int, int, int, str, str, str] | None
         ) = None
+
+    @property
+    def tracked_wire_version(self) -> Literal["1.7.0", "1.8.0"]:
+        return self._tracked_wire_version
+
+    @property
+    def allows_mask(self) -> bool:
+        return self._tracked_wire_version == "1.8.0" and self._ppe.allows_mask
 
     @property
     def zone_anchor(self) -> Literal["BOTTOM_CENTER", "BOX_CENTER"]:
@@ -124,8 +139,21 @@ class Mf05Mf06Pipeline:
         not a safety/Zone EXIT claim or a serializable empty legacy event. Failed
         capture/inference has no batch here and must not be converted to emptiness.
         """
-        if self._tracked_v17 != isinstance(region_configuration, CameraPolicyConfigurationBundle):
+        is_policy_bundle = isinstance(
+            region_configuration,
+            (CameraPolicyConfigurationBundle, MaskCameraPolicyConfigurationBundle),
+        )
+        if self._tracked_v17 != is_policy_bundle:
             raise ValueError("Tracked v1.7 PPE requires a v2 camera policy bundle")
+        if self._tracked_v17:
+            if self._tracked_wire_version == "1.8.0" and not isinstance(
+                region_configuration, MaskCameraPolicyConfigurationBundle
+            ):
+                raise ValueError("Tracked v1.8 PPE requires a v2.1 Mask policy bundle")
+            if self._tracked_wire_version == "1.7.0" and not isinstance(
+                region_configuration, CameraPolicyConfigurationBundle
+            ):
+                raise ValueError("Tracked v1.7 PPE requires a v2.0 camera policy bundle")
         if batch.camera_external_id != region_configuration.camera_external_id:
             raise ValueError(
                 "camera region configuration does not match the detection batch camera"
@@ -139,7 +167,12 @@ class Mf05Mf06Pipeline:
             None,
         )
         is_bundle = isinstance(
-            region_configuration, (CameraConfigurationBundle, CameraPolicyConfigurationBundle)
+            region_configuration,
+            (
+                CameraConfigurationBundle,
+                CameraPolicyConfigurationBundle,
+                MaskCameraPolicyConfigurationBundle,
+            ),
         )
         if ppe_region is None and not is_bundle:
             raise ValueError(
@@ -180,7 +213,7 @@ class Mf05Mf06Pipeline:
             )
             for person in tracked_frame.persons
         )
-        if isinstance(region_configuration, CameraPolicyConfigurationBundle):
+        if is_policy_bundle:
             observations_by_region = []
             for region in region_configuration.regions:
                 required = region_configuration.resolve_ppe_policy((region.region_id,)).required_ppe
@@ -192,7 +225,11 @@ class Mf05Mf06Pipeline:
                     )
                     if self._tracked_v17:
                         observations_by_region.extend(
-                            self._ppe.process_regional_presence(tracked_frame, region)
+                            self._ppe.process_regional_presence(
+                                tracked_frame,
+                                region,
+                                include_mask=self._tracked_wire_version != "1.8.0",
+                            )
                         )
             if self._tracked_v17:
                 observations_by_region.extend(
@@ -245,6 +282,7 @@ class Mf05Mf06Pipeline:
             retired_segments=tracked_frame.retired_segments,
             requires_tracked_wire=self._tracked_v17,
             camera_configuration_version=region_configuration.configuration_version,
+            tracked_wire_version=self._tracked_wire_version if self._tracked_v17 else "1.7.0",
         )
 
     def occupied_zone_track_regions(

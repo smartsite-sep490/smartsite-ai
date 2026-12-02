@@ -1,5 +1,43 @@
 # SmartSite AI
 
+## Staged additional PPE support
+
+The optional `nov26-12` supplement adds Gloves, Boots and Goggles detections while
+retaining core Person, Hardhat and Safety Vest detections. It is disabled by
+default. In an existing camera-runtime manifest, the opt-in fields are:
+
+```json
+{
+  "observationSchemaVersion": "1.1.0",
+  "supplementModelSpec": "/absolute/private/nov26-artifact-spec.json",
+  "supplementModelProfile": "nov26-12",
+  "supplementEmitNegatives": false
+}
+```
+
+This is a fragment, not a complete manifest. The artifact spec must identify an
+existing local model, checksum, license, source and exact `nov26-12` class map;
+the loader also verifies the provider taxonomy. No implicit model download is
+performed. Both supplement fields must be supplied together. Do not combine
+this supplement with `experimentalModelProfile`.
+
+Keep `supplementEmitNegatives` false for the current unqualified supplemental
+artifact: visible objects alone do not establish missing PPE. In this mode only
+core hat/vest families are advertised for policy enforcement. Explicit negative
+detections require separate qualification before enabling that option; absence
+or an unobservable body part must never become `MISSING`. Supplemental processing
+retains tracked-event `1.7.0` and policy-bundle `2.0.0` compatibility for a camera
+shared with MF06. Benchmark the extra inference cost before rollout.
+
+Mask producer support is a separate staged opt-in (`trackedV17.wireVersion`
+`1.8.0`, `unified-ppe-15`, policy bundle `2.1.0`). The Backend currently issues
+`2.0.0` policies and its MF06 readers do not yet admit that new pair. Do not
+switch a shared PPE/Zone camera to `1.8.0`; the new producer is not an operational
+Mask release. The Nov26 supplement contains no Mask, Harness or Hook classes.
+Harness and Hook object evidence must never imply correct wearing, safe anchorage
+or missing-PPE findings. Filtering unsupported families from the immutable v1
+preview retains `UNKNOWN` rather than falsely displaying `COMPLIANT`.
+
 SmartSite AI is the independent computer-vision and AI service for the SmartSite construction-site management platform.
 
 The service is responsible for camera ingestion, visual detection, tracking, PPE monitoring, restricted-zone monitoring, identity experiments, evidence generation, and supplementary OpenAI analysis. It does **not** own construction-site business authorization.

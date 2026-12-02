@@ -17,6 +17,7 @@ from smartsite_ai.domain.configuration_ack import (
     CameraConfigurationAcknowledgementReceipt,
 )
 from smartsite_ai.domain.configuration_bundle import CameraConfigurationBundle
+from smartsite_ai.domain.mask_policy_configuration_bundle import MaskCameraPolicyConfigurationBundle
 from smartsite_ai.domain.policy_configuration_bundle import CameraPolicyConfigurationBundle
 from smartsite_ai.domain.regions import (
     MAX_CAMERA_REGION_PAYLOAD_BYTES,
@@ -80,7 +81,11 @@ class ConfigurationSnapshotResult:
 
 @dataclass(frozen=True, slots=True)
 class ConfigurationBundleResult:
-    bundle: CameraConfigurationBundle | CameraPolicyConfigurationBundle
+    bundle: (
+        CameraConfigurationBundle
+        | CameraPolicyConfigurationBundle
+        | MaskCameraPolicyConfigurationBundle
+    )
     etag: str
     kind: Literal["bundle"] = "bundle"
 
@@ -162,6 +167,7 @@ class BackendConfigurationClient:
         max_retries: int = DEFAULT_MAX_RETRIES,
         backoff_factor: float = DEFAULT_BACKOFF_FACTOR,
         policy_v2: bool = False,
+        policy_v21: bool = False,
     ) -> None:
         if not base_url or not str(base_url).strip():
             raise ValueError("BackendConfigurationClient requires a non-empty base_url")
@@ -204,7 +210,12 @@ class BackendConfigurationClient:
         self._origin = f"{parsed.scheme}://{parsed.netloc}"
         if not isinstance(policy_v2, bool):
             raise TypeError("policy_v2 must be a boolean")
+        if not isinstance(policy_v21, bool):
+            raise TypeError("policy_v21 must be a boolean")
+        if policy_v21 and not policy_v2:
+            raise ValueError("policy_v21 requires explicit policy_v2 support")
         self._policy_v2 = policy_v2
+        self._policy_v21 = policy_v21
         self._timeout = timeout if timeout is not None else DEFAULT_TIMEOUT
         self._transport = transport
         self._sleep = sleep_func if sleep_func is not None else asyncio.sleep
@@ -311,7 +322,17 @@ class BackendConfigurationClient:
         expected_camera_external_id: str,
         etag: str | None = None,
     ) -> ConfigurationBundleFetchResult:
-        decoder = CameraPolicyConfigurationBundle if self._policy_v2 else CameraConfigurationBundle
+        decoder: (
+            type[CameraConfigurationBundle]
+            | type[CameraPolicyConfigurationBundle]
+            | type[MaskCameraPolicyConfigurationBundle]
+        ) = (
+            MaskCameraPolicyConfigurationBundle
+            if self._policy_v21
+            else CameraPolicyConfigurationBundle
+            if self._policy_v2
+            else CameraConfigurationBundle
+        )
 
         def parse_bundle(
             payload: bytes,

@@ -31,8 +31,10 @@ from smartsite_ai.inference.artifacts import (
 from smartsite_ai.inference.ppe_profiles import (
     LEGACY_PPE_5_PROFILE,
     NATIVE_PPE_10_PROFILE,
+    NOV26_12_CLASS_MAP,
     UNIFIED_PPE_15_PROFILE,
     ExperimentalPpeProfile,
+    SupplementalPpeProfile,
 )
 from smartsite_ai.inference.yolo import RawYoloDetection, Yolo11Detector
 from smartsite_ai.ingestion.envelope import FrameEnvelope
@@ -83,6 +85,9 @@ _CANONICAL_PPE_JSON_CLASS_MAP = {
 }
 _CANONICAL_COCO_80_JSON_CLASS_MAP = {
     str(class_id): class_name for class_id, class_name in CANONICAL_COCO_80_CLASS_MAP
+}
+_NOV26_12_JSON_CLASS_MAP = {
+    str(class_id): class_name for class_id, class_name in NOV26_12_CLASS_MAP
 }
 _MAX_SPEC_BYTES = 256 * 1024
 _NO_NUL_PATTERN = r"^[^\x00]+$"
@@ -185,6 +190,10 @@ class _ArtifactSpecDocument(_StrictFrozenModel):
         if context.get("taxonomy") == "coco-80-person":
             if value != _CANONICAL_COCO_80_JSON_CLASS_MAP:
                 raise ValueError("classMap must match the exact canonical COCO 80 taxonomy")
+            return value
+        if context.get("taxonomy") == "nov26-12":
+            if value != _NOV26_12_JSON_CLASS_MAP:
+                raise ValueError("classMap must match the exact nov26-12 taxonomy")
             return value
         profile = context.get("experimental_profile")
         if profile is None:
@@ -303,6 +312,16 @@ def load_person_artifact_spec(path: Path) -> ModelArtifactSpec:
     return _load_validated_spec(path, context={"taxonomy": "coco-80-person"})
 
 
+def load_supplemental_artifact_spec(
+    path: Path, *, profile: SupplementalPpeProfile = "nov26-12"
+) -> ModelArtifactSpec:
+    """Read a strict opt-in supplemental PPE artifact specification."""
+
+    if profile != "nov26-12":
+        raise ArtifactValidationError("unsupported supplemental PPE profile")
+    return _load_validated_spec(path, context={"taxonomy": "nov26-12"})
+
+
 def load_yolo11_detector(
     path: Path,
     *,
@@ -327,6 +346,22 @@ def load_yolo11_person_detector(
     """Verify and load an opted-in canonical COCO 80 YOLO11 person detector."""
 
     spec = load_person_artifact_spec(path)
+    return load_detector_artifact(
+        spec,
+        runner_factory=runner_factory,
+        require_yolo11_metadata=True,
+    )
+
+
+def load_yolo11_supplemental_detector(
+    path: Path,
+    *,
+    runner_factory: RunnerFactory,
+    profile: SupplementalPpeProfile = "nov26-12",
+) -> LoadedDetectorStack:
+    """Verify and load an opted-in YOLO11 supplemental PPE detector."""
+
+    spec = load_supplemental_artifact_spec(path, profile=profile)
     return load_detector_artifact(
         spec,
         runner_factory=runner_factory,

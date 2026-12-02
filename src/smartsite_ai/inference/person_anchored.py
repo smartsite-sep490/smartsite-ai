@@ -2,9 +2,14 @@
 
 import hashlib
 import json
+from typing import ClassVar
 
-from smartsite_ai.inference.models import DetectionBatch
-from smartsite_ai.inference.ppe_profiles import LEGACY_PPE_5_PROFILE, UNIFIED_PPE_15_PROFILE
+from smartsite_ai.inference.models import DetectionBatch, NormalizedDetection
+from smartsite_ai.inference.ppe_profiles import (
+    LEGACY_PPE_5_PROFILE,
+    NOV26_12_CLASS_MAP,
+    UNIFIED_PPE_15_PROFILE,
+)
 from smartsite_ai.inference.protocol import DetectorProtocol
 from smartsite_ai.ingestion.envelope import FrameEnvelope
 
@@ -110,4 +115,79 @@ class SupplementalPpeDetector:
         )
 
 
-__all__ = ["PersonAnchoredPpeDetector", "SupplementalPpeDetector"]
+class Nov26SupplementDetector:
+    """Adapt validated nov26 12-class output to canonical non-core Gloves/Boots/Goggles.
+
+    Core Person/hat/vest classes and forklift are validated against ``NOV26_12_CLASS_MAP``
+    and dropped so core evidence is never overridden. Explicit negative classes
+    (``no_gloves``, ``no_boots``, ``no_goggle``) are emitted only when ``emit_negatives``
+    is explicitly opted in; ``Mask``, ``fullbody-Harness``, and ``Lanyard-Hook`` are never
+    claimed or emitted by this 12-class taxonomy.
+    """
+
+    _POSITIVE_TO_CANONICAL: ClassVar[dict[tuple[int, str], tuple[int, str]]] = {
+        (1, "gloves"): (5, "Gloves"),
+        (3, "boots"): (7, "Boots"),
+        (4, "goggles"): (9, "Goggles"),
+    }
+    _NEGATIVE_TO_CANONICAL: ClassVar[dict[tuple[int, str], tuple[int, str]]] = {
+        (7, "no_goggle"): (10, "NO-Goggles"),
+        (8, "no_gloves"): (6, "NO-Gloves"),
+        (9, "no_boots"): (8, "NO-Boots"),
+    }
+
+    def __init__(self, detector: DetectorProtocol, *, emit_negatives: bool = False) -> None:
+        if type(emit_negatives) is not bool:
+            raise ValueError("emit_negatives must be an explicit boolean")
+        self._detector = detector
+        self._emit_negatives = emit_negatives
+
+    @property
+    def emits_negatives(self) -> bool:
+        return self._emit_negatives
+
+    async def detect(self, frame: FrameEnvelope) -> DetectionBatch:
+        raw = await self._detector.detect(frame)
+        PersonAnchoredPpeDetector._require_frame(raw, frame)
+        expected = dict(NOV26_12_CLASS_MAP)
+        mapped_detections: list[NormalizedDetection] = []
+        for detection in raw.detections:
+            if expected.get(detection.class_id) != detection.class_name:
+                raise ValueError("Supplemental class mapping must match nov26-12")
+            key = (detection.class_id, detection.class_name)
+            mapped = self._POSITIVE_TO_CANONICAL.get(key)
+            if mapped is None and self._emit_negatives:
+                mapped = self._NEGATIVE_TO_CANONICAL.get(key)
+            if mapped is None:
+                continue
+            canonical_id, canonical_name = mapped
+            mapped_detections.append(
+                NormalizedDetection(
+                    class_id=canonical_id,
+                    class_name=canonical_name,
+                    confidence=detection.confidence,
+                    bounding_box=detection.bounding_box,
+                )
+            )
+        provenance = {
+            "adapter": "nov26-supplement-gbg-v1",
+            "emitNegatives": self._emit_negatives,
+            "source": [raw.model_artifact_id, raw.model_version, raw.model_sha256],
+        }
+        digest = hashlib.sha256(
+            json.dumps(provenance, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        return DetectionBatch.from_frame(
+            frame,
+            model_artifact_id="nov26-supplement",
+            model_version="v1",
+            model_sha256=digest,
+            detections=tuple(mapped_detections),
+        )
+
+
+__all__ = [
+    "Nov26SupplementDetector",
+    "PersonAnchoredPpeDetector",
+    "SupplementalPpeDetector",
+]

@@ -321,6 +321,7 @@ def build_operator_app(
             "SMARTSITE_AI_BACKEND_SERVICE_TOKEN",
             "SMARTSITE_AI_BACKEND_INGESTION_URL",
             "SMARTSITE_AI_REALTIME_DEVICE",
+            "SMARTSITE_AI_TRACKED_FRAME_REQUEST_PROGRESS",
         }
     }
     command = (
@@ -704,6 +705,7 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
             "SMARTSITE_AI_BACKEND_SERVICE_TOKEN",
             "SMARTSITE_AI_PREVIEW_SERVICE_TOKEN",
             "SMARTSITE_AI_REALTIME_DEVICE",
+            "SMARTSITE_AI_TRACKED_FRAME_REQUEST_PROGRESS",
             "SMARTSITE_AI_HOST",
         )
         prior = {name: os.environ.get(name) for name in keys}

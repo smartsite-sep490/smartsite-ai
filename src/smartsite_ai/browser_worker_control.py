@@ -492,7 +492,11 @@ class BrowserWorkerHostManager:
         child_env["SMARTSITE_AI_BACKEND_SERVICE_TOKEN"] = backend_token.get_secret_value()
         child_env["SMARTSITE_AI_PREVIEW_SERVICE_TOKEN"] = self._preview_token.get_secret_value()
         child_env["SMARTSITE_AI_HOST"] = "127.0.0.1"
-        for optional in ("SMARTSITE_AI_REALTIME_DEVICE", "EVIDENCE_LOCAL_ROOT"):
+        for optional in (
+            "SMARTSITE_AI_REALTIME_DEVICE",
+            "SMARTSITE_AI_TRACKED_FRAME_REQUEST_PROGRESS",
+            "EVIDENCE_LOCAL_ROOT",
+        ):
             if optional in environ:
                 child_env[optional] = environ[optional]
         self._child_env = child_env

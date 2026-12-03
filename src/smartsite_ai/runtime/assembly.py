@@ -259,11 +259,14 @@ def assemble_sessions(
     present_only_object_model_profile: PresentOnlyObjectProfile | None = None,
     observation_schema_version: Literal["1.0.0", "1.1.0"] = "1.0.0",
     preview_observers: dict[str, CameraPreviewObserver] | None = None,
+    request_tracked_frame_progress: bool = False,
 ) -> tuple[CameraSession, ...]:
     """Create isolated tracker, poller, outbox, and evidence state per camera."""
 
     if not 1 <= len(plans) <= 3:
         raise CameraRuntimeError("runtime requires 1 to 3 cameras")
+    if type(request_tracked_frame_progress) is not bool:
+        raise CameraRuntimeError("request_tracked_frame_progress must be a boolean")
     if preview_observers is not None and (
         not isinstance(preview_observers, dict) or preview_observers
     ):
@@ -381,7 +384,12 @@ def assemble_sessions(
             )
             plan.poller.enable_generation_ack(source)
         outbox = SqliteEventOutbox(
-            camera.outbox, tracked_initial_result_delay=timedelta(milliseconds=100)
+            camera.outbox,
+            tracked_initial_result_delay=(
+                timedelta(0)
+                if tracked_capture is not None and request_tracked_frame_progress
+                else timedelta(milliseconds=100)
+            ),
         )
         delivery_backend = backend_client_factory()
         preview_queue = PreviewFrameQueue() if preview_observers is not None else None
@@ -435,6 +443,9 @@ def assemble_sessions(
                 )
                 if camera.entry.private_evidence_upload and camera.evidence_dir is not None
                 else None,
+                request_tracked_frame_progress=(
+                    tracked_capture is not None and request_tracked_frame_progress
+                ),
             ),
             tracked_capture=tracked_capture,
             analysis_observer=analysis.offer if analysis is not None else None,

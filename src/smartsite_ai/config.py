@@ -22,6 +22,9 @@ class Settings(BaseSettings):
 
     backend_ingestion_url: str | None = None
     backend_service_token: SecretStr | None = None
+    # Opt-in request-bound admission progress POST after raw receipts and before GET result.
+    # Keep disabled by default until Backend deploys the matching /process endpoint.
+    tracked_frame_request_progress: bool = False
     identity_service_token: SecretStr | None = None
     preview_service_token: SecretStr | None = None
     # Explicit opt-in only. The public InsightFace model pack is restricted to

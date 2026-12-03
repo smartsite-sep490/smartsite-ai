@@ -749,9 +749,16 @@ class SqliteEventOutbox:
         return True
 
     async def reconcile_tracked_frames(
-        self, client: BackendClient, credential: WorkerGenerationCredential, *, limit: int
+        self,
+        client: BackendClient,
+        credential: WorkerGenerationCredential,
+        *,
+        limit: int,
+        request_progress: bool = False,
     ) -> int:
         """Recheck a bounded batch with the original source credentials after restart."""
+        if type(request_progress) is not bool:
+            raise ValueError("request_progress must be a boolean")
         now = _require_aware_utc(self._clock())
         credential.ensure_current(now)
         if type(limit) is not int or limit < 1:
@@ -781,6 +788,8 @@ class SqliteEventOutbox:
             async with self._lock:
                 if not self._reserve_tracked_poll_slot(source, now_ts):
                     break
+            if request_progress:
+                await client.request_tracked_frame_progress(credential, row["frame_id"])
             result = await client.read_tracked_frame_result(
                 credential,
                 row["frame_id"],
@@ -1304,11 +1313,14 @@ class OutboxDispatcher:
         tracked_batch_limit: int | None = None,
         tracked_evidence_upload: Callable[[WorkerGenerationCredential, bytes], Awaitable[None]]
         | None = None,
+        request_tracked_frame_progress: bool = False,
     ) -> None:
         if retry_base <= timedelta(0):
             raise ValueError("dispatcher retry_base must be positive")
         if retry_max < retry_base:
             raise ValueError("dispatcher retry_max must be at least retry_base")
+        if type(request_tracked_frame_progress) is not bool:
+            raise ValueError("request_tracked_frame_progress must be a boolean")
         if tracked_batch_limit is not None:
             if type(tracked_batch_limit) is not int or tracked_batch_limit < 1:
                 raise ValueError("tracked batch limit must be a positive integer")
@@ -1321,6 +1333,7 @@ class OutboxDispatcher:
         self._retry_max = retry_max
         self._generation_credential = generation_credential
         self._tracked_evidence_upload = tracked_evidence_upload
+        self._request_tracked_frame_progress = request_tracked_frame_progress
         self._tracked_backoff_until: float | None = None
 
     async def drain_tracked_once(self, *, limit: int) -> int:
@@ -1356,10 +1369,20 @@ class OutboxDispatcher:
             self._tracked_backoff_until = None
         try:
             # Resolve previously stored frames even if a later raw send fails.
-            await self._outbox.reconcile_tracked_frames(self._backend, credential, limit=limit)
+            await self._outbox.reconcile_tracked_frames(
+                self._backend,
+                credential,
+                limit=limit,
+                request_progress=self._request_tracked_frame_progress,
+            )
             if await self.drain_tracked_once(limit=limit):
                 # A ready seal can unblock the next frame without another delivery tick.
-                await self._outbox.reconcile_tracked_frames(self._backend, credential, limit=limit)
+                await self._outbox.reconcile_tracked_frames(
+                    self._backend,
+                    credential,
+                    limit=limit,
+                    request_progress=self._request_tracked_frame_progress,
+                )
         except httpx.HTTPStatusError as error:
             status = error.response.status_code
             if status == 429:

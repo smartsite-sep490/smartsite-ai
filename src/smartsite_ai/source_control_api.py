@@ -290,6 +290,46 @@ def source_control_router(
             except Exception:
                 return error(503, "SOURCE_RECONCILIATION_REQUIRED")
 
+        @router.post(
+            "/v1/source-control/{site_id}/{camera_id}/reconcile-failed-start",
+            include_in_schema=False,
+        )
+        async def reconcile_failed_start(
+            request: Request, site_id: str, camera_id: str
+        ) -> JSONResponse:
+            denied = authorize(request, site_id, camera_id)
+            if denied is not None:
+                return denied
+            try:
+                body = await activation_body(request)
+                if (
+                    set(body) != {"failedGenerationId", "expectedRevision"}
+                    or not isinstance(body["failedGenerationId"], str)
+                    or type(body["expectedRevision"]) is not int
+                    or not 0 <= body["expectedRevision"] < 2**53
+                ):
+                    return error(400, "INVALID_SOURCE_COMMAND")
+                failed_generation_id = str(UUID(body["failedGenerationId"]))
+                expected_revision = body["expectedRevision"]
+            except (ValueError, TypeError, KeyError):
+                return error(400, "INVALID_SOURCE_COMMAND")
+            except TimeoutError:
+                return error(408, "SOURCE_BODY_TIMEOUT")
+            try:
+                async with lock, asyncio.timeout(20):
+                    result = await activator.reconcile_failed_start(
+                        (site_id, camera_id),
+                        failed_generation_id=failed_generation_id,
+                        expected_revision=expected_revision,
+                    )
+                return JSONResponse({"schemaVersion": "1.0.0", **result}, headers=headers)
+            except SourceActivationError:
+                return error(409, "SOURCE_RECONCILIATION_REQUIRED")
+            except TimeoutError:
+                return error(504, "SOURCE_ACTIVATION_TIMEOUT")
+            except Exception:
+                return error(503, "SOURCE_RECONCILIATION_REQUIRED")
+
         @router.post("/v1/source-control/{site_id}/{camera_id}/prepare", include_in_schema=False)
         async def prepare_source(request: Request, site_id: str, camera_id: str) -> JSONResponse:
             denied = authorize(request, site_id, camera_id)

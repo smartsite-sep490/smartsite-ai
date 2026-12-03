@@ -226,13 +226,49 @@ class SourceProcessDriver:
                     tmp.unlink(missing_ok=True)
             raise
 
-    async def generation_id(self, scope: Scope) -> str | None:
-        if not self.supports(scope):
-            raise SourceActivationError()
-        if self._reconciliation_required:
+    def supports_failed_start_reconciliation(self, scope: Scope) -> bool:
+        return (
+            self.supports(scope)
+            and self.capture_lease_directory is not None
+            and self.capture_lease_resource_id is not None
+        )
+
+    async def reconcile_failed_start(self, scope: Scope, failed_generation_id: str) -> None:
+        if not self.supports_failed_start_reconciliation(scope) or self._reconciliation_required:
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
-        if self._owned_generation is not None:
-            return str(self._owned_generation["workerGenerationId"])
+        try:
+            expected = str(UUID(failed_generation_id))
+        except (ValueError, TypeError, AttributeError):
+            raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED") from None
+        if self.process is not None:
+            if (
+                self.process.returncode is None
+                or self._owned_generation is None
+                or self._owned_generation.get("workerGenerationId") != expected
+            ):
+                raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+        elif self._current_source is not None or self._owned_generation is not None:
+            raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+        persisted = self._read_persisted_generation_id(allow_missing=False)
+        if persisted != expected:
+            raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+        assert (
+            self.capture_lease_directory is not None and self.capture_lease_resource_id is not None
+        )
+        lease = ConfigurationProcessLease(
+            self.capture_lease_directory, self.capture_lease_resource_id
+        )
+        try:
+            lease.acquire()
+        except (OSError, RuntimeError, ValueError):
+            raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED") from None
+        finally:
+            lease.release()
+        self.process = None
+        self._current_source = None
+        self._owned_generation = None
+
+    def _read_persisted_generation_id(self, *, allow_missing: bool) -> str | None:
         try:
             if os.path.lexists(self.generation_file) and (
                 is_link_like(self.generation_file) or self.generation_file.is_dir()
@@ -241,11 +277,7 @@ class SourceProcessDriver:
             with self.generation_file.open("rb") as handle:
                 raw = handle.read(_MAX_GENERATION_FILE_BYTES + 1)
         except FileNotFoundError:
-            if (
-                self.allow_unowned_start
-                and self.process is None
-                and not self.generation_file.is_symlink()
-            ):
+            if allow_missing and not self.generation_file.is_symlink():
                 return None
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED") from None
         except (OSError, DatasetIntegrityError):
@@ -264,6 +296,17 @@ class SourceProcessDriver:
         ):
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
         return data["workerGenerationId"]
+
+    async def generation_id(self, scope: Scope) -> str | None:
+        if not self.supports(scope):
+            raise SourceActivationError()
+        if self._reconciliation_required:
+            raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+        if self._owned_generation is not None:
+            return str(self._owned_generation["workerGenerationId"])
+        return self._read_persisted_generation_id(
+            allow_missing=self.allow_unowned_start and self.process is None
+        )
 
     async def stop(self, scope: Scope) -> None:
         if not self.supports(scope):

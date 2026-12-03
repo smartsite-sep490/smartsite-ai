@@ -408,7 +408,15 @@ def build_operator_app(
         expected_control = ("Bearer " + control_token.get_secret_value()).encode("ascii")
         control_prefix = f"/v1/source-control/{physical_site}/{physical_external}/"
         physical_post_ops = frozenset(
-            {"probe", "prepare", "commit", "resume-status", "prepare-resume", "commit-resume"}
+            {
+                "probe",
+                "prepare",
+                "commit",
+                "resume-status",
+                "prepare-resume",
+                "commit-resume",
+                "reconcile-failed-start",
+            }
         )
 
         @app.middleware("http")

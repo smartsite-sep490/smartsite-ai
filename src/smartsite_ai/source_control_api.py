@@ -290,6 +290,48 @@ def source_control_router(
             except Exception:
                 return error(503, "SOURCE_RECONCILIATION_REQUIRED")
 
+        @router.post(
+            "/v1/source-control/{site_id}/{camera_id}/reconcile-failed-start",
+            include_in_schema=False,
+        )
+        async def reconcile_failed_start(
+            request: Request, site_id: str, camera_id: str
+        ) -> JSONResponse:
+            denied = authorize(request, site_id, camera_id)
+            if denied is not None:
+                return denied
+            try:
+                body = await activation_body(request)
+                if (
+                    set(body) != {"failedGenerationId", "expectedRevision"}
+                    or not isinstance(body["failedGenerationId"], str)
+                    or type(body["expectedRevision"]) is not int
+                    or not 0 <= body["expectedRevision"] < 2**53
+                ):
+                    return error(400, "INVALID_SOURCE_COMMAND")
+                failed_generation_id = str(UUID(body["failedGenerationId"]))
+                if failed_generation_id != body["failedGenerationId"]:
+                    return error(400, "INVALID_SOURCE_COMMAND")
+                expected_revision = body["expectedRevision"]
+            except (ValueError, TypeError, KeyError):
+                return error(400, "INVALID_SOURCE_COMMAND")
+            except TimeoutError:
+                return error(408, "SOURCE_BODY_TIMEOUT")
+            try:
+                async with lock, asyncio.timeout(20):
+                    result = await activator.reconcile_failed_start(
+                        (site_id, camera_id),
+                        failed_generation_id=failed_generation_id,
+                        expected_revision=expected_revision,
+                    )
+                return JSONResponse({"schemaVersion": "1.0.0", **result}, headers=headers)
+            except SourceActivationError:
+                return error(409, "SOURCE_RECONCILIATION_REQUIRED")
+            except TimeoutError:
+                return error(504, "SOURCE_ACTIVATION_TIMEOUT")
+            except Exception:
+                return error(503, "SOURCE_RECONCILIATION_REQUIRED")
+
         @router.post("/v1/source-control/{site_id}/{camera_id}/prepare", include_in_schema=False)
         async def prepare_source(request: Request, site_id: str, camera_id: str) -> JSONResponse:
             denied = authorize(request, site_id, camera_id)
@@ -347,6 +389,15 @@ def source_control_router(
     return router
 
 
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON key")
+        result[key] = value
+    return result
+
+
 async def activation_body(request: Request) -> dict:
     if request.headers.get("content-type", "").split(";")[0] != "application/json":
         raise ValueError()
@@ -356,7 +407,7 @@ async def activation_body(request: Request) -> dict:
             raw.extend(chunk)
             if len(raw) > 12_000:
                 raise ValueError()
-    body = json.loads(raw)
+    body = json.loads(raw, object_pairs_hook=_unique_object)
     if not isinstance(body, dict):
         raise ValueError()
     return body

@@ -45,7 +45,15 @@ from smartsite_ai.tools.source_operator import (
 from smartsite_ai.training.dataset_integrity import is_link_like
 
 _HEADER = "x-smartsite-camera-id"
-_POST = {"probe", "prepare", "commit", "resume-status", "prepare-resume", "commit-resume"}
+_POST = {
+    "probe",
+    "prepare",
+    "commit",
+    "resume-status",
+    "prepare-resume",
+    "commit-resume",
+    "reconcile-failed-start",
+}
 _MEDIA = {"configuration-image", "video-stream", "preview/latest"}
 _LOWER_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
@@ -282,6 +290,15 @@ def _command(operation: str, raw: bytes, policy: SourcePolicy) -> None:
         policy.resolve(SourceDraft.model_validate_json(raw))
     elif operation == "prepare-resume":
         ResumePrepare.model_validate_json(raw)
+    elif operation == "reconcile-failed-start":
+        if (
+            set(value) != {"failedGenerationId", "expectedRevision"}
+            or not isinstance(value["failedGenerationId"], str)
+            or type(value["expectedRevision"]) is not int
+            or not 0 <= value["expectedRevision"] < 2**53
+            or str(UUID(value["failedGenerationId"])) != value["failedGenerationId"]
+        ):
+            raise ValueError()
     else:
         fields = {"commandId"}
         if operation == "prepare":

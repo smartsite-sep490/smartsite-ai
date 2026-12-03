@@ -51,6 +51,14 @@ class StoppedOwnerResumeDriver(Protocol):
     async def verify_unowned_capture_released(self, scope: Scope) -> None: ...
 
 
+@runtime_checkable
+class FailedStartReconciliationDriver(Protocol):
+    """Opt-in interface proving process exit, OS capture lease release, and exact generation."""
+
+    def supports_failed_start_reconciliation(self, scope: Scope) -> bool: ...
+    async def reconcile_failed_start(self, scope: Scope, failed_generation_id: str) -> None: ...
+
+
 class SourceRegistry:
     """One coordinator owns this encrypted file; no cross-process writer sharing."""
 
@@ -129,6 +137,100 @@ class SourceActivator:
             if k in row
         }
 
+    @staticmethod
+    def _failed_start_details(row: dict[str, object]) -> tuple[str, int]:
+        source = row.get("source")
+        revision = row.get("sourceRevision")
+        generation = row.get("generation")
+        if (
+            row.get("state") != "STARTING"
+            or row.get("sourceKind") != "LIVE"
+            or not isinstance(source, str)
+            or not source
+            or type(revision) is not int
+            or revision < 0
+            or not isinstance(generation, dict)
+        ):
+            raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+        raw_generation_id = generation.get("workerGenerationId")
+        raw_session_id = generation.get("streamSessionId")
+        if not isinstance(raw_generation_id, str) or not isinstance(raw_session_id, str):
+            raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+        try:
+            failed_generation_id = str(UUID(raw_generation_id))
+            failed_session_id = str(UUID(raw_session_id))
+        except ValueError:
+            raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED") from None
+        if failed_generation_id != raw_generation_id or failed_session_id != raw_session_id:
+            raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+        if row.get("operation") == "RESUME":
+            try:
+                manifest = ResumeManifest.model_validate(row["resumeManifest"])
+            except (KeyError, ValueError):
+                raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED") from None
+            if (
+                manifest.generationBinding.workerGenerationId != failed_generation_id
+                or manifest.generationBinding.streamSessionId != failed_session_id
+            ):
+                raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+            return failed_generation_id, revision
+        return failed_generation_id, revision + 1
+
+    async def _reconcile_failed_start_locked(
+        self,
+        scope: Scope,
+        row: dict[str, object],
+        *,
+        expected_generation_id: str | None = None,
+        expected_pre_revision: int | None = None,
+    ) -> dict[str, object]:
+        if not isinstance(
+            self.driver, FailedStartReconciliationDriver
+        ) or not self.driver.supports_failed_start_reconciliation(scope):
+            raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+        failed_generation_id, reconciled_revision = self._failed_start_details(row)
+        if expected_generation_id is not None and failed_generation_id != expected_generation_id:
+            raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+        if expected_pre_revision is not None and row.get("sourceRevision") != expected_pre_revision:
+            raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+        await self.driver.reconcile_failed_start(scope, failed_generation_id)
+        reconciled = dict(row)
+        reconciled.update(
+            state="STOPPED",
+            sourceRevision=reconciled_revision,
+            currentGenerationId=failed_generation_id,
+            reconciledFailedGenerationId=failed_generation_id,
+        )
+        self.registry.write(scope, reconciled)
+        return reconciled
+
+    async def reconcile_failed_start(
+        self, scope: Scope, *, failed_generation_id: str, expected_revision: int
+    ) -> dict[str, object]:
+        if (
+            not isinstance(failed_generation_id, str)
+            or type(expected_revision) is not int
+            or not 0 <= expected_revision < 2**53
+        ):
+            raise SourceActivationError()
+        try:
+            normalized_generation_id = str(UUID(failed_generation_id))
+        except ValueError:
+            raise SourceActivationError() from None
+        if normalized_generation_id != failed_generation_id:
+            raise SourceActivationError()
+        async with self.lock:
+            row = self.registry.read(scope)
+            if not row:
+                raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+            reconciled = await self._reconcile_failed_start_locked(
+                scope,
+                row,
+                expected_generation_id=normalized_generation_id,
+                expected_pre_revision=expected_revision,
+            )
+            return self._public(reconciled)
+
     async def prepare(
         self, scope: Scope, command: str, receipt: str, expected_revision: int
     ) -> dict[str, object]:
@@ -146,12 +248,36 @@ class SourceActivator:
             if old and old.get("commandId") == command:
                 if old.get("requestHash") != fingerprint:
                     raise SourceActivationError()
+                if old.get("state") not in {"PREPARED", "RUNNING"}:
+                    raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
                 if old.get("state") == "RUNNING" and not await self.driver.is_running(
                     scope, str(old["currentGenerationId"])
                 ):
                     raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
                 return self._public(old)
-            if old and old.get("state") not in {"RUNNING", "STOPPED"}:
+            if old and old.get("state") == "STARTING":
+                if (
+                    old.get("operation") != "RESUME"
+                    or not isinstance(self.driver, FailedStartReconciliationDriver)
+                    or not self.driver.supports_failed_start_reconciliation(scope)
+                ):
+                    raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+                failed_generation_id, reconciled_revision = self._failed_start_details(old)
+                tested = self.receipts.get(receipt)
+                if (
+                    reconciled_revision != expected_revision
+                    or not tested
+                    or tested[0] != scope
+                    or tested[3] <= self.clock()
+                ):
+                    raise SourceActivationError()
+                if tested[2] != "LIVE":
+                    # The tracked operational pipeline must not relabel replay as live.
+                    raise SourceActivationError("REPLAY_ACTIVATION_UNAVAILABLE")
+                old = await self._reconcile_failed_start_locked(
+                    scope, old, expected_generation_id=failed_generation_id
+                )
+            elif old and old.get("state") not in {"RUNNING", "STOPPED"}:
                 raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
             revision = old.get("sourceRevision", 0) if old else 0
             tested = self.receipts.get(receipt)
@@ -276,6 +402,8 @@ class SourceActivator:
             request = ResumePrepare.model_validate(history[command])
             if request.expectedRevision != row.get("sourceRevision"):
                 raise SourceActivationError("SOURCE_RESUME_SUPERSEDED")
+            if row["state"] not in {"PREPARED", "RUNNING", "STOPPING", "STARTING"}:
+                raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
             result: dict[str, object] = {
                 "commandId": command,
                 "sourceRevision": request.expectedRevision,
@@ -358,9 +486,15 @@ class SourceActivator:
                     await self._verify_stopped_owner(driver, scope, source, binding)
                 return self._public(row)
             prior = row.get("generation") if row else None
+            reconciled_resume = (
+                row is not None
+                and row.get("state") == "STOPPED"
+                and row.get("operation") == "RESUME"
+                and row.get("reconciledFailedGenerationId") == binding.workerGenerationId
+            )
             if (
                 not row
-                or row.get("state") != "RUNNING"
+                or (row.get("state") != "RUNNING" and not reconciled_resume)
                 or row.get("sourceKind") != "LIVE"
                 or type(row.get("sourceRevision")) is not int
                 or row.get("sourceRevision") != request.expectedRevision
@@ -373,6 +507,7 @@ class SourceActivator:
                 raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
             if not driver.owns_resume(scope, row["source"], binding):
                 await self._verify_stopped_owner(driver, scope, row["source"], binding)
+            row.pop("reconciledFailedGenerationId", None)
             row.update(
                 state="STOPPING",
                 operation="RESUME",

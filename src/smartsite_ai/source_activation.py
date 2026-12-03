@@ -213,7 +213,12 @@ class SourceActivator:
             or not 0 <= expected_revision < 2**53
         ):
             raise SourceActivationError()
-        normalized_generation_id = str(UUID(failed_generation_id))
+        try:
+            normalized_generation_id = str(UUID(failed_generation_id))
+        except ValueError:
+            raise SourceActivationError() from None
+        if normalized_generation_id != failed_generation_id:
+            raise SourceActivationError()
         async with self.lock:
             row = self.registry.read(scope)
             if not row:
@@ -243,15 +248,19 @@ class SourceActivator:
             if old and old.get("commandId") == command:
                 if old.get("requestHash") != fingerprint:
                     raise SourceActivationError()
+                if old.get("state") not in {"PREPARED", "RUNNING"}:
+                    raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
                 if old.get("state") == "RUNNING" and not await self.driver.is_running(
                     scope, str(old["currentGenerationId"])
                 ):
                     raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
                 return self._public(old)
             if old and old.get("state") == "STARTING":
-                if not isinstance(
-                    self.driver, FailedStartReconciliationDriver
-                ) or not self.driver.supports_failed_start_reconciliation(scope):
+                if (
+                    old.get("operation") != "RESUME"
+                    or not isinstance(self.driver, FailedStartReconciliationDriver)
+                    or not self.driver.supports_failed_start_reconciliation(scope)
+                ):
                     raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
                 failed_generation_id, reconciled_revision = self._failed_start_details(old)
                 tested = self.receipts.get(receipt)
@@ -393,6 +402,8 @@ class SourceActivator:
             request = ResumePrepare.model_validate(history[command])
             if request.expectedRevision != row.get("sourceRevision"):
                 raise SourceActivationError("SOURCE_RESUME_SUPERSEDED")
+            if row["state"] not in {"PREPARED", "RUNNING", "STOPPING", "STARTING"}:
+                raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
             result: dict[str, object] = {
                 "commandId": command,
                 "sourceRevision": request.expectedRevision,

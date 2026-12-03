@@ -240,6 +240,8 @@ class SourceProcessDriver:
             expected = str(UUID(failed_generation_id))
         except (ValueError, TypeError, AttributeError):
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED") from None
+        if expected != failed_generation_id:
+            raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
         if self.process is not None:
             if (
                 self.process.returncode is None

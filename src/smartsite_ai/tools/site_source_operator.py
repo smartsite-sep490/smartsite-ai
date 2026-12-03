@@ -296,9 +296,9 @@ def _command(operation: str, raw: bytes, policy: SourcePolicy) -> None:
             or not isinstance(value["failedGenerationId"], str)
             or type(value["expectedRevision"]) is not int
             or not 0 <= value["expectedRevision"] < 2**53
+            or str(UUID(value["failedGenerationId"])) != value["failedGenerationId"]
         ):
             raise ValueError()
-        UUID(value["failedGenerationId"])
     else:
         fields = {"commandId"}
         if operation == "prepare":

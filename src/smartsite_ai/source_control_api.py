@@ -310,6 +310,8 @@ def source_control_router(
                 ):
                     return error(400, "INVALID_SOURCE_COMMAND")
                 failed_generation_id = str(UUID(body["failedGenerationId"]))
+                if failed_generation_id != body["failedGenerationId"]:
+                    return error(400, "INVALID_SOURCE_COMMAND")
                 expected_revision = body["expectedRevision"]
             except (ValueError, TypeError, KeyError):
                 return error(400, "INVALID_SOURCE_COMMAND")
@@ -387,6 +389,15 @@ def source_control_router(
     return router
 
 
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON key")
+        result[key] = value
+    return result
+
+
 async def activation_body(request: Request) -> dict:
     if request.headers.get("content-type", "").split(";")[0] != "application/json":
         raise ValueError()
@@ -396,7 +407,7 @@ async def activation_body(request: Request) -> dict:
             raw.extend(chunk)
             if len(raw) > 12_000:
                 raise ValueError()
-    body = json.loads(raw)
+    body = json.loads(raw, object_pairs_hook=_unique_object)
     if not isinstance(body, dict):
         raise ValueError()
     return body

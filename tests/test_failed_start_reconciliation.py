@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from collections.abc import Mapping
@@ -243,15 +244,15 @@ async def test_failed_resume_start_in_process_reconciles_to_stopped_and_allows_r
             assert body["currentGenerationId"] == GEN2
             assert driver.process is None
 
-            # Resume status after reconciliation stays honest STOPPED (never RUNNING).
+            # Resume status after reconciliation fails closed 409 (Backend schema only allows
+            # PREPARED/RUNNING/STOPPING/STARTING, never STOPPED, and never fabricates RUNNING).
             status_after = await client.post(
                 f"{base}/resume-status",
                 headers=headers,
                 json={"commandId": CMD_NEW},
             )
-            assert status_after.status_code == 200
-            assert status_after.json()["state"] == "STOPPED"
-            assert "newGenerationBinding" not in status_after.json()
+            assert status_after.status_code == 409
+            assert status_after.json()["code"] == "SOURCE_RECONCILIATION_REQUIRED"
 
             # Swap in working resume child and retry monitoring cleanly on GEN2 -> GEN3.
             driver.resume_command = (str(Path(sys.executable)), "-I", str(working_resume_child))
@@ -343,6 +344,15 @@ async def test_failed_apply_start_reconciles_to_stopped_with_incremented_revisio
 
     client, headers, base = _make_async_api(activator)
     async with client:
+        # Direct prepare() on failed APPLY must fail closed so caller explicitly reconciles
+        # and refreshes capabilities to the PG-committed physical_source_revision (2).
+        direct_receipt = str(uuid4())
+        activator.remember(SCOPE, direct_receipt, "rtsp://192.168.1.43:554/stream2", "LIVE")
+        before_bytes = registry.path.read_bytes()
+        with pytest.raises(SourceActivationError, match="SOURCE_RECONCILIATION_REQUIRED"):
+            await activator.prepare(SCOPE, CMD_RECONCILED_APPLY, direct_receipt, 1)
+        assert registry.path.read_bytes() == before_bytes
+
         res = await client.post(
             f"{base}/reconcile-failed-start",
             headers=headers,
@@ -350,7 +360,7 @@ async def test_failed_apply_start_reconciles_to_stopped_with_incremented_revisio
         )
         assert res.status_code == 200
         body = res.json()
-        # Backend already issued GEN2 with physical_source_revision = 1 + 1 = 2 before commit.
+        # Backend (1795824000002-PhysicalSourceAssignment) committed physical_source_revision=2.
         assert body["state"] == "STOPPED"
         assert body["sourceRevision"] == 2
         assert body["currentGenerationId"] == GEN2
@@ -358,6 +368,21 @@ async def test_failed_apply_start_reconciles_to_stopped_with_incremented_revisio
         caps = await client.get(f"{base}/capabilities", headers=headers)
         assert caps.status_code == 200
         assert caps.json()["sourceRevision"] == 2
+
+        # Replaying the reconciled APPLY commandId on prepare() fails closed (never returns
+        # STOPPED to Backend sourceActivationStateSchema).
+        row = registry.read(SCOPE)
+        assert row is not None
+        row["requestHash"] = hashlib.sha256(json.dumps([direct_receipt, 2]).encode()).hexdigest()
+        registry.write(SCOPE, row)
+        with pytest.raises(SourceActivationError, match="SOURCE_RECONCILIATION_REQUIRED"):
+            await activator.prepare(SCOPE, CMD_NEW, direct_receipt, 2)
+
+        # Fresh commandId with refreshed expectedRevision=2 proceeds cleanly to PREPARED.
+        prepared = await activator.prepare(SCOPE, CMD_RECONCILED_APPLY, direct_receipt, 2)
+        assert prepared["state"] == "PREPARED"
+        assert prepared["sourceRevision"] == 2
+        assert prepared["currentGenerationId"] == GEN2
 
 
 @pytest.mark.anyio
@@ -587,6 +612,23 @@ async def test_reconcile_endpoint_requires_auth_and_rejects_malformed_body(tmp_p
         )
         assert bad_uuid.status_code == 400
 
+        noncanonical_uuid = await client.post(
+            f"{base}/reconcile-failed-start",
+            headers=headers,
+            json={"failedGenerationId": CAMERA_ID.upper(), "expectedRevision": 1},
+        )
+        assert noncanonical_uuid.status_code == 400
+
+        dup_key = await client.post(
+            f"{base}/reconcile-failed-start",
+            headers={**headers, "Content-Type": "application/json"},
+            content=(
+                f'{{"failedGenerationId":"{GEN1}","failedGenerationId":"{GEN2}",'
+                '"expectedRevision":1}'
+            ),
+        )
+        assert dup_key.status_code == 400
+
 
 @pytest.mark.anyio
 async def test_second_reconcile_fails_closed_without_double_incrementing_apply_revision(
@@ -640,7 +682,104 @@ def test_site_source_operator_accepts_and_validates_reconcile_failed_start_comma
         {"failedGenerationId": GEN2, "expectedRevision": True},
         {"failedGenerationId": GEN2, "expectedRevision": -1},
         {"failedGenerationId": "bad", "expectedRevision": 1},
+        {"failedGenerationId": CAMERA_ID.upper(), "expectedRevision": 1},
         {"failedGenerationId": GEN2, "expectedRevision": 1, "extra": 1},
     ):
         with pytest.raises(ValueError):
             _command("reconcile-failed-start", json.dumps(bad).encode("utf-8"), policy)
+
+
+@pytest.mark.anyio
+async def test_browser_worker_conflict_blocks_reconcile_failed_start_on_single_and_site_operators(
+    tmp_path: Path,
+) -> None:
+    import httpx
+    from test_source_operator import CONTROL_TOKEN, _operator_bundle
+
+    from smartsite_ai import browser_worker_control as bw_mod
+    from smartsite_ai.tools import site_source_operator as site_op
+    from smartsite_ai.tools import source_operator as single_op
+
+    # 1. Single-camera operator middleware blocks /reconcile-failed-start with 409.
+    single_dir = tmp_path / "single"
+    single_dir.mkdir()
+    profile_path, doc, env = _operator_bundle(single_dir)
+    single_host_path = Path(str(doc["hostManifest"]))
+    single_host_doc = json.loads(single_host_path.read_text(encoding="utf-8"))
+    single_host_doc["scopes"] = [[doc["siteId"], "*"]]
+    single_host_path.write_text(json.dumps(single_host_doc), encoding="utf-8")
+    doc["browserWorkerPreviewPorts"] = [62191]
+    profile_path.write_text(json.dumps(doc), encoding="utf-8")
+    app, _driver_obj = single_op.build_operator_app(profile_path, env)
+    site_id = str(doc["siteId"])
+    camera_id = str(doc["cameraId"])
+    camera_ext = str(doc["cameraExternalId"])
+    reg_path = Path(str(doc["stateDirectory"])) / "source-registry.enc"
+    reg = SourceRegistry(reg_path, SecretStr(env["SMARTSITE_AI_SOURCE_REGISTRY_KEY"]))
+    gen_path = Path(str(doc["stateDirectory"])) / "worker-generation.json"
+    _seed_stuck_starting_resume(reg, gen_path)
+    before_single = reg_path.read_bytes()
+    marker = bw_mod._UnresolvedOwnerMarker(
+        siteId=site_id,
+        cameraId=camera_id,
+        generationId=str(uuid4()),
+        previewPort=62191,
+    )
+    app.state.browser_workers._unresolved_by_gen[marker.generation_id] = marker
+    app.state.browser_workers._unresolved_by_camera.setdefault(camera_id, []).append(marker)
+    app.state.browser_workers._unresolved_ports.add(62191)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://host"
+        ) as client:
+            res = await client.post(
+                f"/v1/source-control/{site_id}/{camera_ext}/reconcile-failed-start",
+                headers={"Authorization": f"Bearer {CONTROL_TOKEN}"},
+                json={"failedGenerationId": GEN2, "expectedRevision": 1},
+            )
+            assert res.status_code == 409
+            assert res.json() == {"code": "CAMERA_BINDING_CONFLICT"}
+            assert reg_path.read_bytes() == before_single
+    finally:
+        await app.state.browser_workers.close()
+
+    # 2. Multi-camera site operator blocks /reconcile-failed-start with 409 on conflict.
+    site_dir = tmp_path / "site"
+    site_dir.mkdir()
+    s_profile, s_doc, s_env = _operator_bundle(site_dir)
+    host_path = Path(str(s_doc["hostManifest"]))
+    host_doc = json.loads(host_path.read_text(encoding="utf-8"))
+    host_doc["scopes"] = [[s_doc["siteId"], "*"]]
+    host_path.write_text(json.dumps(host_doc), encoding="utf-8")
+    s_doc["enrollmentPreviewPorts"] = [62192, 62193]
+    s_doc["browserWorkerPreviewPorts"] = [62194]
+    s_profile.write_text(json.dumps(s_doc), encoding="utf-8")
+    s_app, owners = site_op.build_site_operator_app(s_profile, s_env)
+    s_site = str(s_doc["siteId"])
+    s_cam = str(uuid4())
+    s_marker = bw_mod._UnresolvedOwnerMarker(
+        siteId=s_site,
+        cameraId=s_cam,
+        generationId=str(uuid4()),
+        previewPort=62194,
+    )
+    assert owners.browser_workers is not None
+    owners.browser_workers._unresolved_by_gen[s_marker.generation_id] = s_marker
+    owners.browser_workers._unresolved_by_camera.setdefault(s_cam, []).append(s_marker)
+    owners.browser_workers._unresolved_ports.add(62194)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=s_app), base_url="http://host"
+        ) as client:
+            res = await client.post(
+                f"/v1/source-control/{s_site}/enrolled-cam/reconcile-failed-start",
+                headers={
+                    "Authorization": f"Bearer {CONTROL_TOKEN}",
+                    "X-SmartSite-Camera-Id": s_cam,
+                },
+                json={"failedGenerationId": GEN2, "expectedRevision": 1},
+            )
+            assert res.status_code == 409
+            assert res.json() == {"code": "CAMERA_BINDING_CONFLICT"}
+    finally:
+        await owners.close()

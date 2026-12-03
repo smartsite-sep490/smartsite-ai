@@ -448,6 +448,9 @@ def assemble_sessions(
                 ),
             ),
             tracked_capture=tracked_capture,
+            confirm_tracked_before_capture=(
+                tracked_capture is not None and request_tracked_frame_progress
+            ),
             analysis_observer=analysis.offer if analysis is not None else None,
             experimental_object_preview=(
                 experimental_model_profile == "unified-ppe-15"

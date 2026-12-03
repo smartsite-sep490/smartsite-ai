@@ -672,11 +672,15 @@ class SqliteEventOutbox:
                 (*source, frame_id, references_json, expiry, delivery_json),
             )
 
-    async def has_pending_tracked_frame(self, credential: WorkerGenerationCredential) -> bool:
+    async def has_pending_tracked_frame(
+        self, credential: WorkerGenerationCredential, *, stored_only: bool = False
+    ) -> bool:
         """Include expired unresolved work so source completion cannot look successful."""
         await self.initialize()
         async with self._lock:
-            return await asyncio.to_thread(self._has_pending_tracked_frame_sync, credential)
+            return await asyncio.to_thread(
+                self._has_pending_tracked_frame_sync, credential, stored_only
+            )
 
     async def tracked_pending_remaining_seconds(
         self, credential: WorkerGenerationCredential
@@ -703,17 +707,21 @@ class SqliteEventOutbox:
             ).fetchone()
         return row[0]
 
-    def _has_pending_tracked_frame_sync(self, credential: WorkerGenerationCredential) -> bool:
+    def _has_pending_tracked_frame_sync(
+        self, credential: WorkerGenerationCredential, stored_only: bool = False
+    ) -> bool:
         with self._connect() as connection:
             return (
                 connection.execute(
                     """SELECT 1 FROM tracked_frame_pending
                 WHERE camera_id = ? AND generation_id = ? AND session_id = ?
-                  AND (raw_stored = 0 OR references_json <> 'null') LIMIT 1""",
+                  AND (raw_stored = 0 OR references_json <> 'null')
+                  AND (? = 0 OR raw_stored = 1) LIMIT 1""",
                     (
                         credential.camera_id,
                         credential.worker_generation_id,
                         credential.stream_session_id,
+                        int(stored_only),
                     ),
                 ).fetchone()
                 is not None
@@ -1335,6 +1343,7 @@ class OutboxDispatcher:
         self._tracked_evidence_upload = tracked_evidence_upload
         self._request_tracked_frame_progress = request_tracked_frame_progress
         self._tracked_backoff_until: float | None = None
+        self._tracked_cycle_active = False
 
     async def drain_tracked_once(self, *, limit: int) -> int:
         """Send one bounded batch. A failed part leaves the full frame retryable."""
@@ -1356,6 +1365,16 @@ class OutboxDispatcher:
         return stored
 
     async def _run_tracked_cycle(self, limit: int) -> None:
+        # Capture-side confirmation and periodic delivery share one producer.
+        if self._request_tracked_frame_progress and self._tracked_cycle_active:
+            return
+        self._tracked_cycle_active = True
+        try:
+            await self._run_tracked_cycle_once(limit)
+        finally:
+            self._tracked_cycle_active = False
+
+    async def _run_tracked_cycle_once(self, limit: int) -> None:
         credential = self._generation_credential
         if credential is None:
             raise OutboxDeliveryBlocked("Tracked delivery requires the original credential")
@@ -1375,7 +1394,16 @@ class OutboxDispatcher:
                 limit=limit,
                 request_progress=self._request_tracked_frame_progress,
             )
-            if await self.drain_tracked_once(limit=limit):
+            if (
+                self._request_tracked_frame_progress
+                and await self._outbox.has_pending_tracked_frame(credential, stored_only=True)
+            ):
+                return
+            batches = limit if self._request_tracked_frame_progress else 1
+            for _ in range(batches):
+                batch_limit = 1 if self._request_tracked_frame_progress else limit
+                if not await self.drain_tracked_once(limit=batch_limit):
+                    break
                 # A ready seal can unblock the next frame without another delivery tick.
                 await self._outbox.reconcile_tracked_frames(
                     self._backend,
@@ -1383,6 +1411,11 @@ class OutboxDispatcher:
                     limit=limit,
                     request_progress=self._request_tracked_frame_progress,
                 )
+                if (
+                    self._request_tracked_frame_progress
+                    and await self._outbox.has_pending_tracked_frame(credential, stored_only=True)
+                ):
+                    break
         except httpx.HTTPStatusError as error:
             status = error.response.status_code
             if status == 429:

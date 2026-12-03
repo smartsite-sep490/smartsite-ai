@@ -1,6 +1,8 @@
+import asyncio
 import copy
 import gzip
 import json
+import sqlite3
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,7 +11,7 @@ import httpx
 import pytest
 from test_browser_worker_control import _configure as browser_configure
 from test_source_operator import _op, _operator_bundle
-from test_tracked_outbox import NOW, enqueue, frame_parts
+from test_tracked_outbox import NOW, _indexed_tracked_frame, enqueue, frame_parts
 from test_tracked_runtime_selection import document
 from test_tracked_transport import packet
 
@@ -799,4 +801,343 @@ async def test_process_pending_response_respects_poll_cooldown_and_never_advance
             ("POST", _process_path(credential, frame_id)),
             ("GET", _result_path(credential, frame_id)),
         ]
+    assert not await outbox.has_pending_tracked_frame(credential)
+
+
+def _admitted_raw_response(request: httpx.Request, context) -> httpx.Response:
+    event = json.loads(request.content)["event"]
+    digest = compute_canonical_payload_hash(event)
+    return httpx.Response(
+        200,
+        json={
+            "kind": "RAW_STORED",
+            "eventId": event["eventId"],
+            "payloadHash": digest,
+            "bindingHash": context.binding_hash(digest),
+        },
+    )
+
+
+def _count_unchecked_raw_stored(db_path: Path) -> int:
+    with sqlite3.connect(db_path) as connection:
+        return connection.execute(
+            "SELECT count(*) FROM tracked_frame_pending WHERE raw_stored = 1 AND last_checked = 0"
+        ).fetchone()[0]
+
+
+@pytest.mark.anyio
+async def test_opt_in_dispatcher_reconciles_each_frame_before_uploading_next_raw_frame(tmp_path):
+    _, context, credential, _, _ = _indexed_tracked_frame(0)
+    outbox = SqliteEventOutbox(
+        tmp_path / "interleaved.sqlite",
+        clock=lambda: NOW,
+        tracked_initial_result_delay=timedelta(0),
+    )
+    frames = []
+    refs_by_frame = {}
+    for index in range(4):
+        part, ctx, cred, refs, _ = _indexed_tracked_frame(
+            index, base_credential=credential, base_context=context
+        )
+        await outbox.enqueue_tracked_parts(
+            cred,
+            ctx,
+            (part,),
+            expected_seal=refs,
+            expires_at=NOW + timedelta(seconds=90),
+            max_pending=16,
+            max_bytes=1_000_000,
+        )
+        frame_id = part["framePartition"]["frameId"]
+        frames.append((frame_id, refs))
+        refs_by_frame[frame_id] = refs
+
+    calls: list[tuple[str, str]] = []
+    unchecked_at_raw_upload: list[int] = []
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/api/v1/integrations/ai/tracked-parts":
+            unchecked_at_raw_upload.append(_count_unchecked_raw_stored(outbox.path))
+            return _admitted_raw_response(request, context)
+        for frame_id, refs in refs_by_frame.items():
+            if request.url.path == _process_path(credential, frame_id):
+                return httpx.Response(200, json={"kind": "SEALED"})
+            if request.url.path == _result_path(credential, frame_id):
+                return httpx.Response(
+                    200, json={"kind": "ADMITTED_TRACKED_FRAME", **refs.model_dump(by_alias=True)}
+                )
+        pytest.fail(f"Unexpected request path: {request.url.path}")
+
+    async with BackendClient(
+        "https://backend.example", "synthetic-service", transport=httpx.MockTransport(backend)
+    ) as client:
+        dispatcher = OutboxDispatcher(
+            outbox,
+            client,
+            generation_credential=credential,
+            tracked_batch_limit=16,
+            request_tracked_frame_progress=True,
+        )
+        await dispatcher.drain_once(limit=16)
+
+    expected_calls = []
+    for frame_id, _ in frames:
+        expected_calls.extend(
+            [
+                ("POST", "/api/v1/integrations/ai/tracked-parts"),
+                ("POST", _process_path(credential, frame_id)),
+                ("GET", _result_path(credential, frame_id)),
+            ]
+        )
+    assert calls == expected_calls
+    assert unchecked_at_raw_upload == [0, 0, 0, 0]
+    head = await outbox.read_tracked_predecessor(frames[-1][1].scope_sha256, "3")
+    assert head is not None
+    assert head.sequence_number == "3"
+    assert not await outbox.has_pending_tracked_frame(credential)
+
+
+@pytest.mark.anyio
+async def test_opt_in_four_fps_producer_delayed_network_reconciles_without_capacity_exhaustion(
+    tmp_path,
+):
+    _, context, credential, _, _ = _indexed_tracked_frame(0)
+    clock_now = NOW
+    outbox = SqliteEventOutbox(
+        tmp_path / "four_fps.sqlite",
+        clock=lambda: clock_now,
+        tracked_initial_result_delay=timedelta(0),
+    )
+    total_frames = 8
+    max_pending = 4
+    refs_by_frame = {}
+    frames_data = []
+    for index in range(total_frames):
+        part, ctx, cred, refs, _ = _indexed_tracked_frame(
+            index, base_credential=credential, base_context=context
+        )
+        frames_data.append((part, ctx, cred, refs))
+        refs_by_frame[part["framePartition"]["frameId"]] = refs
+
+    # Pre-stage 3 frames (750ms at 4 FPS) leaving 1 free slot below maxPending=4.
+    for index in range(3):
+        part, ctx, cred, refs = frames_data[index]
+        await outbox.enqueue_tracked_parts(
+            cred,
+            ctx,
+            (part,),
+            expected_seal=refs,
+            expires_at=clock_now + timedelta(seconds=90),
+            max_pending=max_pending,
+            max_bytes=1_000_000,
+        )
+        clock_now = clock_now + timedelta(milliseconds=250)
+
+    raw_uploaded = {index: asyncio.Event() for index in range(total_frames)}
+    staged_next = {index: asyncio.Event() for index in range(3, total_frames)}
+    unchecked_at_upload: list[int] = []
+
+    class DelayedAsyncTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(0.01)
+            if request.url.path == "/api/v1/integrations/ai/tracked-parts":
+                unchecked_at_upload.append(_count_unchecked_raw_stored(outbox.path))
+                event = json.loads(request.content)["event"]
+                seq = int(event["framePartition"]["sequenceNumber"])
+                raw_uploaded[seq].set()
+                next_to_stage = seq + 3
+                if next_to_stage in staged_next:
+                    await asyncio.wait_for(staged_next[next_to_stage].wait(), timeout=2.0)
+                return _admitted_raw_response(request, context)
+            for frame_id, refs in refs_by_frame.items():
+                if request.url.path == _process_path(credential, frame_id):
+                    return httpx.Response(200, json={"kind": "SEALED"})
+                if request.url.path == _result_path(credential, frame_id):
+                    return httpx.Response(
+                        200,
+                        json={"kind": "ADMITTED_TRACKED_FRAME", **refs.model_dump(by_alias=True)},
+                    )
+            pytest.fail(f"Unexpected request path: {request.url.path}")
+
+    async def produce_at_four_fps() -> None:
+        nonlocal clock_now
+        for index in range(3, total_frames):
+            await asyncio.wait_for(raw_uploaded[index - 3].wait(), timeout=2.0)
+            part, ctx, cred, refs = frames_data[index]
+            try:
+                await outbox.enqueue_tracked_parts(
+                    cred,
+                    ctx,
+                    (part,),
+                    expected_seal=refs,
+                    expires_at=clock_now + timedelta(seconds=90),
+                    max_pending=max_pending,
+                    max_bytes=1_000_000,
+                )
+            finally:
+                staged_next[index].set()
+            clock_now = clock_now + timedelta(milliseconds=250)
+
+    async with BackendClient(
+        "https://backend.example",
+        "synthetic-service",
+        transport=DelayedAsyncTransport(),
+    ) as client:
+        dispatcher = OutboxDispatcher(
+            outbox,
+            client,
+            generation_credential=credential,
+            tracked_batch_limit=16,
+            request_tracked_frame_progress=True,
+        )
+
+        async def drain_until_clear() -> None:
+            while await outbox.has_pending_tracked_frame(credential):
+                await dispatcher.drain_once(limit=16)
+                await asyncio.sleep(0.005)
+
+        await asyncio.wait_for(
+            asyncio.gather(produce_at_four_fps(), drain_until_clear()),
+            timeout=5.0,
+        )
+
+    assert unchecked_at_upload == [0] * total_frames
+    assert not await outbox.has_pending_tracked_frame(credential)
+    head = await outbox.read_tracked_predecessor(frames_data[-1][3].scope_sha256, "7")
+    assert head is not None
+    assert head.sequence_number == "7"
+
+
+@pytest.mark.anyio
+async def test_opt_in_stops_on_unsealed_404_and_never_advances_without_seal(tmp_path):
+    _, context, credential, _, _ = _indexed_tracked_frame(0)
+    outbox = SqliteEventOutbox(
+        tmp_path / "stop_404.sqlite",
+        clock=lambda: NOW,
+        tracked_initial_result_delay=timedelta(0),
+    )
+    frame_ids = []
+    refs_list = []
+    for index in range(3):
+        part, ctx, cred, refs, _ = _indexed_tracked_frame(
+            index, base_credential=credential, base_context=context
+        )
+        await outbox.enqueue_tracked_parts(
+            cred,
+            ctx,
+            (part,),
+            expected_seal=refs,
+            expires_at=NOW + timedelta(seconds=90),
+            max_pending=16,
+            max_bytes=1_000_000,
+        )
+        frame_ids.append(part["framePartition"]["frameId"])
+        refs_list.append(refs)
+
+    calls: list[tuple[str, str]] = []
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/api/v1/integrations/ai/tracked-parts":
+            return _admitted_raw_response(request, context)
+        if request.url.path == _process_path(credential, frame_ids[0]):
+            return httpx.Response(200, json={"kind": "SEALED"})
+        if request.url.path == _result_path(credential, frame_ids[0]):
+            return httpx.Response(
+                200,
+                json={"kind": "ADMITTED_TRACKED_FRAME", **refs_list[0].model_dump(by_alias=True)},
+            )
+        if request.url.path == _process_path(credential, frame_ids[1]):
+            return httpx.Response(200, json={"kind": "SEALED"})
+        if request.url.path == _result_path(credential, frame_ids[1]):
+            return httpx.Response(404)
+        pytest.fail(f"Unexpected request path (frame 2 must not be touched): {request.url.path}")
+
+    async with BackendClient(
+        "https://backend.example", "synthetic-service", transport=httpx.MockTransport(backend)
+    ) as client:
+        dispatcher = OutboxDispatcher(
+            outbox,
+            client,
+            generation_credential=credential,
+            tracked_batch_limit=16,
+            request_tracked_frame_progress=True,
+        )
+        await dispatcher.drain_once(limit=16)
+
+    assert calls == [
+        ("POST", "/api/v1/integrations/ai/tracked-parts"),
+        ("POST", _process_path(credential, frame_ids[0])),
+        ("GET", _result_path(credential, frame_ids[0])),
+        ("POST", "/api/v1/integrations/ai/tracked-parts"),
+        ("POST", _process_path(credential, frame_ids[1])),
+        ("GET", _result_path(credential, frame_ids[1])),
+    ]
+    assert len(await outbox.ready_tracked_parts(credential, limit=16)) == 1
+    assert await outbox.read_tracked_predecessor(refs_list[0].scope_sha256, "0") is not None
+    assert await outbox.read_tracked_predecessor(refs_list[1].scope_sha256, "1") is None
+
+
+@pytest.mark.anyio
+async def test_default_off_replay_preserves_batch_upload_before_reconcile_without_process(tmp_path):
+    _, context, credential, _, _ = _indexed_tracked_frame(0)
+    outbox = SqliteEventOutbox(
+        tmp_path / "replay_default_off.sqlite",
+        clock=lambda: NOW,
+        tracked_initial_result_delay=timedelta(0),
+    )
+    frame_ids = []
+    refs_by_frame = {}
+    for index in range(3):
+        part, ctx, cred, refs, _ = _indexed_tracked_frame(
+            index, base_credential=credential, base_context=context
+        )
+        await outbox.enqueue_tracked_parts(
+            cred,
+            ctx,
+            (part,),
+            expected_seal=refs,
+            expires_at=NOW + timedelta(seconds=90),
+            max_pending=16,
+            max_bytes=1_000_000,
+        )
+        frame_id = part["framePartition"]["frameId"]
+        frame_ids.append(frame_id)
+        refs_by_frame[frame_id] = refs
+
+    calls: list[tuple[str, str]] = []
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if request.url.path.endswith("/process"):
+            pytest.fail("/process must NOT be called when request_tracked_frame_progress is False")
+        if request.url.path == "/api/v1/integrations/ai/tracked-parts":
+            return _admitted_raw_response(request, context)
+        for frame_id, refs in refs_by_frame.items():
+            if request.url.path == _result_path(credential, frame_id):
+                return httpx.Response(
+                    200, json={"kind": "ADMITTED_TRACKED_FRAME", **refs.model_dump(by_alias=True)}
+                )
+        pytest.fail(f"Unexpected request path: {request.url.path}")
+
+    async with BackendClient(
+        "https://backend.example", "synthetic-service", transport=httpx.MockTransport(backend)
+    ) as client:
+        dispatcher = OutboxDispatcher(
+            outbox,
+            client,
+            generation_credential=credential,
+            tracked_batch_limit=16,
+        )
+        await dispatcher.drain_once(limit=16)
+
+    assert calls == [
+        ("POST", "/api/v1/integrations/ai/tracked-parts"),
+        ("POST", "/api/v1/integrations/ai/tracked-parts"),
+        ("POST", "/api/v1/integrations/ai/tracked-parts"),
+        ("GET", _result_path(credential, frame_ids[0])),
+        ("GET", _result_path(credential, frame_ids[1])),
+        ("GET", _result_path(credential, frame_ids[2])),
+    ]
     assert not await outbox.has_pending_tracked_frame(credential)

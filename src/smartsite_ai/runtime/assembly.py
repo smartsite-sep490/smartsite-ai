@@ -260,6 +260,7 @@ def assemble_sessions(
     observation_schema_version: Literal["1.0.0", "1.1.0"] = "1.0.0",
     preview_observers: dict[str, CameraPreviewObserver] | None = None,
     request_tracked_frame_progress: bool = False,
+    combined_tracked_frame_delivery: bool = False,
 ) -> tuple[CameraSession, ...]:
     """Create isolated tracker, poller, outbox, and evidence state per camera."""
 
@@ -267,6 +268,10 @@ def assemble_sessions(
         raise CameraRuntimeError("runtime requires 1 to 3 cameras")
     if type(request_tracked_frame_progress) is not bool:
         raise CameraRuntimeError("request_tracked_frame_progress must be a boolean")
+    if type(combined_tracked_frame_delivery) is not bool or (
+        combined_tracked_frame_delivery and not request_tracked_frame_progress
+    ):
+        raise CameraRuntimeError("Combined delivery requires explicit request-driven progress")
     if preview_observers is not None and (
         not isinstance(preview_observers, dict) or preview_observers
     ):
@@ -445,6 +450,9 @@ def assemble_sessions(
                 else None,
                 request_tracked_frame_progress=(
                     tracked_capture is not None and request_tracked_frame_progress
+                ),
+                combined_tracked_delivery=(
+                    tracked_capture is not None and combined_tracked_frame_delivery
                 ),
             ),
             tracked_capture=tracked_capture,

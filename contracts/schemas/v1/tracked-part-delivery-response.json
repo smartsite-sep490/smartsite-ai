@@ -1,0 +1,128 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://smartsite.example/schemas/v1/tracked-part-delivery-response.json",
+  "title": "Tracked part combined delivery response",
+  "description": "Technical response from POST /api/v1/integrations/ai/tracked-parts/deliver. Contains immutable raw-part storage receipt plus explicit current tracked-frame outcome; never conveys authorization, verified worker identity, or business violation decisions.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "kind", "receipt", "frame"],
+  "properties": {
+    "schemaVersion": { "const": "1.0.0" },
+    "kind": { "const": "TRACKED_PART_DELIVERED" },
+    "receipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "eventId", "payloadHash", "bindingHash"],
+      "properties": {
+        "kind": { "const": "RAW_STORED" },
+        "eventId": { "$ref": "#/$defs/uuid" },
+        "payloadHash": { "$ref": "#/$defs/sha256" },
+        "bindingHash": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "frame": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "result"],
+          "properties": {
+            "status": { "const": "SEALED" },
+            "result": { "$ref": "#/$defs/admittedTrackedFrame" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "reason"],
+          "properties": {
+            "status": { "const": "PENDING" },
+            "reason": {
+              "type": "string",
+              "enum": [
+                "PENDING_PARTS",
+                "EARLIER_PENDING",
+                "SOURCE_TRANSITION_REQUIRED",
+                "SOURCE_GAP",
+                "MISSING_PREDECESSOR"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "reason"],
+          "properties": {
+            "status": { "const": "REVIEW_ONLY" },
+            "reason": {
+              "type": "string",
+              "enum": [
+                "INCOMPLETE_COVERAGE",
+                "SOURCE_REVIEW_ONLY",
+                "PARTS_EXPIRED",
+                "PREDECESSOR_EXPIRED",
+                "CAPTURE_TIME_UNAVAILABLE",
+                "LATE_SOURCE_SEQUENCE",
+                "SEGMENT_SCOPE_CONFLICT",
+                "SEGMENT_RETIRED",
+                "SEGMENT_ALREADY_EXISTS",
+                "INVALID_PREDECESSOR",
+                "PREDECESSOR_REJECTED",
+                "PREDECESSOR_FORK",
+                "HEAD_UNAVAILABLE",
+                "CAPTURE_REWIND",
+                "CAPTURE_GAP_EXCEEDED",
+                "TRUSTED_SOURCE_TRANSITION",
+                "TERMINAL_REVIEW"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "admittedTrackedFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "scopeSha256", "sequenceNumber", "subjects", "retiredSegmentIds"],
+      "properties": {
+        "kind": { "const": "ADMITTED_TRACKED_FRAME" },
+        "scopeSha256": { "$ref": "#/$defs/sha256" },
+        "sequenceNumber": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,19})$"
+        },
+        "subjects": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["segmentId", "eventId", "personObservationIndex"],
+            "properties": {
+              "segmentId": { "$ref": "#/$defs/uuid" },
+              "eventId": { "$ref": "#/$defs/uuid" },
+              "personObservationIndex": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        },
+        "retiredSegmentIds": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/uuid" }
+        }
+      }
+    }
+  }
+}

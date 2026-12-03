@@ -64,6 +64,14 @@ class PendingOutboxEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class TrackedDeliveryItem:
+    frame_id: str
+    parts: tuple[bytes, ...]
+    references: TrackedFrameReferences | None
+    expires_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class OutboxCounts:
     pending: int
     delivered: int
@@ -487,6 +495,13 @@ class SqliteEventOutbox:
         self, credential: WorkerGenerationCredential, *, limit: int
     ) -> tuple[tuple[str, tuple[bytes, ...]], ...]:
         """Return original envelope bytes only to their camera, generation and session."""
+        items = await self.ready_tracked_delivery_items(credential, limit=limit)
+        return tuple((item.frame_id, item.parts) for item in items)
+
+    async def ready_tracked_delivery_items(
+        self, credential: WorkerGenerationCredential, *, limit: int
+    ) -> tuple[TrackedDeliveryItem, ...]:
+        """Read payload, expected seal and expiry in one scoped SQLite snapshot."""
         now = _require_aware_utc(self._clock())
         credential.ensure_current(now)
         if type(limit) is not int or limit < 1:
@@ -494,15 +509,16 @@ class SqliteEventOutbox:
         await self.initialize()
         async with self._lock:
             return await asyncio.to_thread(
-                self._ready_tracked_parts_sync, credential, now.timestamp(), limit
+                self._ready_tracked_delivery_items_sync, credential, now.timestamp(), limit
             )
 
-    def _ready_tracked_parts_sync(
+    def _ready_tracked_delivery_items_sync(
         self, credential: WorkerGenerationCredential, now: float, limit: int
-    ) -> tuple[tuple[str, tuple[bytes, ...]], ...]:
+    ) -> tuple[TrackedDeliveryItem, ...]:
         with self._connect() as connection:
             rows = connection.execute(
-                """SELECT frame_id, delivery_json FROM tracked_frame_pending
+                """SELECT frame_id, delivery_json, references_json, expires_at
+                FROM tracked_frame_pending
                 WHERE camera_id = ? AND generation_id = ? AND session_id = ?
                   AND expires_at > ? AND delivery_json IS NOT NULL AND raw_stored = 0
                 ORDER BY rowid LIMIT ?""",
@@ -515,9 +531,13 @@ class SqliteEventOutbox:
                 ),
             ).fetchall()
         return tuple(
-            (
-                row["frame_id"],
-                tuple(body.encode("utf-8") for body in json.loads(row["delivery_json"])),
+            TrackedDeliveryItem(
+                frame_id=row["frame_id"],
+                parts=tuple(body.encode("utf-8") for body in json.loads(row["delivery_json"])),
+                references=TrackedFrameReferences.model_validate_json(row["references_json"])
+                if row["references_json"] != "null"
+                else None,
+                expires_at=datetime.fromtimestamp(row["expires_at"], UTC),
             )
             for row in rows
         )
@@ -527,21 +547,38 @@ class SqliteEventOutbox:
         credential: WorkerGenerationCredential,
         frame_id: str,
         receipts: tuple[TrackedRawReceipt, ...],
+        *,
+        result: TrackedFrameResult | None = None,
+        checked_now: bool = False,
     ) -> bool:
         """Promote only a full set of receipts obtained through authenticated transport."""
         credential.ensure_current(_require_aware_utc(self._clock()))
+        if type(checked_now) is not bool:
+            raise ValueError("checked_now must be a boolean")
         frame_id = validate_uuid_str(frame_id, "frameId")
         await self.initialize()
         async with self._lock:
-            return await asyncio.to_thread(
-                self._confirm_tracked_parts_stored_sync, credential, frame_id, receipts
+            confirmed = await asyncio.to_thread(
+                self._confirm_tracked_parts_stored_sync,
+                credential,
+                frame_id,
+                receipts,
+                result,
+                checked_now,
             )
+            if confirmed and result is not None:
+                changed = self._tracked_head_changed
+                self._tracked_head_changed = asyncio.Event()
+                changed.set()
+            return confirmed
 
     def _confirm_tracked_parts_stored_sync(
         self,
         credential: WorkerGenerationCredential,
         frame_id: str,
         receipts: tuple[TrackedRawReceipt, ...],
+        result: TrackedFrameResult | None = None,
+        checked_now: bool = False,
     ) -> bool:
         key = (
             credential.camera_id,
@@ -555,8 +592,8 @@ class SqliteEventOutbox:
             connection.execute("BEGIN IMMEDIATE")
             now = _require_aware_utc(self._clock()).timestamp()
             row = connection.execute(
-                "SELECT delivery_json, raw_stored, last_checked FROM tracked_frame_pending "
-                + where,
+                "SELECT delivery_json, raw_stored, last_checked, references_json "
+                "FROM tracked_frame_pending " + where,
                 (*key, now),
             ).fetchone()
             if row is None:
@@ -577,9 +614,27 @@ class SqliteEventOutbox:
                 context = EventDeliveryContext.model_validate(envelope["context"])
                 receipt.require_match(event_id, payload_hash, context.binding_hash(payload_hash))
 
+            if result is not None:
+                if not isinstance(result, TrackedFrameResult):
+                    raise TypeError("A validated tracked seal is required")
+                references = TrackedFrameReferences.model_validate_json(row["references_json"])
+                result.require_match(
+                    references.scope_sha256,
+                    references.sequence_number,
+                    references.subject_references(),
+                    set(references.retired_segment_ids),
+                )
+                self._retain_tracked_frame(connection, frame_id, result)
+                deleted = connection.execute(
+                    "DELETE FROM tracked_frame_pending " + where, (*key, now)
+                )
+                return deleted.rowcount == 1
+
             now = _require_aware_utc(self._clock()).timestamp()
             last_checked = row["last_checked"]
-            if (
+            if checked_now:
+                last_checked = now
+            elif (
                 not row["raw_stored"]
                 and last_checked == 0
                 and self._tracked_initial_result_delay > timedelta(0)
@@ -1322,6 +1377,7 @@ class OutboxDispatcher:
         tracked_evidence_upload: Callable[[WorkerGenerationCredential, bytes], Awaitable[None]]
         | None = None,
         request_tracked_frame_progress: bool = False,
+        combined_tracked_delivery: bool = False,
     ) -> None:
         if retry_base <= timedelta(0):
             raise ValueError("dispatcher retry_base must be positive")
@@ -1329,6 +1385,10 @@ class OutboxDispatcher:
             raise ValueError("dispatcher retry_max must be at least retry_base")
         if type(request_tracked_frame_progress) is not bool:
             raise ValueError("request_tracked_frame_progress must be a boolean")
+        if type(combined_tracked_delivery) is not bool or (
+            combined_tracked_delivery and not request_tracked_frame_progress
+        ):
+            raise ValueError("Combined delivery requires explicit request-driven progress")
         if tracked_batch_limit is not None:
             if type(tracked_batch_limit) is not int or tracked_batch_limit < 1:
                 raise ValueError("tracked batch limit must be a positive integer")
@@ -1342,6 +1402,7 @@ class OutboxDispatcher:
         self._generation_credential = generation_credential
         self._tracked_evidence_upload = tracked_evidence_upload
         self._request_tracked_frame_progress = request_tracked_frame_progress
+        self._combined_tracked_delivery = combined_tracked_delivery
         self._tracked_backoff_until: float | None = None
         self._tracked_cycle_active = False
 
@@ -1352,14 +1413,44 @@ class OutboxDispatcher:
             raise OutboxDeliveryBlocked("Tracked delivery requires the original credential")
 
         stored = 0
-        for frame_id, parts in await self._outbox.ready_tracked_parts(credential, limit=limit):
+        for item in await self._outbox.ready_tracked_delivery_items(credential, limit=limit):
+            frame_id, parts, references = item.frame_id, item.parts, item.references
             receipts = []
+            result = None
+            expired = False
             for part in parts:
+                credential.ensure_current(_require_aware_utc(self._outbox._clock()))
+                if _require_aware_utc(self._outbox._clock()) >= item.expires_at:
+                    expired = True
+                    break
                 if self._tracked_evidence_upload is not None:
                     await self._tracked_evidence_upload(credential, part)
-                receipts.append(await self._backend.post_tracked_part(credential, part))
+                    if _require_aware_utc(self._outbox._clock()) >= item.expires_at:
+                        expired = True
+                        break
+                if self._combined_tracked_delivery and references is not None:
+                    delivered = await self._backend.deliver_tracked_part(
+                        credential, part, references=references
+                    )
+                    receipts.append(delivered.receipt)
+                    if delivered.frame.status == "SEALED":
+                        if result is not None and result != delivered.frame.result:
+                            raise ValueError("Contradictory tracked frame seals")
+                        result = delivered.frame.result
+                    elif delivered.frame.status == "REVIEW_ONLY":
+                        raise OutboxDeliveryBlocked("Tracked frame requires source recovery")
+                    elif result is not None:
+                        raise ValueError("Tracked frame outcome regressed after a seal")
+                else:
+                    receipts.append(await self._backend.post_tracked_part(credential, part))
+            if expired:
+                continue
             if await self._outbox.confirm_tracked_parts_stored(
-                credential, frame_id, tuple(receipts)
+                credential,
+                frame_id,
+                tuple(receipts),
+                result=result,
+                checked_now=self._combined_tracked_delivery and references is not None,
             ):
                 stored += 1
         return stored

@@ -495,6 +495,7 @@ class BrowserWorkerHostManager:
         for optional in (
             "SMARTSITE_AI_REALTIME_DEVICE",
             "SMARTSITE_AI_TRACKED_FRAME_REQUEST_PROGRESS",
+            "SMARTSITE_AI_TRACKED_FRAME_COMBINED_DELIVERY",
             "EVIDENCE_LOCAL_ROOT",
         ):
             if optional in environ:

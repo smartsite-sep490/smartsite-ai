@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Any, Literal, Protocol
@@ -26,6 +29,7 @@ from smartsite_ai.inference.artifacts import (
     ArtifactValidationError,
     ModelArtifactSpec,
     VerifiedModelArtifact,
+    _has_link_like_component,
     verify_model_artifact,
 )
 from smartsite_ai.inference.ppe_profiles import (
@@ -34,6 +38,7 @@ from smartsite_ai.inference.ppe_profiles import (
     NOV26_12_CLASS_MAP,
     UNIFIED_PPE_15_PROFILE,
     ExperimentalPpeProfile,
+    PresentOnlyObjectProfile,
     SupplementalPpeProfile,
 )
 from smartsite_ai.inference.yolo import RawYoloDetection, Yolo11Detector
@@ -90,8 +95,10 @@ _NOV26_12_JSON_CLASS_MAP = {
     str(class_id): class_name for class_id, class_name in NOV26_12_CLASS_MAP
 }
 _MAX_SPEC_BYTES = 256 * 1024
+_MAX_PROMPT_EMBEDDING_BYTES = 1_048_576
 _NO_NUL_PATTERN = r"^[^\x00]+$"
 _MODEL_FAMILIES = frozenset({"yolo11n", "yolo11s", "yolo11m", "yolo11l", "yolo11x"})
+_YOLOE_MODEL_FAMILIES = frozenset({"yoloe11n", "yoloe11s", "yoloe11m", "yoloe11l", "yoloe11x"})
 _SECRET_FIELD_NAMES = frozenset(
     {"token", "password", "credential", "authorization", "apikey", "signedurl"}
 )
@@ -351,6 +358,223 @@ def load_yolo11_person_detector(
         runner_factory=runner_factory,
         require_yolo11_metadata=True,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class PresentOnlyArtifactSpec:
+    """Verified JSON spec pairing a pinned YOLOE .pt checkpoint and .npy prompt embeddings."""
+
+    artifact: ModelArtifactSpec
+    prompt_embedding_path: Path
+    prompt_embedding_sha256: str
+
+
+class _PresentOnlySpecDocument(_StrictFrozenModel):
+    artifact_id: str = Field(
+        alias="artifactId", min_length=1, max_length=128, pattern=_NO_NUL_PATTERN
+    )
+    version: str = Field(min_length=1, max_length=64, pattern=_NO_NUL_PATTERN)
+    model_family: str = Field(
+        alias="modelFamily", min_length=1, max_length=64, pattern=_NO_NUL_PATTERN
+    )
+    artifact_path: str = Field(
+        alias="artifactPath", min_length=1, max_length=1024, pattern=_NO_NUL_PATTERN
+    )
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    prompt_embedding_path: str = Field(
+        alias="promptEmbeddingPath", min_length=1, max_length=1024, pattern=_NO_NUL_PATTERN
+    )
+    prompt_embedding_sha256: str = Field(alias="promptEmbeddingSha256", pattern=r"^[0-9a-f]{64}$")
+    source_url: str = Field(
+        alias="sourceUrl", min_length=1, max_length=2048, pattern=_NO_NUL_PATTERN
+    )
+    license: str = Field(min_length=1, max_length=128, pattern=_NO_NUL_PATTERN)
+    class_map: dict[str, str] = Field(alias="classMap")
+    confidence_threshold: float = Field(alias="confidenceThreshold", ge=0.0, le=1.0)
+    iou_threshold: float = Field(alias="iouThreshold", ge=0.0, le=1.0)
+    image_size: list[Annotated[int, Field(ge=1, le=16_384)]] = Field(
+        alias="imageSize", min_length=2, max_length=2
+    )
+    device: str = Field(min_length=1, max_length=128, pattern=_NO_NUL_PATTERN)
+
+    @field_validator("model_family")
+    @classmethod
+    def validate_yoloe11_family(cls, value: str) -> str:
+        if value not in _YOLOE_MODEL_FAMILIES:
+            raise ValueError("modelFamily must be an exact yoloe11 detector family")
+        return value
+
+    @field_validator("artifact_path", "prompt_embedding_path")
+    @classmethod
+    def validate_absolute_path(cls, value: str) -> str:
+        if not Path(value).is_absolute():
+            raise ValueError("artifact and prompt embedding paths must be absolute local paths")
+        return value
+
+    @field_validator("source_url")
+    @classmethod
+    def validate_source_url(cls, value: str) -> str:
+        parsed = urlsplit(value)
+        if (
+            parsed.scheme != "https"
+            or not parsed.netloc
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("sourceUrl must be a public HTTPS URL without credentials or query")
+        return value
+
+    @field_validator("class_map")
+    @classmethod
+    def validate_mhh3_prompt_map(cls, value: dict[str, str]) -> dict[str, str]:
+        if set(value.keys()) != {"0", "1", "2"} or any(
+            not isinstance(name, str) or not name.strip() for name in value.values()
+        ):
+            raise ValueError(
+                "classMap must match the exact 3-prompt yoloe-present-mhh-3 taxonomy (keys 0, 1, 2)"
+            )
+        return value
+
+
+PresentOnlyRunnerFactory = Callable[[PresentOnlyArtifactSpec], LoadedYoloRunnerProtocol]
+
+
+def load_present_only_artifact_spec(
+    path: Path, *, profile: PresentOnlyObjectProfile = "yoloe-present-mhh-3"
+) -> PresentOnlyArtifactSpec:
+    """Read a strict opt-in pinned YOLOE (.pt + .npy) present-only artifact spec."""
+
+    if profile != "yoloe-present-mhh-3":
+        raise ArtifactValidationError("unsupported present-only object profile")
+    raw = _read_bounded_json(path)
+    _reject_secret_fields(raw)
+    if not isinstance(raw, dict):
+        raise ArtifactValidationError("artifact spec must be a JSON object")
+    try:
+        document = _PresentOnlySpecDocument.model_validate(raw)
+        artifact_spec = ModelArtifactSpec.model_validate(
+            {
+                "artifact_id": document.artifact_id,
+                "version": document.version,
+                "model_family": document.model_family,
+                "artifact_path": Path(document.artifact_path),
+                "sha256": document.sha256,
+                "source_url": document.source_url,
+                "license": document.license,
+                "class_map": tuple(
+                    sorted((int(key), name) for key, name in document.class_map.items())
+                ),
+                "confidence_threshold": document.confidence_threshold,
+                "iou_threshold": document.iou_threshold,
+                "image_size": tuple(document.image_size),
+                "device": document.device,
+            }
+        )
+    except ValidationError as error:
+        raise ArtifactValidationError(f"invalid present-only artifact spec: {error}") from error
+    return PresentOnlyArtifactSpec(
+        artifact=artifact_spec,
+        prompt_embedding_path=Path(document.prompt_embedding_path),
+        prompt_embedding_sha256=document.prompt_embedding_sha256,
+    )
+
+
+def _verify_prompt_embedding_file(path: Path, expected_sha256: str) -> None:
+    if not path.is_absolute():
+        raise ArtifactValidationError("prompt embedding path must be absolute")
+    try:
+        if _has_link_like_component(path):
+            raise ArtifactValidationError(
+                "prompt embedding path must not traverse a symlink, junction, or reparse point"
+            )
+    except ArtifactValidationError:
+        raise
+    except OSError as error:
+        raise ArtifactValidationError(
+            "prompt embedding path boundary cannot be inspected"
+        ) from error
+    if not path.exists():
+        raise ArtifactNotFoundError("prompt embedding file does not exist")
+    if not path.is_file():
+        raise ArtifactValidationError("prompt embedding path must be a regular file")
+    try:
+        resolved_path = path.resolve(strict=True)
+        with resolved_path.open("rb") as embedding_file:
+            raw = embedding_file.read(_MAX_PROMPT_EMBEDDING_BYTES + 1)
+    except FileNotFoundError as error:
+        raise ArtifactNotFoundError("prompt embedding file does not exist") from error
+    except OSError as error:
+        raise ArtifactValidationError("prompt embedding file cannot be read") from error
+    if len(raw) > _MAX_PROMPT_EMBEDDING_BYTES:
+        raise ArtifactValidationError("prompt embedding file exceeds the 1 MiB limit")
+    actual_sha = hashlib.sha256(raw).hexdigest()
+    if not hmac.compare_digest(expected_sha256, actual_sha):
+        raise ArtifactValidationError("prompt embedding SHA-256 checksum mismatch")
+
+
+def load_yoloe_present_only_artifact(
+    spec: PresentOnlyArtifactSpec,
+    *,
+    runner_factory: PresentOnlyRunnerFactory,
+) -> LoadedDetectorStack:
+    """Verify and load an already-validated pinned YOLOE (.pt + .npy) spec without re-reading."""
+
+    if spec.artifact.model_family not in _YOLOE_MODEL_FAMILIES:
+        raise ArtifactValidationError("modelFamily must be an exact yoloe11 detector family")
+    if tuple(sorted(cid for cid, _ in spec.artifact.class_map)) != (0, 1, 2) or any(
+        not name.strip() for _, name in spec.artifact.class_map
+    ):
+        raise ArtifactValidationError(
+            "classMap must match the exact 3-prompt yoloe-present-mhh-3 taxonomy (keys 0, 1, 2)"
+        )
+    if len(spec.prompt_embedding_sha256) != 64 or any(
+        ch not in "0123456789abcdef" for ch in spec.prompt_embedding_sha256
+    ):
+        raise ArtifactValidationError(
+            "promptEmbeddingSha256 must be a 64-character lowercase hex SHA-256"
+        )
+    _verify_prompt_embedding_file(spec.prompt_embedding_path, spec.prompt_embedding_sha256)
+    artifact = verify_model_artifact(spec.artifact)
+    runner = runner_factory(spec)
+    try:
+        runner.load(artifact)
+        metadata = _provider_metadata(runner.provider_metadata)
+        _validate_yoloe_provider_matches_spec(metadata, artifact)
+        detector = Yolo11Detector(artifact, runner)
+    except BaseException:
+        _close_safely(runner)
+        raise
+
+    class_map = MappingProxyType(dict(artifact.class_map))
+    return detector, runner, artifact, class_map
+
+
+def load_yoloe_present_only_detector(
+    path: Path,
+    *,
+    runner_factory: PresentOnlyRunnerFactory,
+    profile: PresentOnlyObjectProfile = "yoloe-present-mhh-3",
+) -> LoadedDetectorStack:
+    """Verify and load an opted-in pinned YOLOE (.pt + .npy) present-only detector."""
+
+    spec = load_present_only_artifact_spec(path, profile=profile)
+    return load_yoloe_present_only_artifact(spec, runner_factory=runner_factory)
+
+
+def _validate_yoloe_provider_matches_spec(
+    metadata: ProviderModelMetadata, artifact: VerifiedModelArtifact
+) -> None:
+    if metadata.architecture != "yoloe11":
+        raise ArtifactValidationError("provider metadata does not prove a YOLOE-11 architecture")
+    if metadata.task not in {"detect", "segment"}:
+        raise ArtifactValidationError("provider metadata does not prove a supported YOLOE task")
+    if metadata.model_family != artifact.model_family:
+        raise ArtifactValidationError("provider metadata model family contradicts artifact spec")
+    expected_class_map = {str(class_id): class_name for class_id, class_name in artifact.class_map}
+    if dict(metadata.class_map) != expected_class_map:
+        raise ArtifactValidationError("provider metadata class map contradicts artifact spec")
 
 
 def load_yolo11_supplemental_detector(

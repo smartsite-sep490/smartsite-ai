@@ -9,6 +9,7 @@ from smartsite_ai.inference.ppe_profiles import (
     LEGACY_PPE_5_PROFILE,
     NOV26_12_CLASS_MAP,
     UNIFIED_PPE_15_PROFILE,
+    YOLOE_PRESENT_MHH_3_CANONICAL_MAP,
 )
 from smartsite_ai.inference.protocol import DetectorProtocol
 from smartsite_ai.ingestion.envelope import FrameEnvelope
@@ -186,8 +187,141 @@ class Nov26SupplementDetector:
         )
 
 
+class PresentOnlyObjectSupplementDetector:
+    """Adapt pinned 3-prompt YOLOE output strictly to positive Mask/Harness/Hook objects.
+
+    Emits ONLY canonical positive object classes ``11: Mask``, ``13: fullbody-Harness``,
+    and ``14: Lanyard-Hook`` for preview ``modelObjects`` (``OBJECT_DETECTION_ONLY``).
+    Never emits core ``0..4``, ``NO-Mask (12)``, ``MISSING``, wearing compliance, or
+    fall-arrest anchorage conclusions.
+    """
+
+    _CANONICAL_BY_INDEX: ClassVar[dict[int, tuple[int, str]]] = dict(
+        YOLOE_PRESENT_MHH_3_CANONICAL_MAP
+    )
+
+    def __init__(
+        self,
+        detector: DetectorProtocol,
+        *,
+        prompt_class_map: tuple[tuple[int, str], ...],
+        prompt_embedding_sha256: str,
+    ) -> None:
+        expected_ids = tuple(sorted(self._CANONICAL_BY_INDEX))
+        actual_ids = tuple(sorted(cid for cid, _ in prompt_class_map))
+        if actual_ids != expected_ids or any(not name.strip() for _, name in prompt_class_map):
+            raise ValueError("present-only prompt_class_map must match exact indices 0, 1, 2")
+        if len(prompt_embedding_sha256) != 64 or any(
+            ch not in "0123456789abcdef" for ch in prompt_embedding_sha256
+        ):
+            raise ValueError("prompt_embedding_sha256 must be a 64-character lowercase hex SHA-256")
+        self._detector = detector
+        self._prompt_class_map = dict(prompt_class_map)
+        self._prompt_embedding_sha256 = prompt_embedding_sha256
+
+    async def detect(self, frame: FrameEnvelope) -> DetectionBatch:
+        raw = await self._detector.detect(frame)
+        PersonAnchoredPpeDetector._require_frame(raw, frame)
+        mapped_detections: list[NormalizedDetection] = []
+        for detection in raw.detections:
+            expected_prompt = self._prompt_class_map.get(detection.class_id)
+            canonical = self._CANONICAL_BY_INDEX.get(detection.class_id)
+            if (
+                expected_prompt is None
+                or canonical is None
+                or detection.class_name != expected_prompt
+            ):
+                raise ValueError(
+                    "Supplemental class mapping must match pinned present-only taxonomy"
+                )
+            canonical_id, canonical_name = canonical
+            mapped_detections.append(
+                NormalizedDetection(
+                    class_id=canonical_id,
+                    class_name=canonical_name,
+                    confidence=detection.confidence,
+                    bounding_box=detection.bounding_box,
+                )
+            )
+        provenance = {
+            "adapter": "yoloe-present-mhh-3-v1",
+            "promptClassMap": [
+                [cid, self._prompt_class_map[cid]] for cid in sorted(self._prompt_class_map)
+            ],
+            "promptEmbeddingSha256": self._prompt_embedding_sha256,
+            "source": [raw.model_artifact_id, raw.model_version, raw.model_sha256],
+        }
+        digest = hashlib.sha256(
+            json.dumps(provenance, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        return DetectionBatch.from_frame(
+            frame,
+            model_artifact_id="present-only-object-supplement",
+            model_version="v1",
+            model_sha256=digest,
+            detections=tuple(mapped_detections),
+        )
+
+
+class CompositeSupplementalDetector:
+    """Combine multiple disjoint non-core supplemental detectors for SupplementalPpeDetector.
+
+    Preserves core ``0..4`` isolation by rejecting any core class ``< 5`` or overlapping
+    canonical class IDs across child supplements.
+    """
+
+    def __init__(self, supplements: tuple[DetectorProtocol, ...]) -> None:
+        if not supplements:
+            raise ValueError("CompositeSupplementalDetector requires at least one supplement")
+        self._supplements = tuple(supplements)
+
+    async def detect(self, frame: FrameEnvelope) -> DetectionBatch:
+        unified_classes = dict(UNIFIED_PPE_15_PROFILE.class_map)
+        merged: list[NormalizedDetection] = []
+        provenance_sources: list[list[str]] = []
+        claimed_classes: set[int] = set()
+        for supplement in self._supplements:
+            batch = await supplement.detect(frame)
+            PersonAnchoredPpeDetector._require_frame(batch, frame)
+            batch_classes: set[int] = set()
+            for detection in batch.detections:
+                if detection.class_id < 5:
+                    raise ValueError(
+                        "Composite supplemental detectors must emit non-core classes (>= 5) only"
+                    )
+                if unified_classes.get(detection.class_id) != detection.class_name:
+                    raise ValueError("Supplemental class mapping must match unified-ppe-15")
+                if detection.class_id in claimed_classes:
+                    raise ValueError(
+                        "Composite supplemental detectors have overlapping class ID "
+                        f"{detection.class_id}"
+                    )
+                batch_classes.add(detection.class_id)
+                merged.append(detection)
+            claimed_classes.update(batch_classes)
+            provenance_sources.append(
+                [batch.model_artifact_id, batch.model_version, batch.model_sha256]
+            )
+        provenance = {
+            "composition": "composite-supplemental-ppe-v1",
+            "supplements": provenance_sources,
+        }
+        digest = hashlib.sha256(
+            json.dumps(provenance, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        return DetectionBatch.from_frame(
+            frame,
+            model_artifact_id="composite-supplemental-ppe",
+            model_version="v1",
+            model_sha256=digest,
+            detections=tuple(merged),
+        )
+
+
 __all__ = [
+    "CompositeSupplementalDetector",
     "Nov26SupplementDetector",
     "PersonAnchoredPpeDetector",
+    "PresentOnlyObjectSupplementDetector",
     "SupplementalPpeDetector",
 ]

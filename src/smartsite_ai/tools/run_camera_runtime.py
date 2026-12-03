@@ -15,17 +15,25 @@ from uuid import UUID
 from smartsite_ai.browser_push_ingest_api import BrowserPushIngestBinding
 from smartsite_ai.config import Settings
 from smartsite_ai.inference.loading import (
+    PresentOnlyArtifactSpec,
+    load_present_only_artifact_spec,
     load_yolo11_detector,
     load_yolo11_person_detector,
     load_yolo11_supplemental_detector,
+    load_yoloe_present_only_artifact,
 )
 from smartsite_ai.inference.person_anchored import (
+    CompositeSupplementalDetector,
     Nov26SupplementDetector,
     PersonAnchoredPpeDetector,
+    PresentOnlyObjectSupplementDetector,
     SupplementalPpeDetector,
 )
 from smartsite_ai.inference.protocol import DetectorProtocol
-from smartsite_ai.inference.ultralytics_runner import UltralyticsYoloRunner
+from smartsite_ai.inference.ultralytics_runner import (
+    UltralyticsYoloePresentOnlyRunner,
+    UltralyticsYoloRunner,
+)
 from smartsite_ai.ingestion.browser_uplink import (
     BrowserPushFrameSource,
     BrowserUplinkFrameSource,
@@ -293,6 +301,7 @@ async def _run_manifest_report(
     backend_clients: list[BackendClient] = []
     runner: UltralyticsYoloRunner | None = None
     supplement_runner: UltralyticsYoloRunner | None = None
+    present_only_runner: UltralyticsYoloePresentOnlyRunner | None = None
     person_runner: UltralyticsYoloRunner | None = None
     observers: dict[str, CameraPreviewObserver] = {}
     browser_push_source: BrowserPushFrameSource | None = None
@@ -379,17 +388,19 @@ async def _run_manifest_report(
         return failure
 
     async def open_model() -> DetectorProtocol:
-        nonlocal runner, supplement_runner, person_runner
+        nonlocal runner, supplement_runner, present_only_runner, person_runner
         detector, loaded_runner, _artifact, _class_map = load_yolo11_detector(
             bound.model_spec,
             runner_factory=UltralyticsYoloRunner,
             experimental_profile=bound.manifest.experimental_model_profile,
         )
         loaded_supplement_runner = None
+        loaded_present_only_runner = None
         loaded_person_runner = None
         try:
             if not isinstance(loaded_runner, UltralyticsYoloRunner):
                 raise TypeError("runtime detector loader returned an unexpected runner")
+            supplements: list[DetectorProtocol] = []
             if bound.supplement_model_spec is not None:
                 supplement_profile = bound.manifest.supplement_model_profile
                 if supplement_profile is None:
@@ -401,12 +412,49 @@ async def _run_manifest_report(
                 )
                 if not isinstance(loaded_supplement_runner, UltralyticsYoloRunner):
                     raise TypeError("runtime supplemental loader returned an unexpected runner")
-                detector = SupplementalPpeDetector(
-                    core=detector,
-                    supplement=Nov26SupplementDetector(
+                supplements.append(
+                    Nov26SupplementDetector(
                         raw_supplement,
                         emit_negatives=bound.manifest.supplement_emit_negatives,
-                    ),
+                    )
+                )
+            if bound.present_only_object_model_spec is not None:
+                present_profile = bound.manifest.present_only_object_model_profile
+                if present_profile is None:
+                    raise CameraRuntimeError("camera runtime manifest is invalid")
+                present_spec = load_present_only_artifact_spec(
+                    bound.present_only_object_model_spec,
+                    profile=present_profile,
+                )
+
+                def _yoloe_runner_factory(
+                    spec: PresentOnlyArtifactSpec,
+                ) -> UltralyticsYoloePresentOnlyRunner:
+                    return UltralyticsYoloePresentOnlyRunner(
+                        prompt_embedding_path=spec.prompt_embedding_path,
+                        prompt_embedding_sha256=spec.prompt_embedding_sha256,
+                        prompt_names=tuple(name for _, name in spec.artifact.class_map),
+                    )
+
+                raw_present, loaded_present_only_runner, _, _ = load_yoloe_present_only_artifact(
+                    present_spec,
+                    runner_factory=_yoloe_runner_factory,
+                )
+                if not isinstance(loaded_present_only_runner, UltralyticsYoloePresentOnlyRunner):
+                    raise TypeError("runtime present-only loader returned an unexpected runner")
+                supplements.append(
+                    PresentOnlyObjectSupplementDetector(
+                        raw_present,
+                        prompt_class_map=present_spec.artifact.class_map,
+                        prompt_embedding_sha256=present_spec.prompt_embedding_sha256,
+                    )
+                )
+            if len(supplements) == 1:
+                detector = SupplementalPpeDetector(core=detector, supplement=supplements[0])
+            elif len(supplements) > 1:
+                detector = SupplementalPpeDetector(
+                    core=detector,
+                    supplement=CompositeSupplementalDetector(tuple(supplements)),
                 )
             if bound.person_model_spec is not None:
                 persons, loaded_person_runner, _, _ = load_yolo11_person_detector(
@@ -417,7 +465,14 @@ async def _run_manifest_report(
                 detector = PersonAnchoredPpeDetector(ppe=detector, persons=persons)
             shared = (
                 SerializingDetector(detector)
-                if loaded_person_runner is not None or loaded_supplement_runner is not None
+                if any(
+                    item is not None
+                    for item in (
+                        loaded_person_runner,
+                        loaded_supplement_runner,
+                        loaded_present_only_runner,
+                    )
+                )
                 else share_detector(detector, loaded_runner)
             )
             warmup_camera = bound.cameras[0]
@@ -435,12 +490,16 @@ async def _run_manifest_report(
                 _close_if_closable(loaded_person_runner)
             finally:
                 try:
-                    _close_if_closable(loaded_supplement_runner)
+                    _close_if_closable(loaded_present_only_runner)
                 finally:
-                    _close_if_closable(loaded_runner)
+                    try:
+                        _close_if_closable(loaded_supplement_runner)
+                    finally:
+                        _close_if_closable(loaded_runner)
             raise
         runner = loaded_runner
         supplement_runner = loaded_supplement_runner
+        present_only_runner = loaded_present_only_runner
         person_runner = loaded_person_runner
         return shared
 
@@ -450,11 +509,15 @@ async def _run_manifest_report(
                 person_runner.close()
         finally:
             try:
-                if supplement_runner is not None:
-                    supplement_runner.close()
+                if present_only_runner is not None:
+                    present_only_runner.close()
             finally:
-                if runner is not None:
-                    runner.close()
+                try:
+                    if supplement_runner is not None:
+                        supplement_runner.close()
+                finally:
+                    if runner is not None:
+                        runner.close()
 
     def build_sessions(detector: DetectorProtocol) -> tuple[CameraSession, ...]:
         def backend_client_factory() -> BackendClient:
@@ -500,6 +563,7 @@ async def _run_manifest_report(
             experimental_model_profile=bound.manifest.experimental_model_profile,
             supplement_model_profile=bound.manifest.supplement_model_profile,
             supplement_emit_negatives=bound.manifest.supplement_emit_negatives,
+            present_only_object_model_profile=bound.manifest.present_only_object_model_profile,
             observation_schema_version=bound.manifest.observation_schema_version,
             preview_observers=observers if preview_port is not None else None,
         )

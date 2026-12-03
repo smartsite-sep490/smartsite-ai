@@ -12,7 +12,11 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from smartsite_ai.inference.ppe_profiles import ExperimentalPpeProfile, SupplementalPpeProfile
+from smartsite_ai.inference.ppe_profiles import (
+    ExperimentalPpeProfile,
+    PresentOnlyObjectProfile,
+    SupplementalPpeProfile,
+)
 from smartsite_ai.ingestion.config import (
     _DEVICE_INDEX_RE,
     StreamConfig,
@@ -183,6 +187,12 @@ class CameraRuntimeManifest(_StrictModel):
     supplement_emit_negatives: bool = Field(
         default=False, alias="supplementEmitNegatives", strict=True
     )
+    present_only_object_model_spec: str | None = Field(
+        default=None, alias="presentOnlyObjectModelSpec", min_length=1, max_length=1024
+    )
+    present_only_object_model_profile: PresentOnlyObjectProfile | None = Field(
+        default=None, alias="presentOnlyObjectModelProfile"
+    )
     experimental_model_profile: ExperimentalPpeProfile | None = Field(
         default=None, alias="experimentalModelProfile"
     )
@@ -214,6 +224,15 @@ class CameraRuntimeManifest(_StrictModel):
             self.experimental_model_profile is not None
             or self.observation_schema_version != "1.1.0"
             or not _is_portable_absolute_path(self.supplement_model_spec)
+        ):
+            raise ValueError("camera runtime manifest is invalid")
+        if (self.present_only_object_model_spec is None) != (
+            self.present_only_object_model_profile is None
+        ):
+            raise ValueError("camera runtime manifest is invalid")
+        if self.present_only_object_model_spec is not None and (
+            self.experimental_model_profile is not None
+            or not _is_portable_absolute_path(self.present_only_object_model_spec)
         ):
             raise ValueError("camera runtime manifest is invalid")
         if (
@@ -274,12 +293,14 @@ class BoundManifest:
         model_spec: Path,
         person_model_spec: Path | None = None,
         supplement_model_spec: Path | None = None,
+        present_only_object_model_spec: Path | None = None,
     ) -> None:
         self.manifest = manifest
         self.cameras = cameras
         self.model_spec = model_spec
         self.person_model_spec = person_model_spec
         self.supplement_model_spec = supplement_model_spec
+        self.present_only_object_model_spec = present_only_object_model_spec
 
 
 def parse_manifest(document: object) -> CameraRuntimeManifest:
@@ -316,6 +337,13 @@ def bind_manifest(
     supplement_model_spec = (
         _existing_file(Path(manifest.supplement_model_spec), "supplement model spec")
         if manifest.supplement_model_spec is not None
+        else None
+    )
+    present_only_object_model_spec = (
+        _existing_file(
+            Path(manifest.present_only_object_model_spec), "present-only object model spec"
+        )
+        if manifest.present_only_object_model_spec is not None
         else None
     )
     bound: list[BoundCamera] = []
@@ -363,6 +391,7 @@ def bind_manifest(
         model_spec=model_spec,
         person_model_spec=person_model_spec,
         supplement_model_spec=supplement_model_spec,
+        present_only_object_model_spec=present_only_object_model_spec,
     )
 
 

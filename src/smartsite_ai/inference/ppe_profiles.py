@@ -5,6 +5,16 @@ from typing import Literal
 
 ExperimentalPpeProfile = Literal["native-ppe-10", "unified-ppe-15"]
 SupplementalPpeProfile = Literal["nov26-12"]
+PresentOnlyObjectProfile = Literal["yoloe-present-mhh-3"]
+
+# Fixed canonical PRESENT_ONLY object mapping for the single-pass 3-prompt YOLOE supplement.
+# Indices 0..2 map strictly to canonical positive object classes (never core 0..4, never NO-Mask 12,
+# never MISSING, and never wearing/anchorage/compliance decisions).
+YOLOE_PRESENT_MHH_3_CANONICAL_MAP: tuple[tuple[int, tuple[int, str]], ...] = (
+    (0, (11, "Mask")),
+    (1, (13, "fullbody-Harness")),
+    (2, (14, "Lanyard-Hook")),
+)
 
 NOV26_12_CLASS_MAP: tuple[tuple[int, str], ...] = (
     (0, "helmet"),
@@ -95,6 +105,64 @@ UNIFIED_PPE_15_PROFILE = PpeModelProfile(
     explicit_missing_items=("HARD_HAT", "SAFETY_VEST", "GLOVES", "BOOTS", "GOGGLES"),
     experimental=True,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class ComposedRuntimeCapabilities:
+    """Truthful capability summary derived from composed detector taxonomies."""
+
+    core_profile: str
+    wearer_policy_items: tuple[str, ...]
+    object_preview_only_items: tuple[str, ...]
+    supports_v18_mask_wire: bool
+
+
+def composed_runtime_capabilities(
+    *,
+    experimental_model_profile: ExperimentalPpeProfile | None,
+    supplement_model_profile: SupplementalPpeProfile | None,
+    supplement_emit_negatives: bool,
+    present_only_object_model_profile: PresentOnlyObjectProfile | None = None,
+) -> ComposedRuntimeCapabilities:
+    """Derive actual runtime capabilities without silently claiming unified-15 core weights."""
+
+    if experimental_model_profile is not None:
+        if supplement_model_profile is not None or present_only_object_model_profile is not None:
+            raise ValueError("experimental profile cannot combine with supplemental profiles")
+        profile = experimental_ppe_profile(experimental_model_profile)
+        preview_only = (
+            ("MASK", "FULL_BODY_HARNESS", "LANYARD_HOOK")
+            if profile == UNIFIED_PPE_15_PROFILE
+            else ()
+        )
+        return ComposedRuntimeCapabilities(
+            core_profile=profile.name,
+            wearer_policy_items=profile.present_items,
+            object_preview_only_items=preview_only,
+            supports_v18_mask_wire=profile == UNIFIED_PPE_15_PROFILE,
+        )
+
+    wearer_items: list[str] = ["HARD_HAT", "SAFETY_VEST"]
+    preview_only_items: list[str] = []
+    if supplement_model_profile == "nov26-12":
+        if supplement_emit_negatives:
+            wearer_items.extend(("GLOVES", "BOOTS", "GOGGLES"))
+        else:
+            preview_only_items.extend(("GLOVES", "BOOTS", "GOGGLES"))
+    elif supplement_model_profile is not None:
+        raise ValueError("unsupported supplemental PPE profile")
+
+    if present_only_object_model_profile == "yoloe-present-mhh-3":
+        preview_only_items.extend(("MASK", "FULL_BODY_HARNESS", "LANYARD_HOOK"))
+    elif present_only_object_model_profile is not None:
+        raise ValueError("unsupported present-only object profile")
+
+    return ComposedRuntimeCapabilities(
+        core_profile=LEGACY_PPE_5_PROFILE.name,
+        wearer_policy_items=tuple(wearer_items),
+        object_preview_only_items=tuple(preview_only_items),
+        supports_v18_mask_wire=False,
+    )
 
 
 def experimental_ppe_profile(name: ExperimentalPpeProfile | None) -> PpeModelProfile:

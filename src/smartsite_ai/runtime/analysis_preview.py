@@ -45,6 +45,11 @@ def _validated_model_objects(item: AnalysisFrame) -> dict[str, Any] | None:
     ):
         raise ValueError("Raw preview class mapping does not match unified-ppe-15")
     return {
+        # Legacy immutable v1 preview envelope identifier kept fixed at "yolo11s" for Backend/Web
+        # wire compatibility (including composed runtimes that pair legacy-ppe-5 with nov26-12 and
+        # opt-in yoloe-present-mhh-3). It is NOT a single-weight family claim; true composed
+        # provenance (core, supplement, YOLOE .pt, and pinned .npy digest) lives in artifactId +
+        # artifactSha256.
         "modelFamily": "yolo11s",
         "experimental": True,
         "scope": "OBJECT_DETECTION_ONLY",

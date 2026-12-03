@@ -1229,3 +1229,31 @@ blocking new starts and port reuse without PID adoption). Full container restart
 children in its PID namespace so operators may remove stale `*-owner.json` markers
 only after verifying no container/worker survived; a plain OS host restart cannot
 assume old children died and requires explicit operator process reconciliation.
+
+### Opt-in composed demo present-only object supplement (`yoloe-present-mhh-3`)
+
+A `legacy-ppe-5` camera runtime manifest (standalone or paired with `supplementModelProfile: "nov26-12"`)
+may opt into `presentOnlyObjectModelSpec` + `presentOnlyObjectModelProfile: "yoloe-present-mhh-3"`
+(default OFF / `None`). This loads a pinned local YOLOE checkpoint `.pt` together with a pinned
+SHA-256-verified `.npy` float text-embedding tensor (`allow_pickle`-free, zero `clip` dependency or
+network downloads at runtime) and maps indices `0..2` strictly to canonical positive object classes
+`11: Mask`, `13: fullbody-Harness`, and `14: Lanyard-Hook` in preview `modelObjects`
+(`scope: "OBJECT_DETECTION_ONLY"`).
+
+Truthful boundaries:
+- Core `legacy-ppe-5` (`0..4`) weights, preprocessing, and `v1.7.0` five-PPE wearer policy ingestion
+  remain unchanged; the runtime never claims core `unified-ppe-15` weights or enables `v1.8.0` Mask
+  policy writes from this profile.
+- Legacy preview envelope compatibility: immutable v1 preview and `overlay-metadata` payloads
+  retain the fixed field `modelObjects.modelFamily: "yolo11s"` strictly for Backend/Web wire
+  compatibility without changing the canonical wire contract. That legacy envelope field is NOT a
+  claim that every composed box comes from a single `yolo11s` checkpoint; exact composed provenance
+  (core `legacy-ppe-5`, `nov26-12`, YOLOE `.pt`, pinned `.npy` embedding digest, and prompt map) is
+  cryptographically bound in `modelObjects.artifactId` and `modelObjects.artifactSha256` (and
+  exposed structurally via `composed_runtime_capabilities(...)`).
+- `Mask`, `fullbody-Harness`, and `Lanyard-Hook` outputs from this adapter are strictly positive
+  object proposals (`PRESENT_ONLY`) and NEVER emit `NO-Mask`, `MISSING`, wearing compliance,
+  or fall-arrest anchorage conclusions; absence never implies a violation.
+- Open-vocabulary `Lanyard-Hook` recall on small metal snap hooks remains an open gap (`0` hook boxes
+  on bounded non-frozen public verification samples) until a dedicated rights-cleared specialist
+  artifact is qualified.

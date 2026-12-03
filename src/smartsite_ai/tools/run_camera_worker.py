@@ -217,7 +217,9 @@ async def run_worker(args: argparse.Namespace, *, settings: Settings | None = No
         )
         runner = loaded_runner
         try:
-            frame_source = OpenCvFrameSource(source_config)
+            frame_source = OpenCvFrameSource(
+                source_config, live_read_attempts=3 if source_config.is_live else 1
+            )
             if generation is not None:
                 frame_source = GenerationBoundSource(frame_source, generation)
                 poller.enable_generation_ack(frame_source)

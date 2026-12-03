@@ -131,7 +131,7 @@ def test_single_cli_optin_keeps_default_off_and_reaches_worker_before_any_source
             cli, "load_yolo11_detector", lambda *a, **k: (SimpleNamespace(), runner, None, None)
         )
         source = SimpleNamespace(source_id="synthetic", is_connected=False)
-        monkeypatch.setattr(cli, "OpenCvFrameSource", lambda config: source)
+        monkeypatch.setattr(cli, "OpenCvFrameSource", lambda config, **_kwargs: source)
 
         async def inspect(worker, poller):
             assert worker._partitioned_frame_delivery is enabled

@@ -605,7 +605,7 @@ def test_run_manifest_warms_loaded_runners_before_opening_source_with_discarded_
     )
 
     class _RecordingSource:
-        def __init__(self, config: object) -> None:
+        def __init__(self, config: object, **_kwargs: object) -> None:
             events.append("source:construct")
             self.config = config
 

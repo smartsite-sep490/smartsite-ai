@@ -1272,3 +1272,12 @@ atomically with removing the pending frame. Network retries keep the same event 
 A pending result cannot advance tracking, and a review-only result requires trusted source recovery.
 Keep the option off until the canonical contract, Backend and paired AI consumer have passed their
 release checks; protocol tests alone do not prove live video or inference performance.
+
+### Bounded empty-read recovery in monitoring workers
+
+Both camera runtime entrypoints try up to three reads on the same open LIVE capture,
+with 100 ms pauses between empty reads. Recovered frames retain the capture session and
+advance sequence only for actual images. This is not a reconnect or generation renewal;
+persistent read failure still reaches the existing worker failure/recovery path. REPLAY
+EOF and browser-uplink capture are unchanged. Native decoder/socket stalls have their own
+I/O timeout and are not made bounded by these retry pauses.

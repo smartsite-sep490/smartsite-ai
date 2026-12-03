@@ -528,7 +528,7 @@ async def _run_manifest_report(
         def source_factory(config: StreamConfig) -> OpenCvFrameSource | BrowserUplinkFrameSource:
             assignment = browser_assignment
             if assignment is None:
-                return OpenCvFrameSource(config)
+                return OpenCvFrameSource(config, live_read_attempts=3 if config.is_live else 1)
             backend = backend_client_factory()
 
             async def read_packet(after_sequence: int) -> dict[str, object] | None:

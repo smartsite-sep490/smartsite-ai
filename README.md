@@ -1257,3 +1257,18 @@ Truthful boundaries:
 - Open-vocabulary `Lanyard-Hook` recall on small metal snap hooks remains an open gap (`0` hook boxes
   on bounded non-frozen public verification samples) until a dedicated rights-cleared specialist
   artifact is qualified.
+
+### Combined tracked delivery
+
+After the compatible Backend `POST /api/v1/integrations/ai/tracked-parts/deliver` release,
+operators can enable `SMARTSITE_AI_TRACKED_FRAME_REQUEST_PROGRESS=true` and
+`SMARTSITE_AI_TRACKED_FRAME_COMBINED_DELIVERY=true` with Backend `REQUEST_DRIVEN` recovery.
+Both AI options default to false. Source and browser-worker launchers forward them to their
+children; models, camera policies and continuity limits stay unchanged.
+
+The combined call returns a raw receipt plus an explicit sealed, pending or review-only outcome.
+Only an exact matched seal and a complete set of original part receipts commit a local predecessor,
+atomically with removing the pending frame. Network retries keep the same event IDs and bytes.
+A pending result cannot advance tracking, and a review-only result requires trusted source recovery.
+Keep the option off until the canonical contract, Backend and paired AI consumer have passed their
+release checks; protocol tests alone do not prove live video or inference performance.

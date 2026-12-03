@@ -16,8 +16,9 @@ from smartsite_ai.domain.configuration_bundle import _reject_duplicate_json_keys
 from smartsite_ai.domain.event_delivery_context import EventDeliveryContext
 from smartsite_ai.domain.frame_evidence_receipt import FrameEvidenceReceipt
 from smartsite_ai.domain.observations import TechnicalObservationEvent, validate_uuid_str
-from smartsite_ai.domain.tracked_frame_result import TrackedFrameResult
+from smartsite_ai.domain.tracked_frame_result import TrackedFrameReferences, TrackedFrameResult
 from smartsite_ai.domain.tracked_observations import validate_tracked_wire_event
+from smartsite_ai.domain.tracked_part_delivery import SealedDeliveryFrame, TrackedPartDelivery
 from smartsite_ai.domain.tracked_raw_receipt import TrackedRawReceipt
 from smartsite_ai.integrations.worker_generation import WorkerGenerationCredential
 
@@ -275,14 +276,10 @@ class BackendClient:
             headers,
         )
 
-    async def post_tracked_part(
-        self, credential: WorkerGenerationCredential, wire: bytes
-    ) -> TrackedRawReceipt:
-        """Send original validated bytes once; the durable outbox owns transient retry.
-
-        Backend decides whether an original pending claim is still admissible.
-        This delivery credential never authorizes a new source connection.
-        """
+    @staticmethod
+    def _tracked_part_binding(
+        credential: WorkerGenerationCredential, wire: bytes
+    ) -> tuple[str, str, EventDeliveryContext, dict[str, Any]]:
         if not isinstance(wire, bytes):
             raise TypeError("Tracked part must be original bytes")
         if len(wire) > 1024 * 1024:
@@ -312,6 +309,17 @@ class BackendClient:
             raise BoundDeliveryCredentialUnavailable(
                 "Original generation credential is unavailable"
             )
+        return event_id, payload_hash, context, event
+
+    async def post_tracked_part(
+        self, credential: WorkerGenerationCredential, wire: bytes
+    ) -> TrackedRawReceipt:
+        """Send original validated bytes once; the durable outbox owns transient retry.
+
+        Backend decides whether an original pending claim is still admissible.
+        This delivery credential never authorizes a new source connection.
+        """
+        event_id, payload_hash, context, _event = self._tracked_part_binding(credential, wire)
 
         origin = self._base_url.removesuffix(INGESTION_ENDPOINT_PATH)
         headers = self._get_headers()
@@ -335,6 +343,58 @@ class BackendClient:
         except ValueError:
             raise ValueError("Tracked raw receipt is invalid or does not match") from None
         return receipt
+
+    async def deliver_tracked_part(
+        self,
+        credential: WorkerGenerationCredential,
+        wire: bytes,
+        *,
+        references: TrackedFrameReferences,
+    ) -> TrackedPartDelivery:
+        """Store and request admission in one call, keeping original retry bytes.
+
+        Pending and review-only responses are receipts, never predecessor seals.
+        The caller still owns durable head confirmation after receipt persistence.
+        """
+        event_id, payload_hash, context, event = self._tracked_part_binding(credential, wire)
+        if not isinstance(references, TrackedFrameReferences):
+            raise TypeError("Tracked frame references are required")
+        if references.sequence_number != event["framePartition"]["sequenceNumber"]:
+            raise ValueError("Tracked delivery sequence does not match the original frame")
+        origin = self._base_url.removesuffix(INGESTION_ENDPOINT_PATH)
+        headers = self._get_headers()
+        headers["x-worker-generation-secret"] = credential.secret.get_secret_value()
+        headers["accept-encoding"] = "identity"
+        client = await self._get_client()
+        async with client.stream(
+            "POST",
+            f"{origin}/api/v1/integrations/ai/tracked-parts/deliver",
+            content=wire,
+            headers=headers,
+            follow_redirects=False,
+        ) as response:
+            if 300 <= response.status_code < 400:
+                raise ValueError("Tracked part delivery must not redirect")
+            body = await self._read_tracked_json(
+                response, limit=1_048_576, label="Tracked part delivery"
+            )
+        try:
+            delivered = TrackedPartDelivery.model_validate(
+                json.loads(body, object_pairs_hook=_reject_duplicate_json_keys)
+            )
+            delivered.receipt.require_match(
+                event_id, payload_hash, context.binding_hash(payload_hash)
+            )
+            if isinstance(delivered.frame, SealedDeliveryFrame):
+                delivered.frame.result.require_match(
+                    references.scope_sha256,
+                    references.sequence_number,
+                    references.subject_references(),
+                    set(references.retired_segment_ids),
+                )
+        except ValueError:
+            raise ValueError("Tracked part delivery is invalid or does not match") from None
+        return delivered
 
     async def upload_tracked_frame(
         self, credential: WorkerGenerationCredential, wire: bytes, image: bytes

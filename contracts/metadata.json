@@ -140,5 +140,16 @@
     "path": "contracts/schemas/v1/browser-worker-start.json",
     "sourcePath": "contracts/schemas/v1/browser-worker-start.json",
     "schemaSha256": "39b9b1393b99b68ae1c7630210d36fbfff03583ce18ee66caf3b9dd7bd379aa3"
+  },
+  "trackedPartDelivery": {
+    "schemaVersion": "1.0.0",
+    "sourceRepository": "smartsite-sep490/smartsite",
+    "sourceCommitSha": "3f23a2921ea37f1b5d027f331e073a75e0560c20",
+    "path": "contracts/schemas/v1/tracked-part-delivery-response.json",
+    "sourcePath": "contracts/schemas/v1/tracked-part-delivery-response.json",
+    "schemaSha256": "76a6fb79b1b3eee327b5e2556b378e8db7838727a6678563422f2bcb4060093b",
+    "examplePath": "contracts/examples/v1/tracked-part-delivery-responses.json",
+    "sourceExamplePath": "contracts/examples/v1/tracked-part-delivery-responses.json",
+    "exampleSha256": "02d5ab8b12e8d5a82e614491c545e00d770c07ba070c1d1ea76608bf8f7db975"
   }
 }

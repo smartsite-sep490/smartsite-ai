@@ -1,0 +1,70 @@
+{
+  "sealed": {
+    "schemaVersion": "1.0.0",
+    "kind": "TRACKED_PART_DELIVERED",
+    "receipt": {
+      "kind": "RAW_STORED",
+      "eventId": "11111111-1111-4111-8111-111111111111",
+      "payloadHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "bindingHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "frame": {
+      "status": "SEALED",
+      "result": {
+        "kind": "ADMITTED_TRACKED_FRAME",
+        "scopeSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "sequenceNumber": "0",
+        "subjects": [
+          {
+            "segmentId": "55555555-5555-4555-8555-555555555555",
+            "eventId": "11111111-1111-4111-8111-111111111111",
+            "personObservationIndex": 0
+          }
+        ],
+        "retiredSegmentIds": []
+      }
+    }
+  },
+  "pendingParts": {
+    "schemaVersion": "1.0.0",
+    "kind": "TRACKED_PART_DELIVERED",
+    "receipt": {
+      "kind": "RAW_STORED",
+      "eventId": "22222222-2222-4222-8222-222222222222",
+      "payloadHash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "bindingHash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    },
+    "frame": {
+      "status": "PENDING",
+      "reason": "PENDING_PARTS"
+    }
+  },
+  "pendingSourceGap": {
+    "schemaVersion": "1.0.0",
+    "kind": "TRACKED_PART_DELIVERED",
+    "receipt": {
+      "kind": "RAW_STORED",
+      "eventId": "33333333-3333-4333-8333-333333333333",
+      "payloadHash": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "bindingHash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    },
+    "frame": {
+      "status": "PENDING",
+      "reason": "SOURCE_GAP"
+    }
+  },
+  "reviewOnlySourceReviewOnly": {
+    "schemaVersion": "1.0.0",
+    "kind": "TRACKED_PART_DELIVERED",
+    "receipt": {
+      "kind": "RAW_STORED",
+      "eventId": "44444444-4444-4444-8444-444444444444",
+      "payloadHash": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+      "bindingHash": "9999999999999999999999999999999999999999999999999999999999999999"
+    },
+    "frame": {
+      "status": "REVIEW_ONLY",
+      "reason": "SOURCE_REVIEW_ONLY"
+    }
+  }
+}

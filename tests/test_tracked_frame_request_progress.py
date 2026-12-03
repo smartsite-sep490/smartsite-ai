@@ -628,8 +628,8 @@ def test_settings_tracked_frame_request_progress_defaults_false_and_reads_env(mo
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("enabled", [False, True])
-async def test_assemble_sessions_wires_request_tracked_frame_progress(tmp_path, enabled):
+@pytest.mark.parametrize("enabled,combined", [(False, False), (True, False), (True, True)])
+async def test_assemble_sessions_wires_request_tracked_frame_progress(tmp_path, enabled, combined):
     value, bundle = document(tmp_path)
     bound = bind_manifest(parse_manifest(value), {})
 
@@ -669,9 +669,11 @@ async def test_assemble_sessions_wires_request_tracked_frame_progress(tmp_path, 
             evidence_max_bytes=1_048_576,
             delivery_interval_seconds=0.05,
             request_tracked_frame_progress=enabled,
+            combined_tracked_frame_delivery=combined,
         )
         worker = sessions[0].worker
         assert worker._dispatcher._request_tracked_frame_progress is enabled
+        assert worker._dispatcher._combined_tracked_delivery is combined
         expected_delay = timedelta(0) if enabled else timedelta(milliseconds=100)
         assert worker._outbox._tracked_initial_result_delay == expected_delay
     finally:
@@ -687,20 +689,29 @@ def test_operator_and_browser_child_env_allowlists_forward_request_progress(tmp_
     profile_path, _doc, op_env = _operator_bundle(op_dir)
     _app, driver = op.build_operator_app(
         profile_path,
-        {**op_env, "SMARTSITE_AI_TRACKED_FRAME_REQUEST_PROGRESS": "true"},
+        {
+            **op_env,
+            "SMARTSITE_AI_TRACKED_FRAME_REQUEST_PROGRESS": "true",
+            "SMARTSITE_AI_TRACKED_FRAME_COMBINED_DELIVERY": "true",
+        },
     )
     assert driver.environment["SMARTSITE_AI_TRACKED_FRAME_REQUEST_PROGRESS"] == "true"
+    assert driver.environment["SMARTSITE_AI_TRACKED_FRAME_COMBINED_DELIVERY"] == "true"
 
     browser_dir = tmp_path / "browser"
     profile_path_b, _doc_b, b_env = browser_configure(
         browser_dir,
         browser_ports=[62041],
-        extra_env={"SMARTSITE_AI_TRACKED_FRAME_REQUEST_PROGRESS": "true"},
+        extra_env={
+            "SMARTSITE_AI_TRACKED_FRAME_REQUEST_PROGRESS": "true",
+            "SMARTSITE_AI_TRACKED_FRAME_COMBINED_DELIVERY": "true",
+        },
     )
     b_profile = op.load_operator_profile(profile_path_b)
     b_host = HostManifest.model_validate_json(b_profile.host_manifest.read_text(encoding="utf-8"))
     manager = BrowserWorkerHostManager(profile=b_profile, host=b_host, environ=b_env)
     assert manager._child_env["SMARTSITE_AI_TRACKED_FRAME_REQUEST_PROGRESS"] == "true"
+    assert manager._child_env["SMARTSITE_AI_TRACKED_FRAME_COMBINED_DELIVERY"] == "true"
 
 
 @pytest.mark.anyio

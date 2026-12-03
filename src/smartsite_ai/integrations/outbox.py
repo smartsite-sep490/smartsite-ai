@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import sqlite3
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -71,10 +74,45 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+DEFAULT_TRACKED_RESULT_POLL_INTERVAL_SECONDS = 0.25
+DEFAULT_TRACKED_RESULT_MAX_QUERIES_PER_SECOND = 8
+TRACKED_RESULT_RATE_WINDOW_SECONDS = 1.0
+
+
 def _require_aware_utc(value: datetime) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("outbox clock must return a timezone-aware datetime")
     return value.astimezone(UTC)
+
+
+def _parse_retry_after_seconds(
+    headers: httpx.Headers,
+    *,
+    now: float,
+    default_seconds: float,
+    max_seconds: float,
+) -> float:
+    """Parse HTTP Retry-After delta-seconds or HTTP-date, clamped cleanly to max_seconds."""
+    raw = headers.get("retry-after")
+    if raw is None:
+        return min(default_seconds, max_seconds)
+    raw = raw.strip()
+    if not raw:
+        return min(default_seconds, max_seconds)
+    try:
+        delay = float(raw)
+    except ValueError:
+        try:
+            target = parsedate_to_datetime(raw)
+        except (TypeError, ValueError, OverflowError):
+            return min(default_seconds, max_seconds)
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=UTC)
+        delta = target.astimezone(UTC).timestamp() - now
+        return min(max(0.0, delta), max_seconds)
+    if not math.isfinite(delay) or delay < 0:
+        return min(default_seconds, max_seconds)
+    return min(delay, max_seconds)
 
 
 class SqliteEventOutbox:
@@ -91,6 +129,10 @@ class SqliteEventOutbox:
         path: Path,
         *,
         clock: Callable[[], datetime] = _utc_now,
+        tracked_result_poll_interval: timedelta = timedelta(
+            seconds=DEFAULT_TRACKED_RESULT_POLL_INTERVAL_SECONDS
+        ),
+        tracked_result_max_queries_per_second: int = DEFAULT_TRACKED_RESULT_MAX_QUERIES_PER_SECOND,
     ) -> None:
         if not path.is_absolute():
             raise ValueError("outbox path must be absolute")
@@ -98,8 +140,25 @@ class SqliteEventOutbox:
             raise ValueError("outbox path must identify a SQLite file")
         if not path.parent.is_dir():
             raise ValueError("outbox parent directory must already exist")
+        if not isinstance(
+            tracked_result_poll_interval, timedelta
+        ) or tracked_result_poll_interval <= timedelta(0):
+            raise ValueError("tracked_result_poll_interval must be positive")
+        if (
+            type(tracked_result_max_queries_per_second) is not int
+            or not 1
+            <= tracked_result_max_queries_per_second
+            <= DEFAULT_TRACKED_RESULT_MAX_QUERIES_PER_SECOND
+        ):
+            raise ValueError(
+                "tracked_result_max_queries_per_second must be between 1 and "
+                f"{DEFAULT_TRACKED_RESULT_MAX_QUERIES_PER_SECOND}"
+            )
         self._path = path
         self._clock = clock
+        self._tracked_result_poll_interval = tracked_result_poll_interval
+        self._tracked_result_max_queries_per_second = tracked_result_max_queries_per_second
+        self._tracked_result_query_times: dict[tuple[str, str, str], deque[float]] = {}
         self._lock = asyncio.Lock()
         self._tracked_head_changed = asyncio.Event()
         self._initialized = False
@@ -635,6 +694,35 @@ class SqliteEventOutbox:
                 is not None
             )
 
+    def _prune_tracked_poll_window(
+        self, source: tuple[str, str, str], now: float
+    ) -> deque[float] | None:
+        bucket = self._tracked_result_query_times.get(source)
+        if bucket is None:
+            return None
+        window_start = now - TRACKED_RESULT_RATE_WINDOW_SECONDS
+        while bucket and (bucket[0] <= window_start or bucket[0] > now):
+            bucket.popleft()
+        if not bucket:
+            del self._tracked_result_query_times[source]
+            return None
+        return bucket
+
+    def _available_tracked_poll_budget(self, source: tuple[str, str, str], now: float) -> int:
+        bucket = self._prune_tracked_poll_window(source, now)
+        used = 0 if bucket is None else len(bucket)
+        return max(0, self._tracked_result_max_queries_per_second - used)
+
+    def _reserve_tracked_poll_slot(self, source: tuple[str, str, str], now: float) -> bool:
+        bucket = self._prune_tracked_poll_window(source, now)
+        if bucket is not None and len(bucket) >= self._tracked_result_max_queries_per_second:
+            return False
+        if bucket is None:
+            bucket = deque()
+            self._tracked_result_query_times[source] = bucket
+        bucket.append(now)
+        return True
+
     async def reconcile_tracked_frames(
         self, client: BackendClient, credential: WorkerGenerationCredential, *, limit: int
     ) -> int:
@@ -650,16 +738,24 @@ class SqliteEventOutbox:
         )
         await self.initialize()
         async with self._lock:
+            now_ts = _require_aware_utc(self._clock()).timestamp()
+            budget = self._available_tracked_poll_budget(source, now_ts)
+            if budget <= 0:
+                return 0
             rows = await asyncio.to_thread(
-                self._ready_tracked_frames_sync, source, now.timestamp(), limit
+                self._ready_tracked_frames_sync, source, now_ts, min(limit, budget)
             )
         resolved = 0
         for row in rows:
             now = _require_aware_utc(self._clock())
             credential.ensure_current(now)
-            if now.timestamp() >= row["expires_at"]:
+            now_ts = now.timestamp()
+            if now_ts >= row["expires_at"]:
                 continue
             references = TrackedFrameReferences.model_validate_json(row["references_json"])
+            async with self._lock:
+                if not self._reserve_tracked_poll_slot(source, now_ts):
+                    break
             result = await client.read_tracked_frame_result(
                 credential,
                 row["frame_id"],
@@ -682,13 +778,15 @@ class SqliteEventOutbox:
     def _ready_tracked_frames_sync(
         self, source: tuple[str, str, str], now: float, limit: int
     ) -> list[sqlite3.Row]:
+        cutoff = now - self._tracked_result_poll_interval.total_seconds()
         with self._connect() as connection:
             return connection.execute(
                 """SELECT frame_id, references_json, expires_at FROM tracked_frame_pending
                 WHERE camera_id = ? AND generation_id = ? AND session_id = ? AND expires_at > ?
                   AND (delivery_json IS NULL OR raw_stored = 1) AND references_json <> 'null'
+                  AND (last_checked = 0 OR last_checked <= ? OR last_checked > ?)
                 ORDER BY last_checked, rowid LIMIT ?""",
-                (*source, now, limit),
+                (*source, now, cutoff, now, limit),
             ).fetchall()
 
     def _finish_tracked_lookup_sync(
@@ -1198,6 +1296,7 @@ class OutboxDispatcher:
         self._retry_max = retry_max
         self._generation_credential = generation_credential
         self._tracked_evidence_upload = tracked_evidence_upload
+        self._tracked_backoff_until: float | None = None
 
     async def drain_tracked_once(self, *, limit: int) -> int:
         """Send one bounded batch. A failed part leaves the full frame retryable."""
@@ -1222,6 +1321,14 @@ class OutboxDispatcher:
         credential = self._generation_credential
         if credential is None:
             raise OutboxDeliveryBlocked("Tracked delivery requires the original credential")
+        now = _require_aware_utc(self._outbox._clock()).timestamp()
+        if self._tracked_backoff_until is not None:
+            max_delay = self._retry_max.total_seconds()
+            if self._tracked_backoff_until - now > max_delay:
+                self._tracked_backoff_until = now + max_delay
+            if now < self._tracked_backoff_until:
+                return
+            self._tracked_backoff_until = None
         try:
             # Resolve previously stored frames even if a later raw send fails.
             await self._outbox.reconcile_tracked_frames(self._backend, credential, limit=limit)
@@ -1230,6 +1337,16 @@ class OutboxDispatcher:
                 await self._outbox.reconcile_tracked_frames(self._backend, credential, limit=limit)
         except httpx.HTTPStatusError as error:
             status = error.response.status_code
+            if status == 429:
+                retry_now = _require_aware_utc(self._outbox._clock()).timestamp()
+                delay = _parse_retry_after_seconds(
+                    error.response.headers,
+                    now=retry_now,
+                    default_seconds=self._retry_base.total_seconds(),
+                    max_seconds=self._retry_max.total_seconds(),
+                )
+                self._tracked_backoff_until = retry_now + delay
+                return
             if status not in (408, 429) and not 500 <= status < 600:
                 raise
         except (httpx.TransportError, TimeoutError):

@@ -835,7 +835,9 @@ async def test_v2_policy_bundle_preview_retains_confirmed_ppe_and_isolates_gap_r
             "profileSha256": "b" * 64,
         }
     )
-    outbox = SqliteEventOutbox((tmp_path / "outbox-v2.sqlite").resolve())
+    base_now = datetime.now(UTC)
+    now = base_now
+    outbox = SqliteEventOutbox((tmp_path / "outbox-v2.sqlite").resolve(), clock=lambda: now)
     delivered_missing_ppe: list[list[tuple[str, str, str | None]]] = []
     seals: dict[str, dict[str, object]] = {}
 
@@ -942,6 +944,7 @@ async def test_v2_policy_bundle_preview_retains_confirmed_ppe_and_isolates_gap_r
                 height=480,
                 payload=bytes([20, 40, 60]) * 640 * 480,
             )
+            now = base_now + timedelta(seconds=offset)
             await worker._process_frame(source)
             await dispatcher.drain_once()
             await dispatcher.drain_once()

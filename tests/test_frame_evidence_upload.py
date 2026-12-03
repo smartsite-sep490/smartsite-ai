@@ -289,8 +289,9 @@ async def test_uploader_validates_root_link_changed_file_uri_and_missing_frame(
 
 @pytest.mark.anyio
 async def test_outbox_uploads_evidence_before_each_raw_part_and_still_requires_seal(tmp_path):
+    now = NOW
     parts, _, _, context, credential, refs = _live_two_part_frame(tmp_path)
-    outbox = SqliteEventOutbox(tmp_path / "outbox.sqlite", clock=lambda: NOW)
+    outbox = SqliteEventOutbox(tmp_path / "outbox.sqlite", clock=lambda: now)
     await outbox.enqueue_tracked_parts(
         credential,
         context,
@@ -372,6 +373,7 @@ async def test_outbox_uploads_evidence_before_each_raw_part_and_still_requires_s
         )
 
         sealed = True
+        now = NOW + timedelta(seconds=1)
         await dispatcher.drain_once(limit=2)
 
     assert call_log[4:] == [("SEAL_CHECK", frame_id), ("SEAL_CHECK", frame_id)]

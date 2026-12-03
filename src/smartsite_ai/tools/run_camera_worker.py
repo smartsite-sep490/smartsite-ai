@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
 
@@ -169,7 +169,9 @@ async def run_worker(args: argparse.Namespace, *, settings: Settings | None = No
     outbox_path = _absolute_outbox_path(args.outbox)
     source = _resolve_source(args.source, runtime_settings)
     generation = None
-    outbox = SqliteEventOutbox(outbox_path)
+    outbox = SqliteEventOutbox(
+        outbox_path, tracked_initial_result_delay=timedelta(milliseconds=100)
+    )
     credential_file = getattr(args, "generation_credential_file", None)
     if credential_file is not None:
         generation = load_worker_generation(credential_file, args.camera_id, now=datetime.now(UTC))

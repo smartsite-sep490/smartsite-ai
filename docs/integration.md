@@ -1,5 +1,15 @@
 # Tích hợp SmartSite Backend
 
+## Tracked-result lookup pacing
+
+The normal camera runtime and single-camera worker wait 100 ms after valid receipts for all raw
+parts before their first sealed-result lookup. Backend raw intake remains separate from admission;
+`RAW_STORED` never advances a tracked predecessor. This small initial delay avoids spending a query
+before an asynchronous admission sweep can run. A real pending result still uses the existing
+250 ms per-frame cooldown, eight result queries per source per second, and `Retry-After` handling.
+Repeated raw receipts do not restart the delay. Generic outbox callers retain immediate first
+lookup unless they explicitly opt in. This is pacing behavior, not a measured FPS guarantee.
+
 ## Supervised browser webcam capture
 
 The one-camera tracked LIVE runtime can select `"source": {"kind": "browser"}`.

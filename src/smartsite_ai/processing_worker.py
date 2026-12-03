@@ -166,6 +166,7 @@ class HeadlessCameraProcessingWorker:
         evidence_publisher: EvidencePublisherProtocol | None = None,
         partitioned_frame_delivery: bool = False,
         tracked_capture: TrackedCapturePolicy | None = None,
+        confirm_tracked_before_capture: bool = False,
         analysis_observer: Callable[[AnalysisFrame], None] | None = None,
         experimental_object_preview: bool = False,
         delivery_context_provider: Callable[
@@ -184,7 +185,12 @@ class HeadlessCameraProcessingWorker:
             raise ValueError("Tracked capture requires bound context and its own delivery route")
         if tracked_capture is not None and not stream.config.is_live:
             raise ValueError("Tracked capture requires the Backend LIVE admission route")
+        if type(confirm_tracked_before_capture) is not bool:
+            raise ValueError("Tracked capture confirmation must be a boolean")
+        if confirm_tracked_before_capture and tracked_capture is None:
+            raise ValueError("Tracked capture confirmation requires a LIVE tracked source")
         self._tracked_capture = tracked_capture
+        self._confirm_tracked_before_capture = confirm_tracked_before_capture
         self._stream = stream
         self._detector = detector
         self._analysis_observer = analysis_observer
@@ -225,6 +231,8 @@ class HeadlessCameraProcessingWorker:
         frames_processed = 0
         events_enqueued = 0
         while True:
+            if self._confirm_tracked_before_capture and self._tracked_capture is not None:
+                await self._wait_tracked_confirmation(self._tracked_capture.credential)
             try:
                 frame = await self._stream.get_frame()
             except QueueClosedError:
@@ -259,7 +267,11 @@ class HeadlessCameraProcessingWorker:
                 self._delivery_loop(),
                 name=f"outbox-dispatch-{self._stream.config.stream_id}",
             )
-            if self._stream.config.is_live and self._tracked_capture is not None:
+            if (
+                self._stream.config.is_live
+                and self._tracked_capture is not None
+                and not self._confirm_tracked_before_capture
+            ):
                 self._live_staging_queue = asyncio.Queue(
                     maxsize=min(_LIVE_STAGING_LIMIT, self._tracked_capture.max_pending)
                 )

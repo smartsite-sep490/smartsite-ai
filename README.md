@@ -1257,4 +1257,3 @@ Truthful boundaries:
 - Open-vocabulary `Lanyard-Hook` recall on small metal snap hooks remains an open gap (`0` hook boxes
   on bounded non-frozen public verification samples) until a dedicated rights-cleared specialist
   artifact is qualified.
-

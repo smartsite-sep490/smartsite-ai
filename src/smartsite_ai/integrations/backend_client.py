@@ -476,6 +476,66 @@ class BackendClient:
             raise ValueError("Backend browser frame payload is invalid")
         return packet
 
+    async def request_tracked_frame_progress(
+        self,
+        credential: WorkerGenerationCredential,
+        frame_id: str,
+    ) -> bool:
+        """Request one bounded Backend admission pass after raw receipts.
+
+        Only ``read_tracked_frame_result`` may advance head state.
+        """
+        if not isinstance(credential, WorkerGenerationCredential):
+            raise BoundDeliveryCredentialUnavailable(
+                "Original generation credential is unavailable"
+            )
+        frame_id = validate_uuid_str(frame_id, "frameId")
+        origin = self._base_url.removesuffix(INGESTION_ENDPOINT_PATH)
+        url = (
+            f"{origin}/api/v1/integrations/ai/cameras/{credential.camera_id}"
+            f"/generations/{credential.worker_generation_id}/sessions/{credential.stream_session_id}"
+            f"/tracked-frames/{frame_id}/process"
+        )
+        headers = self._get_headers()
+        headers.pop("Content-Type", None)
+        headers.pop("content-type", None)
+        headers["x-worker-generation-secret"] = credential.secret.get_secret_value()
+        headers["accept-encoding"] = "identity"
+        client = await self._get_client()
+        async with client.stream("POST", url, headers=headers, follow_redirects=False) as response:
+            if response.status_code in (404, 405):
+                return False
+            if 300 <= response.status_code < 400:
+                raise ValueError("Tracked frame progress must not redirect")
+            if response.status_code == 204:
+                if response.headers.get("content-encoding", "identity") != "identity":
+                    raise ValueError("Tracked frame progress has invalid response headers")
+                async for chunk in response.aiter_bytes():
+                    if chunk:
+                        raise ValueError("Tracked frame progress returned unexpected content")
+                return True
+            response.raise_for_status()
+            if response.status_code not in (200, 202):
+                raise ValueError("Tracked frame progress returned unexpected status")
+            if (
+                response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                != "application/json"
+                or response.headers.get("content-encoding", "identity") != "identity"
+            ):
+                raise ValueError("Tracked frame progress has invalid response headers")
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                if len(body) + len(chunk) > 65_536:
+                    raise ValueError("Tracked frame progress exceeds size limit")
+                body.extend(chunk)
+        try:
+            parsed = json.loads(body, object_pairs_hook=_reject_duplicate_json_keys)
+        except (UnicodeDecodeError, ValueError):
+            raise ValueError("Tracked frame progress response is invalid") from None
+        if not isinstance(parsed, dict):
+            raise ValueError("Tracked frame progress response is invalid")
+        return True
+
     async def read_tracked_frame_result(
         self,
         credential: WorkerGenerationCredential,

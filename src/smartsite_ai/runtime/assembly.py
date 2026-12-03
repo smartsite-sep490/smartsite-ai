@@ -380,7 +380,9 @@ def assemble_sessions(
                 source, plan.generation, browser_uplink_session_id=browser_lease
             )
             plan.poller.enable_generation_ack(source)
-        outbox = SqliteEventOutbox(camera.outbox)
+        outbox = SqliteEventOutbox(
+            camera.outbox, tracked_initial_result_delay=timedelta(milliseconds=100)
+        )
         delivery_backend = backend_client_factory()
         preview_queue = PreviewFrameQueue() if preview_observers is not None else None
         stream = StreamWorker(

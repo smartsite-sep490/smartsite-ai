@@ -133,6 +133,7 @@ class SqliteEventOutbox:
             seconds=DEFAULT_TRACKED_RESULT_POLL_INTERVAL_SECONDS
         ),
         tracked_result_max_queries_per_second: int = DEFAULT_TRACKED_RESULT_MAX_QUERIES_PER_SECOND,
+        tracked_initial_result_delay: timedelta = timedelta(0),
     ) -> None:
         if not path.is_absolute():
             raise ValueError("outbox path must be absolute")
@@ -144,6 +145,12 @@ class SqliteEventOutbox:
             tracked_result_poll_interval, timedelta
         ) or tracked_result_poll_interval <= timedelta(0):
             raise ValueError("tracked_result_poll_interval must be positive")
+        if (
+            not isinstance(tracked_initial_result_delay, timedelta)
+            or tracked_initial_result_delay < timedelta(0)
+            or tracked_initial_result_delay > tracked_result_poll_interval
+        ):
+            raise ValueError("tracked_initial_result_delay must be between zero and poll interval")
         if (
             type(tracked_result_max_queries_per_second) is not int
             or not 1
@@ -157,6 +164,7 @@ class SqliteEventOutbox:
         self._path = path
         self._clock = clock
         self._tracked_result_poll_interval = tracked_result_poll_interval
+        self._tracked_initial_result_delay = tracked_initial_result_delay
         self._tracked_result_max_queries_per_second = tracked_result_max_queries_per_second
         self._tracked_result_query_times: dict[tuple[str, str, str], deque[float]] = {}
         self._lock = asyncio.Lock()
@@ -547,7 +555,9 @@ class SqliteEventOutbox:
             connection.execute("BEGIN IMMEDIATE")
             now = _require_aware_utc(self._clock()).timestamp()
             row = connection.execute(
-                "SELECT delivery_json FROM tracked_frame_pending " + where, (*key, now)
+                "SELECT delivery_json, raw_stored, last_checked FROM tracked_frame_pending "
+                + where,
+                (*key, now),
             ).fetchone()
             if row is None:
                 return False
@@ -568,8 +578,23 @@ class SqliteEventOutbox:
                 receipt.require_match(event_id, payload_hash, context.binding_hash(payload_hash))
 
             now = _require_aware_utc(self._clock()).timestamp()
+            last_checked = row["last_checked"]
+            if (
+                not row["raw_stored"]
+                and last_checked == 0
+                and self._tracked_initial_result_delay > timedelta(0)
+            ):
+                # Let asynchronous admission run before spending the first GET budget slot.
+                # Reuse the existing eligibility clock; duplicate receipts never reschedule it.
+                last_checked = (
+                    now
+                    - (
+                        self._tracked_result_poll_interval - self._tracked_initial_result_delay
+                    ).total_seconds()
+                )
             updated = connection.execute(
-                "UPDATE tracked_frame_pending SET raw_stored = 1 " + where, (*key, now)
+                "UPDATE tracked_frame_pending SET raw_stored = 1, last_checked = ? " + where,
+                (last_checked, *key, now),
             )
             return updated.rowcount == 1
 

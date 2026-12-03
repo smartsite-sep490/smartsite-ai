@@ -995,3 +995,299 @@ async def test_tracked_delivery_sustains_8fps_within_8_get_per_second_budget(tmp
     head = await outbox.read_tracked_predecessor("b" * 64, "23")
     assert head is not None
     assert head.sequence_number == "23"
+
+
+@pytest.mark.anyio
+async def test_tracked_initial_result_delay_constructor_validation(tmp_path):
+    default_outbox = SqliteEventOutbox(tmp_path / "default.sqlite")
+    assert default_outbox is not None
+
+    zero_delay = SqliteEventOutbox(
+        tmp_path / "zero.sqlite", tracked_initial_result_delay=timedelta(0)
+    )
+    assert zero_delay is not None
+
+    boundary_delay = SqliteEventOutbox(
+        tmp_path / "boundary.sqlite", tracked_initial_result_delay=timedelta(milliseconds=250)
+    )
+    assert boundary_delay is not None
+
+    with pytest.raises(ValueError):
+        SqliteEventOutbox(
+            tmp_path / "neg.sqlite", tracked_initial_result_delay=timedelta(milliseconds=-1)
+        )
+
+    with pytest.raises(ValueError):
+        SqliteEventOutbox(
+            tmp_path / "gt_default_poll.sqlite",
+            tracked_initial_result_delay=timedelta(milliseconds=251),
+        )
+
+    with pytest.raises(ValueError):
+        SqliteEventOutbox(
+            tmp_path / "gt_custom_poll.sqlite",
+            tracked_result_poll_interval=timedelta(milliseconds=100),
+            tracked_initial_result_delay=timedelta(milliseconds=101),
+        )
+
+    for invalid in (True, False, 0, 0.1, "0.1", None):
+        with pytest.raises((TypeError, ValueError)):
+            SqliteEventOutbox(tmp_path / "bad_type.sqlite", tracked_initial_result_delay=invalid)  # type: ignore[arg-type]
+
+
+@pytest.mark.anyio
+async def test_tracked_initial_delay_defers_first_get_keeps_404_cooldown_and_dup_confirm(
+    tmp_path,
+):
+    now = NOW
+    parts, context, credential, refs = frame_parts()
+    frame_id = parts[0]["framePartition"]["frameId"]
+    outbox = SqliteEventOutbox(
+        tmp_path / "initial_delay.sqlite",
+        clock=lambda: now,
+        tracked_initial_result_delay=timedelta(milliseconds=100),
+    )
+    await enqueue(outbox, parts, refs)
+
+    methods: list[tuple[datetime, str]] = []
+    receipts: list[TrackedRawReceipt] = []
+    admit = False
+
+    def backend(request):
+        methods.append((now, request.method))
+        if request.method == "POST":
+            event = json.loads(request.content)["event"]
+            digest = compute_canonical_payload_hash(event)
+            payload = {
+                "kind": "RAW_STORED",
+                "eventId": event["eventId"],
+                "payloadHash": digest,
+                "bindingHash": context.binding_hash(digest),
+            }
+            receipts.append(TrackedRawReceipt.model_validate(payload))
+            return httpx.Response(200, json=payload)
+        if not admit:
+            return httpx.Response(404)
+        return httpx.Response(
+            200, json={"kind": "ADMITTED_TRACKED_FRAME", **refs.model_dump(by_alias=True)}
+        )
+
+    async with BackendClient(
+        "https://backend.example", "synthetic-service", transport=httpx.MockTransport(backend)
+    ) as client:
+        dispatcher = OutboxDispatcher(
+            outbox, client, generation_credential=credential, tracked_batch_limit=4
+        )
+        await dispatcher.drain_once(limit=4)
+        assert methods == [(NOW, "POST"), (NOW, "POST")]
+        assert len(receipts) == 2
+        assert await outbox.has_pending_tracked_frame(credential)
+        assert (
+            await outbox.read_tracked_predecessor(refs.scope_sha256, refs.sequence_number) is None
+        )
+
+        now = NOW + timedelta(milliseconds=50)
+        await dispatcher.drain_once(limit=4)
+        assert [ts for ts, method in methods if method == "GET"] == []
+
+        # Duplicate raw confirmation before first lookup must not postpone the 100ms schedule.
+        now = NOW + timedelta(milliseconds=60)
+        await outbox.confirm_tracked_parts_stored(credential, frame_id, tuple(receipts))
+
+        now = NOW + timedelta(milliseconds=99)
+        await dispatcher.drain_once(limit=4)
+        assert [ts for ts, method in methods if method == "GET"] == []
+
+        # Eligible at exactly +100ms; real 404 retains pending state and starts 250ms cooldown.
+        now = NOW + timedelta(milliseconds=100)
+        await dispatcher.drain_once(limit=4)
+        assert [ts for ts, method in methods if method == "GET"] == [
+            NOW + timedelta(milliseconds=100)
+        ]
+        assert await outbox.has_pending_tracked_frame(credential)
+        assert (
+            await outbox.read_tracked_predecessor(refs.scope_sha256, refs.sequence_number) is None
+        )
+
+        # Duplicate confirmation after a real 404 must not reset or alter the 250ms cooldown.
+        now = NOW + timedelta(milliseconds=150)
+        await outbox.confirm_tracked_parts_stored(credential, frame_id, tuple(receipts))
+
+        now = NOW + timedelta(milliseconds=250)
+        await dispatcher.drain_once(limit=4)
+        now = NOW + timedelta(milliseconds=349)
+        await dispatcher.drain_once(limit=4)
+        assert [ts for ts, method in methods if method == "GET"] == [
+            NOW + timedelta(milliseconds=100)
+        ]
+
+        # At 100ms + 250ms = 350ms, second lookup executes and seals the frame.
+        admit = True
+        now = NOW + timedelta(milliseconds=350)
+        await dispatcher.drain_once(limit=4)
+
+    assert [ts for ts, method in methods if method == "GET"] == [
+        NOW + timedelta(milliseconds=100),
+        NOW + timedelta(milliseconds=350),
+    ]
+    head = await outbox.read_tracked_predecessor(refs.scope_sha256, refs.sequence_number)
+    assert head is not None
+    assert head.subject_references() == refs.subject_references()
+    assert not await outbox.has_pending_tracked_frame(credential)
+
+
+@pytest.mark.anyio
+async def test_tracked_initial_delay_keeps_8_get_cap_reference_rows_and_rollback(
+    tmp_path,
+):
+    # 1. Per-source 8 GET/sec cap holds with 100ms initial delay across burst traffic.
+    now = NOW
+    outbox = SqliteEventOutbox(
+        tmp_path / "budget_delay.sqlite",
+        clock=lambda: now,
+        tracked_initial_result_delay=timedelta(milliseconds=100),
+    )
+    staged = await _enqueue_many(outbox, 16, expires_at=NOW + timedelta(seconds=60))
+    credential = staged[0][2]
+    context = staged[0][1]
+    refs_by_frame = {part["framePartition"]["frameId"]: refs for part, _, _, refs, _ in staged}
+
+    admit = False
+    get_timestamps: list[datetime] = []
+    post_count = 0
+
+    def backend(request):
+        nonlocal post_count
+        if request.method == "POST":
+            post_count += 1
+            event = json.loads(request.content)["event"]
+            digest = compute_canonical_payload_hash(event)
+            return httpx.Response(
+                200,
+                json={
+                    "kind": "RAW_STORED",
+                    "eventId": event["eventId"],
+                    "payloadHash": digest,
+                    "bindingHash": context.binding_hash(digest),
+                },
+            )
+        get_timestamps.append(now)
+        if not admit:
+            return httpx.Response(404)
+        frame_id = request.url.path.split("/")[-2]
+        refs = refs_by_frame[frame_id]
+        return httpx.Response(
+            200, json={"kind": "ADMITTED_TRACKED_FRAME", **refs.model_dump(by_alias=True)}
+        )
+
+    async with BackendClient(
+        "https://backend.example", "synthetic-service", transport=httpx.MockTransport(backend)
+    ) as client:
+        dispatcher = OutboxDispatcher(
+            outbox, client, generation_credential=credential, tracked_batch_limit=16
+        )
+        await dispatcher.drain_once(limit=16)
+        assert post_count == 16
+        assert get_timestamps == []
+
+        now = NOW + timedelta(milliseconds=99)
+        await dispatcher.drain_once(limit=16)
+        assert get_timestamps == []
+
+        for ms in (100, 200, 400, 600):
+            now = NOW + timedelta(milliseconds=ms)
+            await outbox.reconcile_tracked_frames(client, credential, limit=16)
+        assert len(get_timestamps) == 8
+
+        admit = True
+        for sec in (1, 2, 3):
+            now = NOW + timedelta(seconds=sec, milliseconds=100)
+            await dispatcher.drain_once(limit=16)
+
+    for idx, ts in enumerate(get_timestamps):
+        assert sum(1 for other in get_timestamps[idx:] if (other - ts).total_seconds() < 1.0) <= 8
+    assert not await outbox.has_pending_tracked_frame(credential)
+
+    # 2. Direct reference-only rows (delivery_json IS NULL) poll immediately without delay.
+    now = NOW
+    ref_outbox = SqliteEventOutbox(
+        tmp_path / "reference_only.sqlite",
+        clock=lambda: now,
+        tracked_initial_result_delay=timedelta(milliseconds=100),
+    )
+    part_ref, _, cred_ref, refs_ref, _ = _indexed_tracked_frame(50)
+    await ref_outbox._stage_tracked(
+        cred_ref,
+        part_ref["framePartition"]["frameId"],
+        refs_ref.model_dump_json(by_alias=True),
+        expires_at=NOW + timedelta(seconds=60),
+        max_pending=4,
+    )
+    ref_gets: list[datetime] = []
+
+    def ref_backend(request):
+        assert request.method == "GET"
+        ref_gets.append(now)
+        return httpx.Response(
+            200, json={"kind": "ADMITTED_TRACKED_FRAME", **refs_ref.model_dump(by_alias=True)}
+        )
+
+    async with BackendClient(
+        "https://backend.example", "synthetic-service", transport=httpx.MockTransport(ref_backend)
+    ) as ref_client:
+        assert await ref_outbox.reconcile_tracked_frames(ref_client, cred_ref, limit=4) == 1
+    assert ref_gets == [NOW]
+    assert not await ref_outbox.has_pending_tracked_frame(cred_ref)
+
+    # 3. Backward clock rollback recovers deferred initial lookup immediately without getting stuck.
+    now = NOW
+    rollback_outbox = SqliteEventOutbox(
+        tmp_path / "rollback.sqlite",
+        clock=lambda: now,
+        tracked_initial_result_delay=timedelta(milliseconds=100),
+    )
+    part_rb, ctx_rb, cred_rb, refs_rb, _ = _indexed_tracked_frame(51)
+    await rollback_outbox.enqueue_tracked_parts(
+        cred_rb,
+        ctx_rb,
+        (part_rb,),
+        expected_seal=refs_rb,
+        expires_at=NOW + timedelta(seconds=60),
+        max_pending=4,
+        max_bytes=100_000,
+    )
+    rb_gets: list[datetime] = []
+
+    def rollback_backend(request):
+        if request.method == "POST":
+            event = json.loads(request.content)["event"]
+            digest = compute_canonical_payload_hash(event)
+            return httpx.Response(
+                200,
+                json={
+                    "kind": "RAW_STORED",
+                    "eventId": event["eventId"],
+                    "payloadHash": digest,
+                    "bindingHash": ctx_rb.binding_hash(digest),
+                },
+            )
+        rb_gets.append(now)
+        return httpx.Response(
+            200, json={"kind": "ADMITTED_TRACKED_FRAME", **refs_rb.model_dump(by_alias=True)}
+        )
+
+    async with BackendClient(
+        "https://backend.example",
+        "synthetic-service",
+        transport=httpx.MockTransport(rollback_backend),
+    ) as rb_client:
+        rb_disp = OutboxDispatcher(
+            rollback_outbox, rb_client, generation_credential=cred_rb, tracked_batch_limit=4
+        )
+        await rb_disp.drain_once(limit=4)
+        assert rb_gets == []
+
+        now = NOW - timedelta(seconds=5)
+        await rb_disp.drain_once(limit=4)
+        assert rb_gets == [NOW - timedelta(seconds=5)]
+    assert not await rollback_outbox.has_pending_tracked_frame(cred_rb)

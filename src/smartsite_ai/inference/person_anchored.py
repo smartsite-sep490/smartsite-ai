@@ -7,6 +7,7 @@ from typing import ClassVar
 from smartsite_ai.inference.models import DetectionBatch, NormalizedDetection
 from smartsite_ai.inference.ppe_profiles import (
     LEGACY_PPE_5_PROFILE,
+    MASK_ONLY_SUPPLEMENT_CLASSES,
     NOV26_12_CLASS_MAP,
     UNIFIED_PPE_15_PROFILE,
     YOLOE_PRESENT_MHH_3_CANONICAL_MAP,
@@ -206,7 +207,10 @@ class PresentOnlyObjectSupplementDetector:
         *,
         prompt_class_map: tuple[tuple[int, str], ...],
         prompt_embedding_sha256: str,
+        include_mask: bool = True,
     ) -> None:
+        if type(include_mask) is not bool:
+            raise ValueError("include_mask must be an explicit boolean")
         expected_ids = tuple(sorted(self._CANONICAL_BY_INDEX))
         actual_ids = tuple(sorted(cid for cid, _ in prompt_class_map))
         if actual_ids != expected_ids or any(not name.strip() for _, name in prompt_class_map):
@@ -218,6 +222,11 @@ class PresentOnlyObjectSupplementDetector:
         self._detector = detector
         self._prompt_class_map = dict(prompt_class_map)
         self._prompt_embedding_sha256 = prompt_embedding_sha256
+        self._include_mask = include_mask
+
+    @property
+    def includes_mask(self) -> bool:
+        return self._include_mask
 
     async def detect(self, frame: FrameEnvelope) -> DetectionBatch:
         raw = await self._detector.detect(frame)
@@ -235,6 +244,8 @@ class PresentOnlyObjectSupplementDetector:
                     "Supplemental class mapping must match pinned present-only taxonomy"
                 )
             canonical_id, canonical_name = canonical
+            if canonical_id == 11 and not self._include_mask:
+                continue
             mapped_detections.append(
                 NormalizedDetection(
                     class_id=canonical_id,
@@ -243,7 +254,7 @@ class PresentOnlyObjectSupplementDetector:
                     bounding_box=detection.bounding_box,
                 )
             )
-        provenance = {
+        provenance: dict[str, object] = {
             "adapter": "yoloe-present-mhh-3-v1",
             "promptClassMap": [
                 [cid, self._prompt_class_map[cid]] for cid in sorted(self._prompt_class_map)
@@ -251,6 +262,8 @@ class PresentOnlyObjectSupplementDetector:
             "promptEmbeddingSha256": self._prompt_embedding_sha256,
             "source": [raw.model_artifact_id, raw.model_version, raw.model_sha256],
         }
+        if not self._include_mask:
+            provenance["includeMask"] = False
         digest = hashlib.sha256(
             json.dumps(provenance, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
@@ -260,6 +273,47 @@ class PresentOnlyObjectSupplementDetector:
             model_version="v1",
             model_sha256=digest,
             detections=tuple(mapped_detections),
+        )
+
+
+class Unified15MaskOnlySupplementDetector:
+    """Filter a validated unified-15 detector strictly to Mask (11) and NO-Mask (12).
+
+    Validates all source labels against ``UNIFIED_PPE_15_PROFILE.class_map`` and drops
+    classes ``0..10``, ``13``, and ``14`` so baseline 5 PPE families and YOLOE Harness/Hook
+    evidence remain untouched. Exposing this adapter does not qualify any checkpoint.
+    """
+
+    _MASK_CLASS_IDS: ClassVar[frozenset[int]] = frozenset(
+        class_id for class_id, _name in MASK_ONLY_SUPPLEMENT_CLASSES
+    )
+
+    def __init__(self, detector: DetectorProtocol) -> None:
+        self._detector = detector
+
+    async def detect(self, frame: FrameEnvelope) -> DetectionBatch:
+        raw = await self._detector.detect(frame)
+        PersonAnchoredPpeDetector._require_frame(raw, frame)
+        expected = dict(UNIFIED_PPE_15_PROFILE.class_map)
+        filtered: list[NormalizedDetection] = []
+        for detection in raw.detections:
+            if expected.get(detection.class_id) != detection.class_name:
+                raise ValueError("Mask supplement class mapping must match unified-ppe-15")
+            if detection.class_id in self._MASK_CLASS_IDS:
+                filtered.append(detection)
+        provenance = {
+            "adapter": "unified15-mask-only-v1",
+            "source": [raw.model_artifact_id, raw.model_version, raw.model_sha256],
+        }
+        digest = hashlib.sha256(
+            json.dumps(provenance, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        return DetectionBatch.from_frame(
+            frame,
+            model_artifact_id="unified15-mask-only-supplement",
+            model_version="v1",
+            model_sha256=digest,
+            detections=tuple(filtered),
         )
 
 
@@ -324,4 +378,5 @@ __all__ = [
     "PersonAnchoredPpeDetector",
     "PresentOnlyObjectSupplementDetector",
     "SupplementalPpeDetector",
+    "Unified15MaskOnlySupplementDetector",
 ]

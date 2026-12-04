@@ -7,7 +7,7 @@ import asyncio
 import json
 import os
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
@@ -18,6 +18,7 @@ from smartsite_ai.inference.loading import (
     PresentOnlyArtifactSpec,
     load_present_only_artifact_spec,
     load_yolo11_detector,
+    load_yolo11_mask_supplement_detector,
     load_yolo11_person_detector,
     load_yolo11_supplemental_detector,
     load_yoloe_present_only_artifact,
@@ -28,6 +29,7 @@ from smartsite_ai.inference.person_anchored import (
     PersonAnchoredPpeDetector,
     PresentOnlyObjectSupplementDetector,
     SupplementalPpeDetector,
+    Unified15MaskOnlySupplementDetector,
 )
 from smartsite_ai.inference.protocol import DetectorProtocol
 from smartsite_ai.inference.ultralytics_runner import (
@@ -301,6 +303,7 @@ async def _run_manifest_report(
     backend_clients: list[BackendClient] = []
     runner: UltralyticsYoloRunner | None = None
     supplement_runner: UltralyticsYoloRunner | None = None
+    mask_supplement_runner: UltralyticsYoloRunner | None = None
     present_only_runner: UltralyticsYoloePresentOnlyRunner | None = None
     person_runner: UltralyticsYoloRunner | None = None
     observers: dict[str, CameraPreviewObserver] = {}
@@ -388,13 +391,15 @@ async def _run_manifest_report(
         return failure
 
     async def open_model() -> DetectorProtocol:
-        nonlocal runner, supplement_runner, present_only_runner, person_runner
+        nonlocal runner, supplement_runner, mask_supplement_runner
+        nonlocal present_only_runner, person_runner
         detector, loaded_runner, _artifact, _class_map = load_yolo11_detector(
             bound.model_spec,
             runner_factory=UltralyticsYoloRunner,
             experimental_profile=bound.manifest.experimental_model_profile,
         )
         loaded_supplement_runner = None
+        loaded_mask_supplement_runner = None
         loaded_present_only_runner = None
         loaded_person_runner = None
         try:
@@ -418,6 +423,20 @@ async def _run_manifest_report(
                         emit_negatives=bound.manifest.supplement_emit_negatives,
                     )
                 )
+            if bound.mask_supplement_model_spec is not None:
+                mask_profile = bound.manifest.mask_supplement_model_profile
+                if mask_profile is None:
+                    raise CameraRuntimeError("camera runtime manifest is invalid")
+                raw_mask, loaded_mask_supplement_runner, _, _ = (
+                    load_yolo11_mask_supplement_detector(
+                        bound.mask_supplement_model_spec,
+                        runner_factory=UltralyticsYoloRunner,
+                        profile=mask_profile,
+                    )
+                )
+                if not isinstance(loaded_mask_supplement_runner, UltralyticsYoloRunner):
+                    raise TypeError("runtime mask supplement loader returned an unexpected runner")
+                supplements.append(Unified15MaskOnlySupplementDetector(raw_mask))
             if bound.present_only_object_model_spec is not None:
                 present_profile = bound.manifest.present_only_object_model_profile
                 if present_profile is None:
@@ -447,6 +466,7 @@ async def _run_manifest_report(
                         raw_present,
                         prompt_class_map=present_spec.artifact.class_map,
                         prompt_embedding_sha256=present_spec.prompt_embedding_sha256,
+                        include_mask=(getattr(bound, "mask_supplement_model_spec", None) is None),
                     )
                 )
             if len(supplements) == 1:
@@ -470,6 +490,7 @@ async def _run_manifest_report(
                     for item in (
                         loaded_person_runner,
                         loaded_supplement_runner,
+                        loaded_mask_supplement_runner,
                         loaded_present_only_runner,
                     )
                 )
@@ -486,38 +507,34 @@ async def _run_manifest_report(
                 if callable(close):
                     close()
 
-            try:
-                _close_if_closable(loaded_person_runner)
-            finally:
-                try:
-                    _close_if_closable(loaded_present_only_runner)
-                finally:
-                    try:
-                        _close_if_closable(loaded_supplement_runner)
-                    finally:
-                        _close_if_closable(loaded_runner)
+            with ExitStack() as stack:
+                for candidate in (
+                    loaded_runner,
+                    loaded_supplement_runner,
+                    loaded_mask_supplement_runner,
+                    loaded_present_only_runner,
+                    loaded_person_runner,
+                ):
+                    stack.callback(_close_if_closable, candidate)
             raise
         runner = loaded_runner
         supplement_runner = loaded_supplement_runner
+        mask_supplement_runner = loaded_mask_supplement_runner
         present_only_runner = loaded_present_only_runner
         person_runner = loaded_person_runner
         return shared
 
     async def close_model() -> None:
-        try:
-            if person_runner is not None:
-                person_runner.close()
-        finally:
-            try:
-                if present_only_runner is not None:
-                    present_only_runner.close()
-            finally:
-                try:
-                    if supplement_runner is not None:
-                        supplement_runner.close()
-                finally:
-                    if runner is not None:
-                        runner.close()
+        with ExitStack() as stack:
+            for item in (
+                runner,
+                supplement_runner,
+                mask_supplement_runner,
+                present_only_runner,
+                person_runner,
+            ):
+                if item is not None:
+                    stack.callback(item.close)
 
     def build_sessions(detector: DetectorProtocol) -> tuple[CameraSession, ...]:
         def backend_client_factory() -> BackendClient:
@@ -564,6 +581,7 @@ async def _run_manifest_report(
             supplement_model_profile=bound.manifest.supplement_model_profile,
             supplement_emit_negatives=bound.manifest.supplement_emit_negatives,
             present_only_object_model_profile=bound.manifest.present_only_object_model_profile,
+            mask_supplement_model_profile=bound.manifest.mask_supplement_model_profile,
             observation_schema_version=bound.manifest.observation_schema_version,
             preview_observers=observers if preview_port is not None else None,
             request_tracked_frame_progress=runtime_settings.tracked_frame_request_progress,

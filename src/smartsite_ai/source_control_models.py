@@ -1,12 +1,17 @@
 """Source setup boundary: host-approved devices, videos and literal RTSP targets."""
 
+import re
 from dataclasses import dataclass
 from ipaddress import ip_address, ip_network
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Literal
 from urllib.parse import quote, urlsplit, urlunsplit
+from uuid import UUID, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
+
+_LOCAL_WEBCAM_RE = re.compile(r"0|[1-9][0-9]*")
+_INVALID_PHYSICAL_SOURCE_MSG = "Invalid physical source identity"
 
 
 class SourceRejected(ValueError):
@@ -89,3 +94,47 @@ class SourcePolicy:
         host = "[" + str(address) + "]" if address.version == 6 else str(address)
         port = ":" + str(url.port) if url.port is not None else ""
         return urlunsplit((url.scheme, credentials + host + port, url.path, url.query, ""))
+
+
+def resolve_physical_resource_id(source: str, base_resource_id: UUID) -> UUID:
+    """Derive a canonical physical-source lock UUID without credentials or DNS aliases."""
+    if (
+        not isinstance(base_resource_id, UUID)
+        or not isinstance(source, str)
+        or not 1 <= len(source) <= 4096
+        or any(ord(c) < 32 or ord(c) == 127 for c in source)
+    ):
+        raise ValueError(_INVALID_PHYSICAL_SOURCE_MSG)
+
+    if _LOCAL_WEBCAM_RE.fullmatch(source) and 0 <= int(source) <= 31:
+        return base_resource_id
+
+    if "://" not in source:
+        if source.startswith("\\\\") or not (
+            PurePosixPath(source).is_absolute() or PureWindowsPath(source).is_absolute()
+        ):
+            raise ValueError(_INVALID_PHYSICAL_SOURCE_MSG)
+        return base_resource_id
+
+    if any(ord(c) <= 32 or ord(c) == 127 for c in source):
+        raise ValueError(_INVALID_PHYSICAL_SOURCE_MSG)
+
+    try:
+        url = urlsplit(source)
+        scheme = url.scheme.lower()
+        if scheme not in {"rtsp", "rtsps"} or url.fragment or not url.path:
+            raise ValueError(_INVALID_PHYSICAL_SOURCE_MSG)
+        address = ip_address(url.hostname or "")
+        if address.is_multicast or address.is_unspecified or address.is_link_local:
+            raise ValueError(_INVALID_PHYSICAL_SOURCE_MSG)
+        port = url.port
+        if port is not None and not 1 <= port <= 65535:
+            raise ValueError(_INVALID_PHYSICAL_SOURCE_MSG)
+    except (ValueError, TypeError):
+        raise ValueError(_INVALID_PHYSICAL_SOURCE_MSG) from None
+
+    canonical_address = (
+        address.ipv4_mapped if address.version == 6 and address.ipv4_mapped is not None else address
+    )
+    effective_port = port if port is not None else (322 if scheme == "rtsps" else 554)
+    return uuid5(base_resource_id, f"rtsp-endpoint:{canonical_address}:{effective_port}")

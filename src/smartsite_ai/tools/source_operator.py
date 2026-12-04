@@ -43,7 +43,7 @@ from smartsite_ai.runtime.source_control_child import _require_live_source
 from smartsite_ai.runtime.supervisor import _finish_cleanup
 from smartsite_ai.source_activation import SourceActivator, SourceRegistry
 from smartsite_ai.source_control_api import ProbeFrame
-from smartsite_ai.source_control_models import SourcePolicy
+from smartsite_ai.source_control_models import SourcePolicy, resolve_physical_resource_id
 from smartsite_ai.source_process_driver import SourceProcessDriver
 from smartsite_ai.source_resume_models import ResumeConfiguration, ResumeManifest
 from smartsite_ai.tools.configuration_host_config import HostConfiguration, load_host_configuration
@@ -363,13 +363,15 @@ def build_operator_app(
             ],
         }
     )
+    activator = SourceActivator(registry, driver)
     app = build_source_control_app(
         scoped_host,
         control_token,
-        activator=SourceActivator(registry, driver),
+        activator=activator,
         owned_source=lambda requested: driver.current_source if requested == scope else None,
         preview_service_token=preview_token,
     )
+    app.state.source_activator = activator
     if not _single and profile.browser_worker_preview_ports:
         from collections.abc import AsyncIterator
         from contextlib import asynccontextmanager
@@ -602,6 +604,7 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
     if not source or len(source) > 4096:
         raise ValueError("Invalid selected source")
     _require_live_source(source, SourcePolicy(host.webcams, host.videos, host.networks))
+    effective_resource_id = resolve_physical_resource_id(source, capture.resource_id)
     raw = values["SMARTSITE_AI_SOURCE_RUNTIME_GENERATION"]
     if len(raw.encode("utf-8")) > 4096:
         raise ValueError("Invalid generation binding")
@@ -669,7 +672,7 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
                     number, lambda _number, _frame: loop.call_soon_threadsafe(requested.set)
                 )
         if raw_resume is not None:
-            lease = ConfigurationProcessLease(capture.lock_directory, capture.resource_id)
+            lease = ConfigurationProcessLease(capture.lock_directory, effective_resource_id)
             lease.acquire()
             assert outcome_path is not None
             with suppress(OSError):
@@ -687,7 +690,7 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
                 runtime_factory=lambda config: ConfigurationCaptureRuntime(
                     stream=config.stream,
                     source_kind=config.source_kind,
-                    resource_id=config.resource_id,
+                    resource_id=effective_resource_id,
                     lock_directory=config.lock_directory,
                     service_token=config.token,
                     worker_generation_id=credential.worker_generation_id,

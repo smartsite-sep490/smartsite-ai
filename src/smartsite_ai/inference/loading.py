@@ -38,6 +38,7 @@ from smartsite_ai.inference.ppe_profiles import (
     NOV26_12_CLASS_MAP,
     UNIFIED_PPE_15_PROFILE,
     ExperimentalPpeProfile,
+    MaskSupplementProfile,
     PresentOnlyObjectProfile,
     SupplementalPpeProfile,
 )
@@ -329,6 +330,16 @@ def load_supplemental_artifact_spec(
     return _load_validated_spec(path, context={"taxonomy": "nov26-12"})
 
 
+def load_mask_supplement_artifact_spec(
+    path: Path, *, profile: MaskSupplementProfile = "unified15-mask-only"
+) -> ModelArtifactSpec:
+    """Read a strict opt-in unified-15 artifact spec used solely for Mask/NO-Mask classes."""
+
+    if profile != "unified15-mask-only":
+        raise ArtifactValidationError("unsupported mask supplement PPE profile")
+    return _load_validated_spec(path, context={"experimental_profile": "unified-ppe-15"})
+
+
 def load_yolo11_detector(
     path: Path,
     *,
@@ -586,6 +597,22 @@ def load_yolo11_supplemental_detector(
     """Verify and load an opted-in YOLO11 supplemental PPE detector."""
 
     spec = load_supplemental_artifact_spec(path, profile=profile)
+    return load_detector_artifact(
+        spec,
+        runner_factory=runner_factory,
+        require_yolo11_metadata=True,
+    )
+
+
+def load_yolo11_mask_supplement_detector(
+    path: Path,
+    *,
+    runner_factory: RunnerFactory,
+    profile: MaskSupplementProfile = "unified15-mask-only",
+) -> LoadedDetectorStack:
+    """Verify and load an opted-in YOLO11 unified-15 checkpoint for Mask/NO-Mask filtering."""
+
+    spec = load_mask_supplement_artifact_spec(path, profile=profile)
     return load_detector_artifact(
         spec,
         runner_factory=runner_factory,

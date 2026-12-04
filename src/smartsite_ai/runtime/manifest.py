@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from smartsite_ai.inference.ppe_profiles import (
     ExperimentalPpeProfile,
+    MaskSupplementProfile,
     PresentOnlyObjectProfile,
     SupplementalPpeProfile,
 )
@@ -187,6 +188,12 @@ class CameraRuntimeManifest(_StrictModel):
     supplement_emit_negatives: bool = Field(
         default=False, alias="supplementEmitNegatives", strict=True
     )
+    mask_supplement_model_spec: str | None = Field(
+        default=None, alias="maskSupplementModelSpec", min_length=1, max_length=1024
+    )
+    mask_supplement_model_profile: MaskSupplementProfile | None = Field(
+        default=None, alias="maskSupplementModelProfile"
+    )
     present_only_object_model_spec: str | None = Field(
         default=None, alias="presentOnlyObjectModelSpec", min_length=1, max_length=1024
     )
@@ -235,12 +242,28 @@ class CameraRuntimeManifest(_StrictModel):
             or not _is_portable_absolute_path(self.present_only_object_model_spec)
         ):
             raise ValueError("camera runtime manifest is invalid")
+        if (self.mask_supplement_model_spec is None) != (
+            self.mask_supplement_model_profile is None
+        ):
+            raise ValueError("camera runtime manifest is invalid")
+        if self.mask_supplement_model_spec is not None and (
+            self.experimental_model_profile is not None
+            or self.supplement_model_profile != "nov26-12"
+            or not self.supplement_emit_negatives
+            or self.observation_schema_version != "1.1.0"
+            or not _is_portable_absolute_path(self.mask_supplement_model_spec)
+        ):
+            raise ValueError("camera runtime manifest is invalid")
+        has_v18_mask_capability = (
+            self.experimental_model_profile == "unified-ppe-15"
+            or self.mask_supplement_model_profile == "unified15-mask-only"
+        )
         if (
             any(
                 camera.tracked_v17 is not None and camera.tracked_v17.wire_version == "1.8.0"
                 for camera in self.cameras
             )
-            and self.experimental_model_profile != "unified-ppe-15"
+            and not has_v18_mask_capability
         ):
             raise ValueError("camera runtime manifest is invalid")
         if not 1 <= len(self.cameras) <= 3:
@@ -293,6 +316,7 @@ class BoundManifest:
         model_spec: Path,
         person_model_spec: Path | None = None,
         supplement_model_spec: Path | None = None,
+        mask_supplement_model_spec: Path | None = None,
         present_only_object_model_spec: Path | None = None,
     ) -> None:
         self.manifest = manifest
@@ -300,6 +324,7 @@ class BoundManifest:
         self.model_spec = model_spec
         self.person_model_spec = person_model_spec
         self.supplement_model_spec = supplement_model_spec
+        self.mask_supplement_model_spec = mask_supplement_model_spec
         self.present_only_object_model_spec = present_only_object_model_spec
 
 
@@ -337,6 +362,11 @@ def bind_manifest(
     supplement_model_spec = (
         _existing_file(Path(manifest.supplement_model_spec), "supplement model spec")
         if manifest.supplement_model_spec is not None
+        else None
+    )
+    mask_supplement_model_spec = (
+        _existing_file(Path(manifest.mask_supplement_model_spec), "mask supplement model spec")
+        if manifest.mask_supplement_model_spec is not None
         else None
     )
     present_only_object_model_spec = (
@@ -391,6 +421,7 @@ def bind_manifest(
         model_spec=model_spec,
         person_model_spec=person_model_spec,
         supplement_model_spec=supplement_model_spec,
+        mask_supplement_model_spec=mask_supplement_model_spec,
         present_only_object_model_spec=present_only_object_model_spec,
     )
 

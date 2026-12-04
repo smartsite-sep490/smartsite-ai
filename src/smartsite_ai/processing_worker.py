@@ -251,6 +251,7 @@ class HeadlessCameraProcessingWorker:
         self._region_gates: dict[tuple[str, int], TemporalPpeCandidateGate] = {}
         self._last_tracked_sequence: int | None = None
         self._last_tracked_batch: DetectionBatch | None = None
+        self._latest_durable_seq_by_session: dict[UUID, int] = {}
         self._active_snapshot: CameraRegionConfiguration | CameraBundle | None = None
         self._started = False
 
@@ -295,6 +296,19 @@ class HeadlessCameraProcessingWorker:
                 "Tracked source requires a trusted scope transition"
             )
 
+    def latest_durable_sequence(self, session_id: UUID) -> int | None:
+        """Latest sequence claimed by durable inference/detect-ahead for one stream session."""
+        return self._latest_durable_seq_by_session.get(session_id)
+
+    def _record_durable_sequence(self, frame: FrameEnvelope) -> None:
+        session_id = getattr(frame, "session_id", None)
+        sequence_number = getattr(frame, "sequence_number", None)
+        if not isinstance(session_id, UUID) or type(sequence_number) is not int:
+            return
+        previous = self._latest_durable_seq_by_session.get(session_id)
+        if previous is None or sequence_number > previous:
+            self._latest_durable_seq_by_session[session_id] = sequence_number
+
     async def _detect_ahead_one(
         self,
         *,
@@ -325,6 +339,7 @@ class HeadlessCameraProcessingWorker:
         if configuration is None:
             raise RuntimeError("active camera region configuration became unavailable")
         self._validate_tracked_scope_unchanged(configuration)
+        self._record_durable_sequence(frame)
         detect_started = asyncio.get_running_loop().time()
         batch = await self._detector.detect(frame)
         detect_seconds = asyncio.get_running_loop().time() - detect_started
@@ -653,6 +668,7 @@ class HeadlessCameraProcessingWorker:
         policy_bundles = (CameraPolicyConfigurationBundle, MaskCameraPolicyConfigurationBundle)
         all_bundles = (CameraConfigurationBundle, *policy_bundles)
         self._validate_tracked_scope_unchanged(configuration)
+        self._record_durable_sequence(frame)
         delivery_context = None
         if self._delivery_context_provider is not None:
             if not isinstance(configuration, all_bundles):

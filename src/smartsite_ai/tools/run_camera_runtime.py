@@ -53,7 +53,11 @@ from smartsite_ai.runtime.assembly import (
 )
 from smartsite_ai.runtime.browser_reader_assignment import load_browser_reader_assignment
 from smartsite_ai.runtime.generation_manifest import bind_generation_manifest
-from smartsite_ai.runtime.inference_lane import SerializingDetector, share_detector
+from smartsite_ai.runtime.inference_lane import (
+    PriorityDetectorLane,
+    SerializingDetector,
+    share_detector,
+)
 from smartsite_ai.runtime.manifest import (
     BrowserCameraSource,
     CameraRuntimeError,
@@ -463,18 +467,21 @@ async def _run_manifest_report(
                 if not isinstance(loaded_person_runner, UltralyticsYoloRunner):
                     raise TypeError("runtime person loader returned an unexpected runner")
                 detector = PersonAnchoredPpeDetector(ppe=detector, persons=persons)
-            shared = (
-                SerializingDetector(detector)
-                if any(
-                    item is not None
-                    for item in (
-                        loaded_person_runner,
-                        loaded_supplement_runner,
-                        loaded_present_only_runner,
+            if runtime_settings.preview_object_overlay_v2 and preview_port is not None:
+                shared = PriorityDetectorLane(detector)
+            else:
+                shared = (
+                    SerializingDetector(detector)
+                    if any(
+                        item is not None
+                        for item in (
+                            loaded_person_runner,
+                            loaded_supplement_runner,
+                            loaded_present_only_runner,
+                        )
                     )
+                    else share_detector(detector, loaded_runner)
                 )
-                else share_detector(detector, loaded_runner)
-            )
             warmup_camera = bound.cameras[0]
             await shared.detect(
                 _synthetic_warmup_frame(warmup_camera.camera_external_id, warmup_camera.stream_id)
@@ -569,6 +576,7 @@ async def _run_manifest_report(
             request_tracked_frame_progress=runtime_settings.tracked_frame_request_progress,
             combined_tracked_frame_delivery=runtime_settings.tracked_frame_combined_delivery,
             tracked_frame_detect_ahead=runtime_settings.tracked_frame_detect_ahead,
+            preliminary_object_preview=runtime_settings.preview_object_overlay_v2,
         )
 
     async def close_clients() -> None:
@@ -596,6 +604,8 @@ async def _run_manifest_report(
             }
             if browser_push_bindings is not None:
                 preview_options["browser_push_bindings"] = browser_push_bindings
+        if runtime_settings.preview_object_overlay_v2:
+            preview_options["allow_overlay_v2"] = True
         if check_only:
             report = await execute_runtime(
                 plan,

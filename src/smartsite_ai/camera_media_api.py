@@ -4,9 +4,11 @@ import asyncio
 import json
 import math
 import secrets
+from collections import deque
 from collections.abc import AsyncIterator, Mapping
 from contextlib import suppress
-from typing import Annotated, Never
+from datetime import datetime
+from typing import Annotated, Any, Never
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -62,6 +64,7 @@ def camera_media_router(
     *,
     max_stream_seconds: float = 600,
     worker_generation_ids: Mapping[str, str] | None = None,
+    allow_overlay_v2: bool = False,
 ) -> APIRouter:
     token = service_token.get_secret_value()
     if not 32 <= len(token) <= 4096 or not token.isascii() or any(c.isspace() for c in token):
@@ -128,9 +131,10 @@ def camera_media_router(
                     fail(400, "INVALID_PREVIEW_QUERY")
                 camera = value
             elif key == "metadataVersion":
-                if value != "1":
+                allowed_versions = ("1", "2") if allow_overlay_v2 else ("1",)
+                if value not in allowed_versions:
                     fail(400, "INVALID_PREVIEW_QUERY")
-                metadata_version = 1
+                metadata_version = int(value)
             else:
                 fail(400, "INVALID_PREVIEW_QUERY")
         if camera is None:
@@ -138,7 +142,7 @@ def camera_media_router(
         observer = observers.get(camera)
         if observer is None or observer.camera_external_id != camera:
             fail(404, "CAMERA_NOT_FOUND")
-        if metadata_version == 1 and observer.source_kind != "LIVE":
+        if metadata_version in (1, 2) and observer.source_kind != "LIVE":
             fail(400, "OVERLAY_METADATA_REQUIRES_LIVE")
         return observer, metadata_version
 
@@ -197,12 +201,153 @@ def camera_media_router(
             previous_media: tuple[str, str] | None = None
             active_session: str | None = None
             last_media_seq = -1
+            last_media_captured_at: datetime | None = None
             last_metadata_seq = -1
+            last_tracked_seq = -1
+            last_tracked_captured_at: datetime | None = None
+            last_prelim_seq = -1
+            last_prelim_captured_at: datetime | None = None
+            sent_raw_by_seq: dict[int, str] = {}
+            sent_raw_order: deque[int] = deque()
             wakeup = asyncio.Event()
-            analysis = observer.analysis if metadata_version == 1 else None
+            analysis = observer.analysis if metadata_version in (1, 2) else None
             observer.subscribe(wakeup)
             if analysis is not None:
                 analysis.subscribe(wakeup)
+
+            def reset_v2_session(new_session: str) -> None:
+                nonlocal active_session, last_media_seq, last_media_captured_at
+                nonlocal last_tracked_seq, last_tracked_captured_at
+                nonlocal last_prelim_seq, last_prelim_captured_at
+                active_session = new_session
+                last_media_seq = -1
+                last_media_captured_at = None
+                last_tracked_seq = -1
+                last_tracked_captured_at = None
+                last_prelim_seq = -1
+                last_prelim_captured_at = None
+                sent_raw_by_seq.clear()
+                sent_raw_order.clear()
+
+            def prepare_media_v2(media_payload: dict[str, Any]) -> bytes | None:
+                nonlocal last_media_seq, last_media_captured_at, previous_media
+                m_session = str(media_payload["sessionId"])
+                m_seq_str = str(media_payload["sequenceNumber"])
+                m_seq = int(m_seq_str)
+                m_cap = datetime.fromisoformat(str(media_payload["capturedAt"]))
+                if m_session != active_session:
+                    reset_v2_session(m_session)
+                if m_seq <= last_media_seq or (
+                    last_media_captured_at is not None and m_cap < last_media_captured_at
+                ):
+                    return None
+                line = (json.dumps(media_payload, separators=(",", ":")) + "\n").encode("ascii")
+                last_media_seq = m_seq
+                last_media_captured_at = m_cap
+                previous_media = (m_session, m_seq_str)
+                if m_seq not in sent_raw_by_seq:
+                    sent_raw_order.append(m_seq)
+                    if len(sent_raw_order) > 128:
+                        sent_raw_by_seq.pop(sent_raw_order.popleft(), None)
+                sent_raw_by_seq[m_seq] = str(media_payload["capturedAt"])
+                return line
+
+            def valid_v2_metadata_envelope(
+                metadata: dict[str, Any] | None, *, expected_stage: str
+            ) -> bool:
+                return (
+                    metadata is not None
+                    and metadata.get("type") == "overlay-metadata"
+                    and metadata.get("overlayVersion") == 2
+                    and metadata.get("overlayStage") == expected_stage
+                    and metadata.get("sourceKind") == "LIVE"
+                    and metadata.get("cameraExternalId") == observer.camera_external_id
+                    and metadata.get("sessionId") == active_session
+                )
+
+            async def next_tracked_v2() -> bytes | None:
+                nonlocal last_tracked_seq, last_tracked_captured_at
+                if analysis is None or active_session is None:
+                    return None
+                tracked_meta = await analysis.latest_tracked_metadata_v2(
+                    expected_session_id=active_session,
+                    after_sequence=last_tracked_seq,
+                    max_sequence=last_media_seq,
+                    min_captured_at=last_tracked_captured_at,
+                )
+                if not valid_v2_metadata_envelope(tracked_meta, expected_stage="TRACKED_ANALYSIS"):
+                    return None
+                assert tracked_meta is not None
+                tracked_seq = int(tracked_meta["sequenceNumber"])
+                tracked_cap_raw = tracked_meta.get("capturedAt")
+                tracked_cap = datetime.fromisoformat(str(tracked_cap_raw))
+                if last_media_captured_at is not None and tracked_cap > last_media_captured_at:
+                    return None
+                if (
+                    tracked_seq in sent_raw_by_seq
+                    and sent_raw_by_seq[tracked_seq] != tracked_cap_raw
+                ):
+                    analysis.invalidate_tracked_stage()
+                    return None
+                if not (last_tracked_seq < tracked_seq <= last_media_seq) or (
+                    last_tracked_captured_at is not None and tracked_cap < last_tracked_captured_at
+                ):
+                    return None
+                tracked_line = (
+                    json.dumps(tracked_meta, separators=(",", ":"), ensure_ascii=False) + "\n"
+                ).encode("utf-8")
+                if (
+                    len(tracked_line) - 1 <= MAX_OVERLAY_METADATA_BYTES
+                    and observers.get(observer.camera_external_id) is observer
+                    and observer.latest() is not None
+                ):
+                    last_tracked_seq = tracked_seq
+                    last_tracked_captured_at = tracked_cap
+                    return tracked_line
+                return None
+
+            async def next_prelim_v2() -> bytes | None:
+                nonlocal last_prelim_seq, last_prelim_captured_at
+                if analysis is None or active_session is None:
+                    return None
+                min_prelim_after = max(last_prelim_seq, last_tracked_seq)
+                prelim_meta = await analysis.latest_preliminary_metadata_v2(
+                    expected_session_id=active_session,
+                    after_sequence=min_prelim_after,
+                    max_sequence=last_media_seq,
+                    min_captured_at=last_prelim_captured_at,
+                )
+                if not valid_v2_metadata_envelope(
+                    prelim_meta, expected_stage="PRELIMINARY_OBJECT_PREVIEW"
+                ):
+                    return None
+                assert prelim_meta is not None
+                prelim_seq = int(prelim_meta["sequenceNumber"])
+                prelim_cap = datetime.fromisoformat(str(prelim_meta["capturedAt"]))
+                if last_media_captured_at is not None and prelim_cap > last_media_captured_at:
+                    return None
+                if not (min_prelim_after < prelim_seq <= last_media_seq) or (
+                    last_prelim_captured_at is not None and prelim_cap < last_prelim_captured_at
+                ):
+                    return None
+                if sent_raw_by_seq.get(prelim_seq) != prelim_meta.get("capturedAt"):
+                    # Raw never sent and newer raw already emitted:
+                    # drop misaligned preliminary to avoid wrong overlay.
+                    last_prelim_seq = prelim_seq
+                    return None
+                prelim_line = (
+                    json.dumps(prelim_meta, separators=(",", ":"), ensure_ascii=False) + "\n"
+                ).encode("utf-8")
+                if (
+                    len(prelim_line) - 1 <= MAX_OVERLAY_METADATA_BYTES
+                    and observers.get(observer.camera_external_id) is observer
+                    and observer.latest() is not None
+                ):
+                    last_prelim_seq = prelim_seq
+                    last_prelim_captured_at = prelim_cap
+                    return prelim_line
+                return None
+
             try:
                 while (remaining := deadline - loop.time()) > 0:
                     wakeup.clear()
@@ -215,44 +360,95 @@ def camera_media_router(
                     media_seq_str = frame["sequenceNumber"]
                     media_seq = int(media_seq_str)
                     identity = media_session, media_seq_str
-                    if identity != previous_media:
-                        yield (json.dumps(frame, separators=(",", ":")) + "\n").encode("ascii")
-                        if media_session != active_session:
-                            active_session = media_session
-                            last_metadata_seq = -1
-                        last_media_seq = media_seq
-                        previous_media = identity
-                    if (
-                        metadata_version == 1
-                        and analysis is not None
-                        and active_session is not None
-                    ):
-                        metadata = await analysis.latest_metadata(
-                            expected_session_id=active_session,
-                            after_sequence=last_metadata_seq,
-                            max_sequence=last_media_seq,
-                        )
+                    if metadata_version == 2 and analysis is not None:
+                        # Before jumping to a newer raw frame, flush bounded recently-encoded
+                        # paired raw frames AND any ready metadata at that sequence first.
+                        eff_last_seq = -1 if media_session != active_session else last_media_seq
+                        target_seqs: set[int] = set()
+                        pending_id = analysis.pending_preliminary_identity()
+                        if pending_id is not None and pending_id[0] == media_session:
+                            target_seqs.add(pending_id[1])
+                        if observer.preliminary is not None:
+                            active_id = observer.preliminary.active_frame_identity()
+                            if active_id is not None and active_id[0] == media_session:
+                                target_seqs.add(active_id[1])
+                        for target_seq in sorted(target_seqs):
+                            if eff_last_seq < target_seq < media_seq and (
+                                media_session != active_session or target_seq not in sent_raw_by_seq
+                            ):
+                                paired_raw = observer.encoded_frame_for(media_session, target_seq)
+                                if paired_raw is not None:
+                                    paired_line = prepare_media_v2(paired_raw)
+                                    if paired_line is not None:
+                                        yield paired_line
+                                        if (
+                                            pending_id is not None
+                                            and pending_id == (media_session, target_seq)
+                                            and active_session is not None
+                                        ):
+                                            tracked_line = await next_tracked_v2()
+                                            if tracked_line is not None:
+                                                yield tracked_line
+                                            prelim_line = await next_prelim_v2()
+                                            if prelim_line is not None:
+                                                yield prelim_line
+                        if identity != previous_media:
+                            raw_line = prepare_media_v2(frame)
+                            if raw_line is not None:
+                                yield raw_line
+                        if active_session is not None:
+                            # Stage 1: TRACKED_ANALYSIS frontier (never starved by prelim).
+                            tracked_line = await next_tracked_v2()
+                            if tracked_line is not None:
+                                yield tracked_line
+
+                            # Stage 2: PRELIMINARY_OBJECT_PREVIEW on its own frontier, never
+                            # downgrading tracked and requiring exact sent raw frame pairing.
+                            prelim_line = await next_prelim_v2()
+                            if prelim_line is not None:
+                                yield prelim_line
+                    else:
+                        if identity != previous_media:
+                            yield (json.dumps(frame, separators=(",", ":")) + "\n").encode("ascii")
+                            if media_session != active_session:
+                                active_session = media_session
+                                last_metadata_seq = -1
+                            last_media_seq = media_seq
+                            previous_media = identity
                         if (
-                            metadata is not None
-                            and metadata.get("type") == "overlay-metadata"
-                            and metadata.get("overlayVersion") == 1
-                            and metadata.get("sourceKind") == "LIVE"
-                            and metadata.get("cameraExternalId") == observer.camera_external_id
-                            and metadata.get("sessionId") == active_session
+                            metadata_version == 1
+                            and analysis is not None
+                            and active_session is not None
                         ):
-                            meta_seq = int(metadata["sequenceNumber"])
-                            if last_metadata_seq < meta_seq <= last_media_seq:
-                                line = (
-                                    json.dumps(metadata, separators=(",", ":"), ensure_ascii=False)
-                                    + "\n"
-                                ).encode("utf-8")
-                                if (
-                                    len(line) - 1 <= MAX_OVERLAY_METADATA_BYTES
-                                    and observers.get(observer.camera_external_id) is observer
-                                    and observer.latest() is not None
-                                ):
-                                    yield line
-                                    last_metadata_seq = meta_seq
+                            metadata = await analysis.latest_metadata(
+                                expected_session_id=active_session,
+                                after_sequence=last_metadata_seq,
+                                max_sequence=last_media_seq,
+                            )
+                            if (
+                                metadata is not None
+                                and "overlayStage" not in metadata
+                                and metadata.get("type") == "overlay-metadata"
+                                and metadata.get("overlayVersion") == 1
+                                and metadata.get("sourceKind") == "LIVE"
+                                and metadata.get("cameraExternalId") == observer.camera_external_id
+                                and metadata.get("sessionId") == active_session
+                            ):
+                                meta_seq = int(metadata["sequenceNumber"])
+                                if last_metadata_seq < meta_seq <= last_media_seq:
+                                    line = (
+                                        json.dumps(
+                                            metadata, separators=(",", ":"), ensure_ascii=False
+                                        )
+                                        + "\n"
+                                    ).encode("utf-8")
+                                    if (
+                                        len(line) - 1 <= MAX_OVERLAY_METADATA_BYTES
+                                        and observers.get(observer.camera_external_id) is observer
+                                        and observer.latest() is not None
+                                    ):
+                                        yield line
+                                        last_metadata_seq = meta_seq
                     remaining = deadline - loop.time()
                     if remaining <= 0:
                         return

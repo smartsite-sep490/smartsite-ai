@@ -68,4 +68,5 @@ docs/
 !AGENTS.md
 !**/README.md
 !contracts/mask-versioned-adoption.md
+!contracts/camera-object-preview-v2.md
 .superpowers/

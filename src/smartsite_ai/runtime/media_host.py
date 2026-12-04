@@ -43,13 +43,19 @@ async def run_with_camera_preview(
     on_bound: Callable[[int], None] | None = None,
     worker_generation_ids: Mapping[str, str] | None = None,
     browser_push_bindings: Mapping[str, BrowserPushIngestBinding] | None = None,
+    allow_overlay_v2: bool = False,
 ) -> RuntimeReport:
     address = ipaddress.ip_address(host)
     if type(port) is not int or not 0 <= port <= 65535:
         raise CameraRuntimeError("Preview bind port is invalid")
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
     app.include_router(
-        camera_media_router(observers, service_token, worker_generation_ids=worker_generation_ids)
+        camera_media_router(
+            observers,
+            service_token,
+            worker_generation_ids=worker_generation_ids,
+            allow_overlay_v2=allow_overlay_v2,
+        )
     )
     if browser_push_bindings is not None:
         app.include_router(browser_push_ingest_router(browser_push_bindings, service_token))

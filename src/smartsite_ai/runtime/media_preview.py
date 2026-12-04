@@ -1,14 +1,17 @@
 """Bounded raw-pixel observer of an existing capture owner, independent of YOLO."""
 
+from __future__ import annotations
+
 import asyncio
 import base64
 import copy
 import hashlib
 import math
+from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
-from typing import Literal, TypedDict
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 from smartsite_ai.configuration_image import ConfigurationImagePayload, SourceKind
 from smartsite_ai.ingestion.envelope import FrameEnvelope
@@ -16,6 +19,9 @@ from smartsite_ai.ingestion.queue import PreviewFrameQueue, QueueClosedError
 from smartsite_ai.runtime.analysis_preview import AnalysisPreviewObserver
 from smartsite_ai.runtime.jpeg_preview import encode_bgr24_jpeg_data_url
 from smartsite_ai.runtime.supervisor import _finish_cleanup
+
+if TYPE_CHECKING:
+    from smartsite_ai.runtime.preliminary_preview import PreliminaryObjectPreviewWorker
 
 
 class CameraMediaFrame(TypedDict):
@@ -68,6 +74,7 @@ class CameraPreviewObserver:
         encoder: Callable[[FrameEnvelope], CameraMediaFrame] = encode_media_frame,
         stop_timeout: float = 2.0,
         analysis: AnalysisPreviewObserver | None = None,
+        preliminary: PreliminaryObjectPreviewWorker | None = None,
         min_encode_interval_seconds: float = 1 / 30,
     ) -> None:
         if not camera_external_id or len(camera_external_id) > 128:
@@ -84,6 +91,7 @@ class CameraPreviewObserver:
             raise ValueError("Preview encode interval must be bounded")
         self.camera_external_id = camera_external_id
         self.analysis = analysis
+        self.preliminary = preliminary
         self.source_kind = source_kind
         self.state: Literal["IDLE", "RUNNING", "STOPPING", "STOPPED", "FAILED"] = "IDLE"
         self.reason: str | None = None
@@ -97,6 +105,7 @@ class CameraPreviewObserver:
         self._latest: CameraMediaFrame | None = None
         self._latest_time: datetime | None = None
         self._revision = -1
+        self._recent_encoded: deque[tuple[datetime, CameraMediaFrame]] = deque(maxlen=16)
         self._subscribers: set[asyncio.Event] = set()
 
     def subscribe(self, event: asyncio.Event) -> None:
@@ -124,6 +133,21 @@ class CameraPreviewObserver:
             return None
         return copy.deepcopy(self._latest)
 
+    def encoded_frame_for(self, session_id: str, sequence_number: int) -> CameraMediaFrame | None:
+        """Return a bounded recently encoded raw frame for exact v2 raw+metadata pairing."""
+        if (
+            self.state != "RUNNING"
+            or self._frames.is_closed
+            or not self._is_streaming()
+            or self._revision != self._frames.revision
+        ):
+            return None
+        seq_str = str(sequence_number)
+        for captured_at, payload in reversed(self._recent_encoded):
+            if payload["sessionId"] == session_id and payload["sequenceNumber"] == seq_str:
+                return copy.deepcopy(payload) if self._fresh(captured_at) else None
+        return None
+
     async def start(self) -> None:
         if self.state == "RUNNING":
             return
@@ -132,6 +156,8 @@ class CameraPreviewObserver:
         self.state = "RUNNING"
         if self.analysis is not None:
             await self.analysis.start()
+        if self.preliminary is not None:
+            await self.preliminary.start()
         self._task = asyncio.create_task(self._run(), name="camera-preview-encoder")
 
     def configuration_image(self) -> ConfigurationImagePayload | None:
@@ -175,8 +201,27 @@ class CameraPreviewObserver:
                     and self._is_streaming()
                     and self._fresh(frame.captured_at)
                 ):
-                    self._latest = copy.deepcopy(payload)
+                    encoded_copy = copy.deepcopy(payload)
+                    prev_revision = self._revision
+                    prev_session_id = (
+                        self._latest["sessionId"] if self._latest is not None else None
+                    )
+                    self._latest = encoded_copy
                     self._latest_time, self._revision = frame.captured_at, revision
+                    if prev_revision != -1 and prev_revision != revision:
+                        self._recent_encoded.clear()
+                        if self.analysis is not None:
+                            self.analysis.reset_stage_slots()
+                    elif (
+                        prev_session_id is not None and prev_session_id != encoded_copy["sessionId"]
+                    ):
+                        self._recent_encoded.clear()
+                        if self.analysis is not None:
+                            self.analysis.reset_stage_slots(keep_session_id=frame.session_id)
+                    if self.analysis is not None:
+                        self._recent_encoded.append((frame.captured_at, encoded_copy))
+                    if self.preliminary is not None:
+                        self.preliminary.offer(frame)
                     self._notify()
                 # One encoder paced by a bounded minimum interval, independent of viewers.
                 remaining = self._min_encode_interval - (loop.time() - started)
@@ -191,6 +236,7 @@ class CameraPreviewObserver:
             self.state, self.reason = "FAILED", "preview_encoding_failed"
         finally:
             self._latest = self._latest_time = None
+            self._recent_encoded.clear()
             self._frames.close()
             if self.state != "FAILED":
                 self.state = "STOPPED"
@@ -200,18 +246,22 @@ class CameraPreviewObserver:
         self._stopping = True
         self._stop_event.set()
         self._latest = self._latest_time = None
+        self._recent_encoded.clear()
         self._frames.close()
         self._notify()
         analysis_stopped = True
+        preliminary_stopped = True
         if self.analysis is not None:
             analysis_stopped = await self.analysis.stop()
+        if self.preliminary is not None:
+            preliminary_stopped = await self.preliminary.stop()
         if self._task is None:
             self.state = "STOPPED"
-            return True
+            return analysis_stopped and preliminary_stopped
         if self.state == "RUNNING":
             self.state = "STOPPING"
         done, _ = await asyncio.wait({self._task}, timeout=self._stop_timeout)
-        return bool(done) and analysis_stopped
+        return bool(done) and analysis_stopped and preliminary_stopped
 
     async def wait_for_release(self) -> None:
         if not self._stopping:
@@ -220,3 +270,5 @@ class CameraPreviewObserver:
             await _finish_cleanup(self._task)
         if self.analysis is not None:
             await self.analysis.wait_for_release()
+        if self.preliminary is not None:
+            await self.preliminary.wait_for_release()

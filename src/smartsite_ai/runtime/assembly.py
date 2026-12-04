@@ -37,14 +37,16 @@ from smartsite_ai.integrations.worker_generation import (
     WorkerGenerationCredential,
     load_worker_generation,
 )
-from smartsite_ai.pipelines.analysis_frame import AnalysisFrame
+from smartsite_ai.pipelines.analysis_frame import AnalysisFrame, PreliminaryObjectFrame
 from smartsite_ai.pipelines.mf05_mf06 import Mf05Mf06Pipeline
 from smartsite_ai.pipelines.ppe import PpePipeline
 from smartsite_ai.pipelines.zones import RestrictedZonePipeline
 from smartsite_ai.processing_worker import HeadlessCameraProcessingWorker, TrackedCapturePolicy
 from smartsite_ai.runtime.analysis_preview import AnalysisPreviewObserver
+from smartsite_ai.runtime.inference_lane import PriorityDetectorLane
 from smartsite_ai.runtime.manifest import BoundCamera, BoundManifest, CameraRuntimeError
 from smartsite_ai.runtime.media_preview import CameraPreviewObserver
+from smartsite_ai.runtime.preliminary_preview import PreliminaryObjectPreviewWorker
 from smartsite_ai.runtime.supervisor import (
     CameraOutcome,
     CameraSession,
@@ -262,6 +264,7 @@ def assemble_sessions(
     request_tracked_frame_progress: bool = False,
     combined_tracked_frame_delivery: bool = False,
     tracked_frame_detect_ahead: bool = False,
+    preliminary_object_preview: bool = False,
 ) -> tuple[CameraSession, ...]:
     """Create isolated tracker, poller, outbox, and evidence state per camera."""
 
@@ -269,6 +272,8 @@ def assemble_sessions(
         raise CameraRuntimeError("runtime requires 1 to 3 cameras")
     if type(request_tracked_frame_progress) is not bool:
         raise CameraRuntimeError("request_tracked_frame_progress must be a boolean")
+    if type(preliminary_object_preview) is not bool:
+        raise CameraRuntimeError("preliminary_object_preview must be a boolean")
     if type(combined_tracked_frame_delivery) is not bool or (
         combined_tracked_frame_delivery and not request_tracked_frame_progress
     ):
@@ -304,6 +309,13 @@ def assemble_sessions(
     ) and observation_schema_version != "1.1.0":
         raise CameraRuntimeError("expanded PPE requires a configured v1.1.0 consumer")
     sessions: list[CameraSession] = []
+    priority_lane: PriorityDetectorLane | None = None
+    if preliminary_object_preview and preview_observers is not None:
+        priority_lane = (
+            detector
+            if isinstance(detector, PriorityDetectorLane)
+            else PriorityDetectorLane(detector)
+        )
     for plan in plans:
         camera = plan.bound
         tracked_options = camera.entry.tracked_v17
@@ -413,10 +425,14 @@ def assemble_sessions(
         )
         preview = None
         analysis = None
+        worker_ref: list[HeadlessCameraProcessingWorker] = []
         if preview_queue is not None:
 
             async def current_analysis(
-                item: AnalysisFrame, stream=stream, store=plan.store, poller=plan.poller
+                item: AnalysisFrame | PreliminaryObjectFrame,
+                stream=stream,
+                store=plan.store,
+                poller=plan.poller,
             ) -> bool:
                 try:
                     poller.ensure_fresh()
@@ -426,17 +442,45 @@ def assemble_sessions(
                 return current is item.configuration and stream.owns_current_frame(item.frame)
 
             analysis = AnalysisPreviewObserver(camera.camera_external_id, current=current_analysis)
+            preliminary_worker = None
+            if (
+                preliminary_object_preview
+                and priority_lane is not None
+                and camera.source_config.is_live
+            ):
+                preliminary_worker = PreliminaryObjectPreviewWorker(
+                    camera_external_id=camera.camera_external_id,
+                    ppe_region_id=str(camera.entry.ppe_region_id),
+                    lane=priority_lane,
+                    analysis=analysis,
+                    configuration_provider=plan.store.get_active_configuration,
+                    configuration_guard=plan.poller.ensure_fresh,
+                    owns_frame=stream.owns_current_frame,
+                    durable_sequence=lambda sid, ref=worker_ref: (
+                        ref[0].latest_durable_sequence(sid) if ref else None
+                    ),
+                    person_min_confidence=(
+                        person_tracking.new_track_confidence
+                        if person_tracking is not None
+                        else None
+                    ),
+                    zone_anchor=camera.entry.zone_anchor,
+                )
             preview = CameraPreviewObserver(
                 camera.camera_external_id,
                 preview_queue,
                 source_kind="LIVE" if camera.source_config.is_live else "REPLAY",
                 is_streaming=lambda stream=stream: stream.state == StreamState.STREAMING,
                 analysis=analysis,
+                preliminary=preliminary_worker,
             )
             preview_observers[camera.camera_external_id] = preview
+        worker_detector = (
+            priority_lane.durable_detector() if priority_lane is not None else detector
+        )
         worker = HeadlessCameraProcessingWorker(
             stream=stream,
-            detector=detector,
+            detector=worker_detector,
             pipeline=pipeline,
             ppe_region_id=str(camera.entry.ppe_region_id),
             configurations=plan.store,
@@ -481,6 +525,7 @@ def assemble_sessions(
             evidence_publisher=evidence_publisher,
             partitioned_frame_delivery=camera.entry.partitioned_frame_delivery,
         )
+        worker_ref.append(worker)
         sessions.append(
             CameraSession(
                 stream_id=camera.stream_id,

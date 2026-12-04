@@ -497,6 +497,7 @@ class BrowserWorkerHostManager:
             "SMARTSITE_AI_TRACKED_FRAME_REQUEST_PROGRESS",
             "SMARTSITE_AI_TRACKED_FRAME_COMBINED_DELIVERY",
             "SMARTSITE_AI_TRACKED_FRAME_DETECT_AHEAD",
+            "SMARTSITE_AI_PREVIEW_OBJECT_OVERLAY_V2",
             "EVIDENCE_LOCAL_ROOT",
         ):
             if optional in environ:

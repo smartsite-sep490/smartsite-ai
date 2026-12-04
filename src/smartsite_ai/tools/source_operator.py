@@ -28,6 +28,7 @@ from smartsite_ai.browser_worker_control import (
     BrowserWorkerHostManager,
     browser_worker_router,
 )
+from smartsite_ai.config import preview_object_overlay_v2_enabled
 from smartsite_ai.configuration_runtime import ConfigurationCaptureRuntime, _opencv_source
 from smartsite_ai.ingestion.configuration_process_lease import ConfigurationProcessLease
 from smartsite_ai.integrations.backend_configuration_client import (
@@ -256,6 +257,7 @@ def build_operator_app(
     profile_path: Path, environ: Mapping[str, str], *, _single: bool = False
 ) -> tuple[FastAPI, SourceProcessDriver | SiteSourceOperators]:
     """Compose owned control only. User commands explicitly start capture/inference later."""
+    allow_overlay_v2 = preview_object_overlay_v2_enabled(environ)
     profile = load_operator_profile(profile_path)
     if profile.enrollment_preview_ports and not _single:
         from smartsite_ai.tools.site_source_operator import build_site_operator_app
@@ -324,6 +326,7 @@ def build_operator_app(
             "SMARTSITE_AI_TRACKED_FRAME_REQUEST_PROGRESS",
             "SMARTSITE_AI_TRACKED_FRAME_COMBINED_DELIVERY",
             "SMARTSITE_AI_TRACKED_FRAME_DETECT_AHEAD",
+            "SMARTSITE_AI_PREVIEW_OBJECT_OVERLAY_V2",
         }
     }
     command = (
@@ -455,6 +458,7 @@ def build_operator_app(
                 control_token,
                 preview_token=preview_token,
                 include_media_route=True,
+                allow_overlay_v2=allow_overlay_v2,
             )
         )
         app.state.browser_workers = browser_workers
@@ -713,6 +717,7 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
             "SMARTSITE_AI_TRACKED_FRAME_REQUEST_PROGRESS",
             "SMARTSITE_AI_TRACKED_FRAME_COMBINED_DELIVERY",
             "SMARTSITE_AI_TRACKED_FRAME_DETECT_AHEAD",
+            "SMARTSITE_AI_PREVIEW_OBJECT_OVERLAY_V2",
             "SMARTSITE_AI_HOST",
         )
         prior = {name: os.environ.get(name) for name in keys}

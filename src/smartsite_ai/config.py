@@ -1,10 +1,21 @@
 """Validated process configuration; no integration is enabled by environment alone."""
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, IPvAnyAddress, SecretStr
+from pydantic import Field, IPvAnyAddress, SecretStr, TypeAdapter
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def preview_object_overlay_v2_enabled(environ: Mapping[str, str]) -> bool:
+    """Use Settings' Pydantic boolean grammar, without ambient environment or dotenv."""
+    try:
+        return TypeAdapter(bool).validate_python(
+            environ.get("SMARTSITE_AI_PREVIEW_OBJECT_OVERLAY_V2", False)
+        )
+    except ValueError:
+        raise ValueError("Invalid preliminary preview opt-in setting") from None
 
 
 class Settings(BaseSettings):

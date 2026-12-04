@@ -349,8 +349,11 @@ def _command(
 
 
 def build_site_operator_app(
-    profile_path: Path, environ: Mapping[str, str], *, allow_overlay_v2: bool = False
+    profile_path: Path, environ: Mapping[str, str]
 ) -> tuple[FastAPI, SiteSourceOperators]:
+    from smartsite_ai.config import preview_object_overlay_v2_enabled
+
+    allow_overlay_v2 = preview_object_overlay_v2_enabled(environ)
     owners = SiteSourceOperators(profile_path, environ)
     policy = SourcePolicy(owners.host.webcams, owners.host.videos, owners.host.networks)
     observer = build_source_control_app(owners.host, owners.token)

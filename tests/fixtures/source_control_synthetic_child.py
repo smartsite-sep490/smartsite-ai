@@ -14,13 +14,16 @@ from uuid import UUID
 from PIL import Image
 
 from smartsite_ai.ingestion.configuration_process_lease import ConfigurationProcessLease
+from smartsite_ai.source_control_models import resolve_physical_resource_id
 
 
 def main():
     profile = json.loads(Path(sys.argv[1]).read_text())
     capture = json.loads(Path(profile["captureManifest"]).read_text())
     generation = json.loads(os.environ["SMARTSITE_AI_SOURCE_RUNTIME_GENERATION"])
-    lease = ConfigurationProcessLease(Path(capture["lockDirectory"]), UUID(capture["resourceId"]))
+    source = os.environ.get("SMARTSITE_AI_SOURCE_RUNTIME_SOURCE", "0")
+    resource_id = resolve_physical_resource_id(source, UUID(capture["resourceId"]))
+    lease = ConfigurationProcessLease(Path(capture["lockDirectory"]), resource_id)
     lease.acquire()
     jpeg = io.BytesIO()
     Image.new("RGB", (2, 2), (40, 80, 120)).save(jpeg, format="JPEG")

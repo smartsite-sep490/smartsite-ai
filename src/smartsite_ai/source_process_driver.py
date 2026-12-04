@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 from smartsite_ai.ingestion.configuration_process_lease import ConfigurationProcessLease
 from smartsite_ai.source_activation import Scope, SourceActivationError
+from smartsite_ai.source_control_models import resolve_physical_resource_id
 from smartsite_ai.source_resume_models import ResumeBinding, ResumeConfiguration, ResumeManifest
 from smartsite_ai.training.dataset_integrity import DatasetIntegrityError, is_link_like
 
@@ -45,6 +46,7 @@ class SourceProcessDriver:
         | None = None,
         capture_lease_directory: Path | None = None,
         capture_lease_resource_id: UUID | None = None,
+        base_lease_owner_known: Callable[[], bool] | None = None,
     ) -> None:
         inference_command = command if resume_command is None else resume_command
         if (
@@ -82,6 +84,7 @@ class SourceProcessDriver:
         self.resume_configuration_loader = resume_configuration_loader
         self.capture_lease_directory = capture_lease_directory
         self.capture_lease_resource_id = capture_lease_resource_id
+        self.base_lease_owner_known = base_lease_owner_known
         self.process: asyncio.subprocess.Process | None = None
         self._current_source: str | None = None
         self._owned_generation: dict[str, str] | None = None
@@ -92,6 +95,17 @@ class SourceProcessDriver:
         if self.process is None or self.process.returncode is not None:
             return None
         return self._current_source
+
+    def active_lease_resource_id(self) -> UUID | None:
+        """Return the OS lock UUID currently held or awaiting reconciliation for this driver."""
+        if self.capture_lease_resource_id is None:
+            return None
+        source = self.current_source
+        if source is None and self._reconciliation_required:
+            source = self._current_source
+        if source is None:
+            return None
+        return resolve_physical_resource_id(source, self.capture_lease_resource_id)
 
     def supports(self, scope: Scope) -> bool:
         return scope == self.scope
@@ -133,7 +147,53 @@ class SourceProcessDriver:
             and self.resume_camera_id == binding.cameraId
         )
 
-    async def verify_unowned_capture_released(self, scope: Scope) -> None:
+    def _required_recovery_lease_ids(
+        self, persisted_lease_id: UUID | None, source: str | None
+    ) -> tuple[UUID, ...]:
+        if self.capture_lease_resource_id is None:
+            raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+        base = self.capture_lease_resource_id
+        base_owned = bool(self.base_lease_owner_known and self.base_lease_owner_known())
+        required: list[UUID] = []
+        if source is not None:
+            try:
+                expected = resolve_physical_resource_id(source, base)
+            except ValueError:
+                raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED") from None
+            if persisted_lease_id is not None:
+                if persisted_lease_id != expected:
+                    raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+                required.append(expected)
+                if expected != base and not base_owned:
+                    required.append(base)
+            else:
+                required.append(base)
+                if expected != base:
+                    required.append(expected)
+        else:
+            if persisted_lease_id is not None and persisted_lease_id != base:
+                required.append(persisted_lease_id)
+                if not base_owned:
+                    required.append(base)
+            else:
+                required.append(base)
+        return tuple(dict.fromkeys(required))
+
+    def _verify_leases_released(self, lease_ids: tuple[UUID, ...]) -> None:
+        if self.capture_lease_directory is None or not lease_ids:
+            raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+        for lease_id in lease_ids:
+            lease = ConfigurationProcessLease(self.capture_lease_directory, lease_id)
+            try:
+                lease.acquire()
+            except (OSError, RuntimeError, ValueError):
+                raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED") from None
+            finally:
+                lease.release()
+
+    async def verify_unowned_capture_released(
+        self, scope: Scope, *, source: str | None = None
+    ) -> None:
         if (
             not self.supports_stopped_owner_resume(scope)
             or self._reconciliation_required
@@ -144,17 +204,13 @@ class SourceProcessDriver:
             or self.capture_lease_resource_id is None
         ):
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
-        lease = ConfigurationProcessLease(
-            self.capture_lease_directory, self.capture_lease_resource_id
-        )
-        try:
-            lease.acquire()
-        except (OSError, RuntimeError, ValueError):
-            raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED") from None
-        finally:
-            lease.release()
+        _, persisted_lease_id = self._read_persisted_generation_metadata(allow_missing=False)
+        required = self._required_recovery_lease_ids(persisted_lease_id, source)
+        self._verify_leases_released(required)
 
-    def _write_generation_metadata(self, worker_generation_id: object) -> None:
+    def _write_generation_metadata(
+        self, worker_generation_id: object, *, lease_resource_id: UUID | None = None
+    ) -> None:
         """Persist non-secret active generation ID atomically for stopped-owner recovery."""
         if not isinstance(worker_generation_id, str):
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
@@ -162,6 +218,8 @@ class SourceProcessDriver:
             normalized = str(UUID(worker_generation_id))
         except (ValueError, TypeError, AttributeError):
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED") from None
+        if lease_resource_id is not None and not isinstance(lease_resource_id, UUID):
+            raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
         path = self.generation_file
         if str(path).startswith("\\\\"):
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
@@ -182,7 +240,10 @@ class SourceProcessDriver:
         except (OSError, DatasetIntegrityError):
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED") from None
 
-        data = json.dumps({"workerGenerationId": normalized}, separators=(",", ":")).encode("utf-8")
+        metadata_doc = {"workerGenerationId": normalized}
+        if lease_resource_id is not None and lease_resource_id != self.capture_lease_resource_id:
+            metadata_doc["captureLeaseResourceId"] = str(lease_resource_id)
+        data = json.dumps(metadata_doc, separators=(",", ":")).encode("utf-8")
         tmp = resolved_target.with_name(
             f".{resolved_target.name}.{os.getpid()}.{uuid4().hex[:12]}.tmp"
         )
@@ -233,7 +294,9 @@ class SourceProcessDriver:
             and self.capture_lease_resource_id is not None
         )
 
-    async def reconcile_failed_start(self, scope: Scope, failed_generation_id: str) -> None:
+    async def reconcile_failed_start(
+        self, scope: Scope, failed_generation_id: str, *, source: str | None = None
+    ) -> None:
         if not self.supports_failed_start_reconciliation(scope) or self._reconciliation_required:
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
         try:
@@ -251,26 +314,20 @@ class SourceProcessDriver:
                 raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
         elif self._current_source is not None or self._owned_generation is not None:
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
-        persisted = self._read_persisted_generation_id(allow_missing=False)
+        persisted, persisted_lease_id = self._read_persisted_generation_metadata(
+            allow_missing=False
+        )
         if persisted != expected:
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
-        assert (
-            self.capture_lease_directory is not None and self.capture_lease_resource_id is not None
-        )
-        lease = ConfigurationProcessLease(
-            self.capture_lease_directory, self.capture_lease_resource_id
-        )
-        try:
-            lease.acquire()
-        except (OSError, RuntimeError, ValueError):
-            raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED") from None
-        finally:
-            lease.release()
+        required = self._required_recovery_lease_ids(persisted_lease_id, source)
+        self._verify_leases_released(required)
         self.process = None
         self._current_source = None
         self._owned_generation = None
 
-    def _read_persisted_generation_id(self, *, allow_missing: bool) -> str | None:
+    def _read_persisted_generation_metadata(
+        self, *, allow_missing: bool
+    ) -> tuple[str | None, UUID | None]:
         try:
             if os.path.lexists(self.generation_file) and (
                 is_link_like(self.generation_file) or self.generation_file.is_dir()
@@ -280,7 +337,7 @@ class SourceProcessDriver:
                 raw = handle.read(_MAX_GENERATION_FILE_BYTES + 1)
         except FileNotFoundError:
             if allow_missing and not self.generation_file.is_symlink():
-                return None
+                return None, None
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED") from None
         except (OSError, DatasetIntegrityError):
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED") from None
@@ -292,12 +349,28 @@ class SourceProcessDriver:
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED") from None
         if (
             not isinstance(data, dict)
-            or set(data) != {"workerGenerationId"}
+            or not {"workerGenerationId"} <= set(data)
+            or not set(data) <= {"workerGenerationId", "captureLeaseResourceId"}
             or not isinstance(data["workerGenerationId"], str)
             or not data["workerGenerationId"]
         ):
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
-        return data["workerGenerationId"]
+        persisted_lease_id: UUID | None = None
+        if "captureLeaseResourceId" in data:
+            raw_lease = data["captureLeaseResourceId"]
+            if not isinstance(raw_lease, str):
+                raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+            try:
+                parsed_lease = UUID(raw_lease)
+            except (ValueError, TypeError, AttributeError):
+                raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED") from None
+            if str(parsed_lease) != raw_lease:
+                raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+            persisted_lease_id = parsed_lease
+        return data["workerGenerationId"], persisted_lease_id
+
+    def _read_persisted_generation_id(self, *, allow_missing: bool) -> str | None:
+        return self._read_persisted_generation_metadata(allow_missing=allow_missing)[0]
 
     async def generation_id(self, scope: Scope) -> str | None:
         if not self.supports(scope):
@@ -373,7 +446,19 @@ class SourceProcessDriver:
             raise SourceActivationError()
         self.stop_file.unlink(missing_ok=True)
         if self.capture_lease_directory is not None and self.capture_lease_resource_id is not None:
-            self._write_generation_metadata(generation.get("workerGenerationId"))
+            try:
+                lease_resource_id = resolve_physical_resource_id(
+                    source, self.capture_lease_resource_id
+                )
+            except ValueError:
+                raise SourceActivationError() from None
+            if lease_resource_id != self.capture_lease_resource_id and not (
+                self.base_lease_owner_known and self.base_lease_owner_known()
+            ):
+                self._verify_leases_released((self.capture_lease_resource_id,))
+            self._write_generation_metadata(
+                generation.get("workerGenerationId"), lease_resource_id=lease_resource_id
+            )
         env = dict(self.environment)
         env["SMARTSITE_AI_SOURCE_RUNTIME_SOURCE"] = source
         env["SMARTSITE_AI_SOURCE_RUNTIME_GENERATION"] = json.dumps(dict(generation))

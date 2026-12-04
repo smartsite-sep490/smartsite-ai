@@ -48,7 +48,9 @@ class StoppedOwnerResumeDriver(Protocol):
     def can_resume_stopped_owner(
         self, scope: Scope, source: str, binding: ResumeBinding
     ) -> bool: ...
-    async def verify_unowned_capture_released(self, scope: Scope) -> None: ...
+    async def verify_unowned_capture_released(
+        self, scope: Scope, *, source: str | None = None
+    ) -> None: ...
 
 
 @runtime_checkable
@@ -56,7 +58,9 @@ class FailedStartReconciliationDriver(Protocol):
     """Opt-in interface proving process exit, OS capture lease release, and exact generation."""
 
     def supports_failed_start_reconciliation(self, scope: Scope) -> bool: ...
-    async def reconcile_failed_start(self, scope: Scope, failed_generation_id: str) -> None: ...
+    async def reconcile_failed_start(
+        self, scope: Scope, failed_generation_id: str, *, source: str | None = None
+    ) -> None: ...
 
 
 class SourceRegistry:
@@ -120,6 +124,94 @@ class SourceActivator:
         self.clock = clock
         self.lock = asyncio.Lock()
         self.receipts: dict[str, tuple[Scope, str, str, datetime]] = {}
+
+    def _read_registry_safely(self, scope: Scope) -> dict[str, object] | None:
+        try:
+            return self.registry.read(scope)
+        except SourceActivationError:
+            return None
+
+    def candidate_source(
+        self, scope: Scope, operation: str, payload: Mapping[str, object]
+    ) -> str | None:
+        """Return the target source for a mutating command when state transition is eligible."""
+        row = self._read_registry_safely(scope)
+        command = payload.get("commandId")
+        if not isinstance(command, str):
+            return None
+        if operation == "prepare":
+            receipt = payload.get("receiptId")
+            expected_revision = payload.get("expectedRevision")
+            if not isinstance(receipt, str) or type(expected_revision) is not int:
+                return None
+            if row:
+                try:
+                    history = self._resume_history(row)
+                except (SourceActivationError, ValueError, TypeError):
+                    return None
+                if command in history or row.get("commandId") == command:
+                    return None
+                state = row.get("state")
+                if state == "STARTING" and row.get("operation") == "RESUME":
+                    try:
+                        _, revision = self._failed_start_details(row)
+                    except SourceActivationError:
+                        return None
+                elif state in {"RUNNING", "STOPPED"}:
+                    revision = row.get("sourceRevision", 0)
+                else:
+                    return None
+            else:
+                revision = 0
+            if revision != expected_revision:
+                return None
+            tested = self.receipts.get(receipt)
+            if not tested or tested[0] != scope or tested[3] <= self.clock() or tested[2] != "LIVE":
+                return None
+            return tested[1]
+        if not row or not isinstance(row.get("source"), str) or not row["source"]:
+            return None
+        if operation == "commit":
+            if (
+                row.get("commandId") != command
+                or row.get("operation") == "RESUME"
+                or row.get("state") != "PREPARED"
+            ):
+                return None
+            return str(row["source"])
+        if operation == "prepare-resume":
+            try:
+                history = self._resume_history(row)
+            except (SourceActivationError, ValueError, TypeError):
+                return None
+            if command in history or row.get("commandId") == command:
+                return None
+            binding = payload.get("generationBinding")
+            worker_generation_id = (
+                binding.get("workerGenerationId") if isinstance(binding, Mapping) else None
+            )
+            reconciled_resume = (
+                row.get("state") == "STOPPED"
+                and row.get("operation") == "RESUME"
+                and row.get("reconciledFailedGenerationId") == worker_generation_id
+            )
+            if (
+                (row.get("state") != "RUNNING" and not reconciled_resume)
+                or row.get("sourceKind") != "LIVE"
+                or type(row.get("sourceRevision")) is not int
+                or row.get("sourceRevision") != payload.get("expectedRevision")
+            ):
+                return None
+            return str(row["source"])
+        if operation == "commit-resume":
+            if (
+                row.get("commandId") != command
+                or row.get("operation") != "RESUME"
+                or row.get("state") != "PREPARED"
+            ):
+                return None
+            return str(row["source"])
+        return None
 
     def remember(self, scope: Scope, receipt: str, source: str, kind: str) -> None:
         now = self.clock()
@@ -193,7 +285,9 @@ class SourceActivator:
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
         if expected_pre_revision is not None and row.get("sourceRevision") != expected_pre_revision:
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
-        await self.driver.reconcile_failed_start(scope, failed_generation_id)
+        await self.driver.reconcile_failed_start(
+            scope, failed_generation_id, source=str(row["source"])
+        )
         reconciled = dict(row)
         reconciled.update(
             state="STOPPED",
@@ -442,7 +536,7 @@ class SourceActivator:
             binding.workerGenerationId
         ):
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
-        await driver.verify_unowned_capture_released(scope)
+        await driver.verify_unowned_capture_released(scope, source=source)
 
     async def prepare_resume(self, scope: Scope, request: ResumePrepare) -> dict[str, object]:
         # Revalidate even callers using model_copy/model_construct; freeze before awaiting.

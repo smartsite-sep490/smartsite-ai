@@ -24,8 +24,13 @@ from smartsite_ai.browser_worker_control import (
     proxy_browser_media,
 )
 from smartsite_ai.ingestion.configuration_process_lease import ConfigurationProcessLease
+from smartsite_ai.source_activation import SourceActivator
 from smartsite_ai.source_control_api import _ClientGone, _connected_probe
-from smartsite_ai.source_control_models import SourceDraft, SourcePolicy
+from smartsite_ai.source_control_models import (
+    SourceDraft,
+    SourcePolicy,
+    resolve_physical_resource_id,
+)
 from smartsite_ai.source_process_driver import SourceProcessDriver
 from smartsite_ai.source_resume_models import ResumePrepare
 from smartsite_ai.tools.run_source_control import (
@@ -106,6 +111,7 @@ class SiteSourceOperators:
         self.root = self.profile.state_directory / "enrolled"
         app, driver = build_operator_app(profile_path, environ, _single=True)
         assert isinstance(driver, SourceProcessDriver)
+        driver.base_lease_owner_known = self.owns_base_capture_lease
         self.apps = {self.profile.camera_external_id: app}
         self.drivers = {self.profile.camera_external_id: driver}
         self.identities = {self.profile.camera_external_id: str(self.profile.camera_id).lower()}
@@ -161,6 +167,12 @@ class SiteSourceOperators:
             return True
         return site_id == self.site and (self.site, "*") in self.host.scopes
 
+    def owns_base_capture_lease(self) -> bool:
+        return any(
+            driver.active_lease_resource_id() == self.capture.resource_id
+            for driver in self.drivers.values()
+        )
+
     def _has_active_physical_camera(self, camera_id: str) -> bool:
         return any(
             self.identities.get(external) == camera_id
@@ -210,14 +222,15 @@ class SiteSourceOperators:
         selected = port if port is not None else next(iter(available), None)
         if selected not in available:
             raise ValueError("Enrollment capacity exceeded")
+        # Validate parent templates before creating any per-camera enrollment directory.
+        capture = json.loads(_read_document(self.profile.capture_manifest, 16_384))
+        runtime = json.loads(_read_document(self.profile.runtime_manifest, 65_536))
         root = _directory(self.root)
         directory = _directory(root / camera)
         evidence = _directory(directory / "evidence")
-        capture = json.loads(_read_document(self.profile.capture_manifest, 16_384))
         capture.update(cameraExternalId=external, streamId="configuration-" + camera, port=selected)
-        # Every child retains the same configured physical-source lease, conservatively
-        # excluding concurrent capture even when distinct URLs might be independent.
-        runtime = json.loads(_read_document(self.profile.runtime_manifest, 65_536))
+        # Child runtimes retain the base capture lockDirectory/resourceId in manifests and
+        # derive canonical per-physical-source OS leases from the selected live source.
         camera_doc = runtime["cameras"][0]
         tracked_v17 = dict(camera_doc["trackedV17"])
         tracked_v17["siteId"] = target_site
@@ -250,6 +263,7 @@ class SiteSourceOperators:
             directory / "operator-profile.json", self.environ, _single=True
         )
         assert isinstance(driver, SourceProcessDriver)
+        driver.base_lease_owner_known = self.owns_base_capture_lease
         self.apps[external], self.drivers[external] = app, driver
         self.identities[external] = camera
         self.sites[external] = target_site
@@ -282,12 +296,22 @@ def _error(status: int, code: str) -> JSONResponse:
     return JSONResponse({"code": code}, status_code=status, headers={"Cache-Control": "no-store"})
 
 
-def _command(operation: str, raw: bytes, policy: SourcePolicy) -> None:
+def _driver_owns_resource(driver: SourceProcessDriver | None, resource_id: UUID) -> bool:
+    return (
+        driver is not None
+        and driver.current_source is not None
+        and driver.active_lease_resource_id() == resource_id
+    )
+
+
+def _command(
+    operation: str, raw: bytes, policy: SourcePolicy
+) -> tuple[str | None, dict[str, object]]:
     value = json.loads(raw, object_pairs_hook=_unique_object)
     if not isinstance(value, dict):
         raise ValueError()
     if operation == "probe":
-        policy.resolve(SourceDraft.model_validate_json(raw))
+        return policy.resolve(SourceDraft.model_validate_json(raw)), value
     elif operation == "prepare-resume":
         ResumePrepare.model_validate_json(raw)
     elif operation == "reconcile-failed-start":
@@ -321,6 +345,7 @@ def _command(operation: str, raw: bytes, policy: SourcePolicy) -> None:
                 raise ValueError()
         if "generation" in fields and not isinstance(value["generation"], dict):
             raise ValueError()
+    return None, value
 
 
 def build_site_operator_app(
@@ -384,6 +409,8 @@ def build_site_operator_app(
         if owners.closed:
             return _error(503, "SOURCE_HOST_STOPPED")
         raw = b""
+        resolved_source: str | None = None
+        payload: dict[str, object] = {}
         if request.method == "POST":
             try:
                 if request.headers.get("content-type", "").split(";")[0] != "application/json":
@@ -395,7 +422,7 @@ def build_site_operator_app(
                         if len(data) > 12_000:
                             raise ValueError()
                 raw = bytes(data)
-                _command(operation, raw, policy)
+                resolved_source, payload = _command(operation, raw, policy)
             except (ValueError, TypeError, KeyError):
                 return _error(400, "INVALID_SOURCE_COMMAND")
             except TimeoutError:
@@ -406,66 +433,136 @@ def build_site_operator_app(
             and owners.browser_workers.has_active_or_unresolved_camera(camera, external)
         ):
             return _error(409, "CAMERA_BINDING_CONFLICT")
-        if operation == "probe" and any(
-            other.current_source is not None
-            for key, other in owners.drivers.items()
-            if key != external
-        ):
-            return _error(409, "SOURCE_BUSY")
-        if external not in owners.apps and request.method == "POST":
-            if operation != "probe":
-                return _error(409, "CAMERA_UNBOUND")
-            try:
-                owners.bind(external, camera, site=site)
-            except (ValueError, OSError):
-                return _error(409, "CAMERA_BINDING_UNAVAILABLE")
-        target = owners.apps.get(external, observer)
-        lease = None
-        if operation == "probe":
-            driver = owners.drivers[external]
-            if any(
-                other.current_source is not None
+
+        def _conflicts_with_other_driver(resource_id: UUID) -> bool:
+            return any(
+                other.active_lease_resource_id() == resource_id
                 for key, other in owners.drivers.items()
                 if key != external
+            )
+
+        def _legacy_base_lease_blocked(resource_id: UUID) -> bool:
+            if resource_id == owners.capture.resource_id or owners.owns_base_capture_lease():
+                return False
+            base_lease = ConfigurationProcessLease(
+                owners.capture.lock_directory, owners.capture.resource_id
+            )
+            try:
+                base_lease.acquire()
+            except RuntimeError:
+                return True
+            finally:
+                base_lease.release()
+            return False
+
+        probe_resource_id: UUID | None = None
+        lease: ConfigurationProcessLease | None = None
+
+        def _reserve_lease_check(resource_id: UUID, *, hold: bool) -> bool:
+            nonlocal lease
+            if _conflicts_with_other_driver(resource_id) or _legacy_base_lease_blocked(resource_id):
+                return False
+            if lease is not None or _driver_owns_resource(
+                owners.drivers.get(external), resource_id
             ):
+                return True
+            candidate_lease = ConfigurationProcessLease(owners.capture.lock_directory, resource_id)
+            try:
+                candidate_lease.acquire()
+            except RuntimeError:
+                return False
+            if hold:
+                lease = candidate_lease
+            else:
+                candidate_lease.release()
+            return True
+
+        if operation == "probe":
+            assert resolved_source is not None
+            try:
+                probe_resource_id = resolve_physical_resource_id(
+                    resolved_source, owners.capture.resource_id
+                )
+            except ValueError:
+                return _error(400, "INVALID_SOURCE_COMMAND")
+            if not _reserve_lease_check(probe_resource_id, hold=True):
                 return _error(409, "SOURCE_BUSY")
-            if driver.current_source is None:
-                lease = ConfigurationProcessLease(
-                    owners.capture.lock_directory, owners.capture.resource_id
-                )
-                try:
-                    lease.acquire()
-                except RuntimeError:
-                    return _error(409, "SOURCE_BUSY")
-
-        async def dispatch() -> dict[str, object]:
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=target), base_url="http://operator"
-            ) as client:
-                result = await client.request(
-                    request.method,
-                    request.url.path,
-                    headers={
-                        "Authorization": "Bearer " + owners.token.get_secret_value(),
-                        "Content-Type": "application/json",
-                    },
-                    content=raw,
-                )
-            return {"status": result.status_code, "payload": result.json()}
-
-        async def guarded_dispatch() -> dict[str, object]:
-            async with owners.operations:
-                if owners.closed:
-                    return {"status": 503, "payload": {"code": "SOURCE_HOST_STOPPED"}}
-                if (
-                    request.method == "POST"
-                    and owners.browser_workers is not None
-                    and owners.browser_workers.has_active_or_unresolved_camera(camera, external)
-                ):
-                    return {"status": 409, "payload": {"code": "CAMERA_BINDING_CONFLICT"}}
-                return await dispatch()
 
         try:
+
+            async def dispatch(target: FastAPI) -> dict[str, object]:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=target), base_url="http://operator"
+                ) as client:
+                    result = await client.request(
+                        request.method,
+                        request.url.path,
+                        headers={
+                            "Authorization": "Bearer " + owners.token.get_secret_value(),
+                            "Content-Type": "application/json",
+                        },
+                        content=raw,
+                    )
+                return {"status": result.status_code, "payload": result.json()}
+
+            async def guarded_dispatch() -> dict[str, object]:
+                async with owners.operations:
+                    if owners.closed:
+                        return {"status": 503, "payload": {"code": "SOURCE_HOST_STOPPED"}}
+                    if (
+                        request.method == "POST"
+                        and owners.browser_workers is not None
+                        and owners.browser_workers.has_active_or_unresolved_camera(camera, external)
+                    ):
+                        return {"status": 409, "payload": {"code": "CAMERA_BINDING_CONFLICT"}}
+                    target_resource_id = probe_resource_id
+                    if operation in {"prepare", "commit", "prepare-resume", "commit-resume"}:
+                        bound_app = owners.apps.get(external)
+                        activator = (
+                            getattr(bound_app.state, "source_activator", None)
+                            if bound_app is not None
+                            else None
+                        )
+                        if isinstance(activator, SourceActivator):
+                            candidate = activator.candidate_source(
+                                (site, external), operation, payload
+                            )
+                            if candidate is not None:
+                                try:
+                                    target_resource_id = resolve_physical_resource_id(
+                                        candidate, owners.capture.resource_id
+                                    )
+                                except ValueError:
+                                    return {
+                                        "status": 400,
+                                        "payload": {"code": "INVALID_SOURCE_COMMAND"},
+                                    }
+                    if target_resource_id is not None and not _reserve_lease_check(
+                        target_resource_id, hold=operation == "probe"
+                    ):
+                        return {"status": 409, "payload": {"code": "SOURCE_BUSY"}}
+                    if external not in owners.apps and request.method == "POST":
+                        if operation != "probe":
+                            return {"status": 409, "payload": {"code": "CAMERA_UNBOUND"}}
+                        try:
+                            owners.bind(external, camera, site=site)
+                        except (ValueError, OSError):
+                            return {
+                                "status": 409,
+                                "payload": {"code": "CAMERA_BINDING_UNAVAILABLE"},
+                            }
+                    unbound_get = request.method == "GET" and external not in owners.apps
+                    target = owners.apps.get(external, observer)
+                    dispatched = await dispatch(target)
+                    dispatched_payload = dispatched.get("payload")
+                    if unbound_get and isinstance(dispatched_payload, dict):
+                        dispatched_payload.update(
+                            applySupported=len(owners.apps)
+                            <= len(owners.profile.enrollment_preview_ports),
+                            configurationResumeSupported=True,
+                        )
+                    return dispatched
+
             try:
                 result = (
                     await _connected_probe(request, guarded_dispatch())
@@ -478,11 +575,6 @@ def build_site_operator_app(
             status = result["status"]
             if not isinstance(value, dict) or type(status) is not int:
                 return _error(503, "SOURCE_UNAVAILABLE")
-            if request.method == "GET" and external not in owners.apps:
-                value.update(
-                    applySupported=len(owners.apps) <= len(owners.profile.enrollment_preview_ports),
-                    configurationResumeSupported=True,
-                )
             return JSONResponse(value, status_code=status, headers={"Cache-Control": "no-store"})
         finally:
             if lease is not None:

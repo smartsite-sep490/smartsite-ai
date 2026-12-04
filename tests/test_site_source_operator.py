@@ -228,18 +228,14 @@ async def test_dynamic_operator_real_child_lease_activation_stop_and_restart(tmp
             )
             assert busy.status_code == 409
             second_command = str(uuid4())
+            # Fail closed before prepare writes PREPARED or commit writes STARTING/generation.json.
             prepared2 = await client.post(
                 f"{base}/second/prepare",
                 headers=second_headers,
                 json={"commandId": second_command, "receiptId": receipts[1], "expectedRevision": 0},
             )
-            assert prepared2.status_code == 200
-            denied2 = await client.post(
-                f"{base}/second/commit",
-                headers=second_headers,
-                json={"commandId": second_command, "generation": generation()},
-            )
-            assert denied2.status_code == 409  # actual second child cannot acquire the OS lease
+            assert prepared2.status_code == 409
+            assert prepared2.json() == {"code": "SOURCE_BUSY"}
             assert owners.drivers["first"].process.returncode is None
             # The gateway only forwards this already-bound source, preserving owner metadata.
             preview = await client.get(

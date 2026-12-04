@@ -1411,6 +1411,7 @@ class OutboxDispatcher:
         self._tracked_cycle_active = False
         self._tracked_cycle_done = asyncio.Event()
         self._tracked_cycle_done.set()
+        self._last_tracked_cycle_worked = True
 
     async def drain_tracked_once(self, *, limit: int) -> int:
         """Send one bounded batch. A failed part leaves the full frame retryable."""
@@ -1464,17 +1465,27 @@ class OutboxDispatcher:
     async def _run_tracked_cycle(self, limit: int) -> None:
         # Capture-side confirmation and periodic delivery share one producer.
         if self._request_tracked_frame_progress and self._tracked_cycle_active:
-            await self._tracked_cycle_done.wait()
-            return
+            while self._tracked_cycle_active:
+                await self._tracked_cycle_done.wait()
+            credential = self._generation_credential
+            if (
+                self._last_tracked_cycle_worked
+                or credential is None
+                or not await self._outbox.has_pending_tracked_frame(credential)
+                or self._tracked_cycle_active
+            ):
+                return
         self._tracked_cycle_active = True
         self._tracked_cycle_done.clear()
+        worked = True
         try:
-            await self._run_tracked_cycle_once(limit)
+            worked = await self._run_tracked_cycle_once(limit)
         finally:
+            self._last_tracked_cycle_worked = worked
             self._tracked_cycle_active = False
             self._tracked_cycle_done.set()
 
-    async def _run_tracked_cycle_once(self, limit: int) -> None:
+    async def _run_tracked_cycle_once(self, limit: int) -> bool:
         credential = self._generation_credential
         if credential is None:
             raise OutboxDeliveryBlocked("Tracked delivery requires the original credential")
@@ -1484,11 +1495,11 @@ class OutboxDispatcher:
             if self._tracked_backoff_until - now > max_delay:
                 self._tracked_backoff_until = now + max_delay
             if now < self._tracked_backoff_until:
-                return
+                return True
             self._tracked_backoff_until = None
         try:
             # Resolve previously stored frames even if a later raw send fails.
-            await self._outbox.reconcile_tracked_frames(
+            resolved = await self._outbox.reconcile_tracked_frames(
                 self._backend,
                 credential,
                 limit=limit,
@@ -1498,14 +1509,17 @@ class OutboxDispatcher:
                 self._request_tracked_frame_progress
                 and await self._outbox.has_pending_tracked_frame(credential, stored_only=True)
             ):
-                return
+                return True
             batches = limit if self._request_tracked_frame_progress else 1
+            drained = 0
             for _ in range(batches):
                 batch_limit = 1 if self._request_tracked_frame_progress else limit
-                if not await self.drain_tracked_once(limit=batch_limit):
+                stored = await self.drain_tracked_once(limit=batch_limit)
+                if not stored:
                     break
+                drained += stored
                 # A ready seal can unblock the next frame without another delivery tick.
-                await self._outbox.reconcile_tracked_frames(
+                resolved += await self._outbox.reconcile_tracked_frames(
                     self._backend,
                     credential,
                     limit=limit,
@@ -1515,7 +1529,8 @@ class OutboxDispatcher:
                     self._request_tracked_frame_progress
                     and await self._outbox.has_pending_tracked_frame(credential, stored_only=True)
                 ):
-                    break
+                    return True
+            return (resolved + drained) > 0
         except httpx.HTTPStatusError as error:
             status = error.response.status_code
             if status == 429:
@@ -1527,12 +1542,13 @@ class OutboxDispatcher:
                     max_seconds=self._retry_max.total_seconds(),
                 )
                 self._tracked_backoff_until = retry_now + delay
-                return
+                return True
             if status not in (408, 429) and not 500 <= status < 600:
                 raise
+            return True
         except (httpx.TransportError, TimeoutError):
             # The next supervised tick retries the original durable bytes.
-            return
+            return True
 
     async def drain_once(self, *, limit: int = 32) -> int:
         if self._tracked_batch_limit is not None:

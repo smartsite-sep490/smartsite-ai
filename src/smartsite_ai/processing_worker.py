@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections import deque
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -294,8 +295,21 @@ class HeadlessCameraProcessingWorker:
                 "Tracked source requires a trusted scope transition"
             )
 
-    async def _detect_ahead_one(self) -> _DetectedFrame | None:
+    async def _detect_ahead_one(
+        self,
+        *,
+        start_delay_seconds: float = 0.0,
+        wake_event: asyncio.Event | None = None,
+    ) -> _DetectedFrame | None:
         """Pure 1-slot detect-ahead: fetch + detect only, never mutate pipeline or preview."""
+        if start_delay_seconds > 0.0:
+            # Delay prefetch start behind long deliveries so captured_at stays fresh,
+            # while waking immediately if confirmation completes sooner than estimated.
+            if wake_event is not None:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(wake_event.wait(), timeout=start_delay_seconds)
+            else:
+                await asyncio.sleep(start_delay_seconds)
         if self._configuration_guard is not None:
             self._configuration_guard()
         try:
@@ -328,20 +342,21 @@ class HeadlessCameraProcessingWorker:
         events_enqueued = 0
         loop = asyncio.get_running_loop()
         detect_ahead_task: asyncio.Task[_DetectedFrame | None] | None = None
+        confirm_done: asyncio.Event | None = None
+        confirm_estimate_seconds: float | None = None
+        prev_frame_enqueued = False
         detect_ahead_eligible = True
         try:
             while True:
-                confirm_elapsed = 0.0
                 if self._confirm_tracked_before_capture and self._tracked_capture is not None:
                     confirm_started = loop.time()
                     await self._wait_tracked_confirmation(self._tracked_capture.credential)
-                    if frames_processed > 0:
-                        confirm_elapsed = loop.time() - confirm_started
-                        last_detect = getattr(self, "_last_frame_detect_seconds", 0.0)
-                        detect_ahead_eligible = (
-                            max(last_detect, confirm_elapsed)
-                            <= self._tracked_detect_ahead_max_age_seconds
-                        )
+                    if confirm_done is not None:
+                        confirm_done.set()
+                        confirm_done = None
+                    if prev_frame_enqueued:
+                        confirm_estimate_seconds = loop.time() - confirm_started
+                        prev_frame_enqueued = False
 
                 prefetched: _DetectedFrame | None = None
                 if detect_ahead_task is not None:
@@ -362,7 +377,6 @@ class HeadlessCameraProcessingWorker:
                         # advertised freshness budget; discard before tracker/preview/outbox
                         # mutation and fall back to a fresh serialized frame.
                         prefetched = None
-                        detect_ahead_eligible = False
 
                 if prefetched is not None:
                     await self._process_frame(
@@ -380,18 +394,32 @@ class HeadlessCameraProcessingWorker:
                     await self._process_frame(frame)
 
                 frames_processed += 1
+                prev_frame_enqueued = bool(self._last_frame_enqueued)
                 if self._last_frame_enqueued:
                     events_enqueued += self._last_frame_event_count
+                    last_detect = getattr(self, "_last_frame_detect_seconds", 0.0)
+                    max_age = self._tracked_detect_ahead_max_age_seconds
+                    detect_ahead_eligible = last_detect <= max_age * 0.85
                     if (
                         self._tracked_detect_ahead
                         and self._tracked_capture is not None
                         and detect_ahead_task is None
                         and detect_ahead_eligible
-                        and getattr(self, "_last_frame_detect_seconds", 0.0)
-                        <= self._tracked_detect_ahead_max_age_seconds
                     ):
+                        start_delay = 0.0
+                        if confirm_estimate_seconds is not None:
+                            lead_seconds = min(
+                                max_age * 0.75,
+                                max(last_detect * 1.25, last_detect + 0.02),
+                            )
+                            start_delay = max(0.0, confirm_estimate_seconds - lead_seconds)
+                        confirm_done = asyncio.Event()
                         detect_ahead_task = asyncio.create_task(
-                            self._detect_ahead_one(), name="detect-ahead-tracked-frame"
+                            self._detect_ahead_one(
+                                start_delay_seconds=start_delay,
+                                wake_event=confirm_done,
+                            ),
+                            name="detect-ahead-tracked-frame",
                         )
         finally:
             if detect_ahead_task is not None:

@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     # Keep disabled by default until Backend deploys the matching /process endpoint.
     tracked_frame_request_progress: bool = False
     tracked_frame_combined_delivery: bool = False
+    tracked_frame_detect_ahead: bool = False
     identity_service_token: SecretStr | None = None
     preview_service_token: SecretStr | None = None
     # Explicit opt-in only. The public InsightFace model pack is restricted to

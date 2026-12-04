@@ -568,6 +568,7 @@ async def _run_manifest_report(
             preview_observers=observers if preview_port is not None else None,
             request_tracked_frame_progress=runtime_settings.tracked_frame_request_progress,
             combined_tracked_frame_delivery=runtime_settings.tracked_frame_combined_delivery,
+            tracked_frame_detect_ahead=runtime_settings.tracked_frame_detect_ahead,
         )
 
     async def close_clients() -> None:

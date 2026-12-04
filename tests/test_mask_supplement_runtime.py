@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -53,9 +53,13 @@ from test_policy_configuration_bundle import packet as v20_packet
 
 from smartsite_ai.config import Settings
 from smartsite_ai.core.region_configuration_store import RegionConfigurationStore
-from smartsite_ai.domain.mask_policy_configuration_bundle import MASK_POLICY_PPE_ITEMS
+from smartsite_ai.domain.mask_policy_configuration_bundle import (
+    MASK_POLICY_PPE_ITEMS,
+    MaskCameraPolicyConfigurationBundle,
+)
 from smartsite_ai.domain.policy_configuration_bundle import CameraPolicyConfigurationBundle
 from smartsite_ai.domain.tracked_observations import (
+    MaskCameraPpeObservation,
     MaskTrackedObservationEvent,
     RegionalSupplementalPpeObservation,
 )
@@ -85,7 +89,7 @@ from smartsite_ai.inference.yolo import DetectorUnavailableError
 from smartsite_ai.ingestion.config import StreamConfig
 from smartsite_ai.integrations.backend_configuration_client import ConfigurationBundleResult
 from smartsite_ai.pipelines.analysis_frame import AnalysisFrame
-from smartsite_ai.pipelines.ppe import PpePipeline
+from smartsite_ai.pipelines.ppe import PPE_ITEMS, PpePipeline
 from smartsite_ai.pipelines.tracked_frame_encoder import encode_complete_tracked_frame
 from smartsite_ai.processing_worker import _DEFAULT_DETECT_AHEAD_MAX_AGE_SECONDS
 from smartsite_ai.runtime.analysis_preview import encode_analysis_frame, encode_overlay_metadata
@@ -1081,3 +1085,521 @@ def test_run_camera_runtime_loads_mask_suppresses_yoloe_mask_and_cleans_up(
             )
         )
     assert {"close:core", "close:nov26", "close:mask", "close:yoloe"} <= set(events_order)
+
+
+def test_ppe_pipeline_for_runtime_rejects_invalid_and_unpaired_mask_when_false() -> None:
+    for bad_mask in ("bogus", ""):
+        with pytest.raises(CameraRuntimeError, match="unsupported mask supplement PPE profile"):
+            _ppe_pipeline_for_runtime(
+                experimental_model_profile=None,
+                supplement_model_profile="nov26-12",
+                supplement_emit_negatives=True,
+                allow_mask=False,
+                mask_supplement_model_profile=bad_mask,  # type: ignore[arg-type]
+            )
+        with pytest.raises(CameraRuntimeError, match="unsupported mask supplement PPE profile"):
+            _ppe_pipeline_for_runtime(
+                experimental_model_profile=None,
+                supplement_model_profile=None,
+                supplement_emit_negatives=False,
+                allow_mask=False,
+                mask_supplement_model_profile=bad_mask,  # type: ignore[arg-type]
+            )
+        with pytest.raises(CameraRuntimeError, match="unsupported mask supplement PPE profile"):
+            _ppe_pipeline_for_runtime(
+                experimental_model_profile=None,
+                supplement_model_profile="nov26-12",
+                supplement_emit_negatives=True,
+                allow_mask=True,
+                mask_supplement_model_profile=bad_mask,  # type: ignore[arg-type]
+            )
+
+    for kwargs in (
+        {
+            "experimental_model_profile": None,
+            "supplement_model_profile": "nov26-12",
+            "supplement_emit_negatives": False,
+            "allow_mask": False,
+            "mask_supplement_model_profile": "unified15-mask-only",
+        },
+        {
+            "experimental_model_profile": None,
+            "supplement_model_profile": None,
+            "supplement_emit_negatives": False,
+            "allow_mask": False,
+            "mask_supplement_model_profile": "unified15-mask-only",
+        },
+        {
+            "experimental_model_profile": "unified-ppe-15",
+            "supplement_model_profile": None,
+            "supplement_emit_negatives": False,
+            "allow_mask": False,
+            "mask_supplement_model_profile": "unified15-mask-only",
+        },
+    ):
+        with pytest.raises(CameraRuntimeError):
+            _ppe_pipeline_for_runtime(**kwargs)  # type: ignore[arg-type]
+
+    # Rolling mixed-host valid pairing: legacy v1.7 camera (allow_mask=False) on a host
+    # configured with nov26-12 + emit_negatives + unified15-mask-only keeps MASK off.
+    rolling_v17_pipe = _ppe_pipeline_for_runtime(
+        experimental_model_profile=None,
+        supplement_model_profile="nov26-12",
+        supplement_emit_negatives=True,
+        allow_mask=False,
+        present_only_object_model_profile="yoloe-present-mhh-3",
+        mask_supplement_model_profile="unified15-mask-only",
+    )
+    assert rolling_v17_pipe.allows_mask is False
+    assert rolling_v17_pipe.supported_items == PPE_ITEMS
+    assert "MASK" not in rolling_v17_pipe.supported_items
+
+
+def _setup_mixed_v17_v18_manifest(tmp_path: Path):
+    core_spec, person_spec = _write_core_and_person_specs(tmp_path)
+    nov26_spec = _write_nov26_spec(tmp_path)
+    mask_spec, _, _ = _write_mask_spec(tmp_path)
+    yoloe_spec, _, _, _, _ = _write_valid_yoloe_spec(tmp_path)
+
+    ev1 = tmp_path / "ev1"
+    ev2 = tmp_path / "ev2"
+    ev1.mkdir()
+    ev2.mkdir()
+    clip1 = tmp_path / "clip1.mp4"
+    clip2 = tmp_path / "clip2.mp4"
+    clip1.write_bytes(b"mp4-v17")
+    clip2.write_bytes(b"mp4-v18")
+
+    v20_body = v20_content()
+    cam1_id = v20_body["cameraId"]
+    cam1_ext = v20_body["cameraExternalId"]
+    cam1_region = v20_body["regions"][0]["regionId"]
+    v20_bundle = CameraPolicyConfigurationBundle.from_wire_bytes(v20_packet(v20_body))
+    v21_bundle = _make_v21_bundle()
+
+    cred2_obj = _credential()
+    cred1_payload = {
+        "schemaVersion": "1.0.0",
+        "cameraId": cam1_id,
+        "workerGenerationId": "22222222-2222-4222-8222-222222222221",
+        "streamSessionId": "33333333-3333-4333-8333-333333333331",
+        "secret": cred2_obj.secret.get_secret_value(),
+        "expiresAt": cred2_obj.expires_at,
+    }
+    cred2_payload = {
+        "schemaVersion": "1.0.0",
+        "cameraId": cred2_obj.camera_id,
+        "workerGenerationId": cred2_obj.worker_generation_id,
+        "streamSessionId": cred2_obj.stream_session_id,
+        "secret": cred2_obj.secret.get_secret_value(),
+        "expiresAt": cred2_obj.expires_at,
+    }
+    cred1_file = tmp_path / "cred1.json"
+    cred2_file = tmp_path / "cred2.json"
+    cred1_file.write_text(json.dumps(cred1_payload), encoding="utf-8")
+    cred2_file.write_text(json.dumps(cred2_payload), encoding="utf-8")
+
+    manifest_doc = {
+        "schemaVersion": "1",
+        "modelSpec": str(core_spec),
+        "personModelSpec": str(person_spec),
+        "supplementModelSpec": str(nov26_spec),
+        "supplementModelProfile": "nov26-12",
+        "supplementEmitNegatives": True,
+        "maskSupplementModelSpec": str(mask_spec),
+        "maskSupplementModelProfile": "unified15-mask-only",
+        "presentOnlyObjectModelSpec": str(yoloe_spec),
+        "presentOnlyObjectModelProfile": "yoloe-present-mhh-3",
+        "observationSchemaVersion": "1.1.0",
+        "cameras": [
+            {
+                "streamId": "cam-legacy-v17",
+                "cameraId": cam1_id,
+                "cameraExternalId": cam1_ext,
+                "ppeRegionId": cam1_region,
+                "source": {"kind": "path", "path": str(clip1)},
+                "live": True,
+                "outbox": str(tmp_path / "outbox-v17.sqlite3"),
+                "generationCredentialFile": str(cred1_file),
+                "evidenceDir": str(ev1),
+                "trackedV17": {
+                    "siteId": SITE_ID,
+                    "profileSha256": PROFILE_SHA,
+                    "pendingSeconds": 60.0,
+                    "predecessorWaitSeconds": 10.0,
+                    "maxPending": 16,
+                    "maxBytes": 1_000_000,
+                    "wireVersion": "1.7.0",
+                },
+            },
+            {
+                "streamId": "cam-mask-stream",
+                "cameraId": CAMERA_ID,
+                "cameraExternalId": CAMERA_EXT,
+                "ppeRegionId": REGION_ONE,
+                "source": {"kind": "path", "path": str(clip2)},
+                "live": True,
+                "outbox": str(tmp_path / "outbox-v18.sqlite3"),
+                "generationCredentialFile": str(cred2_file),
+                "evidenceDir": str(ev2),
+                "trackedV17": {
+                    "siteId": SITE_ID,
+                    "profileSha256": PROFILE_SHA,
+                    "pendingSeconds": 60.0,
+                    "predecessorWaitSeconds": 10.0,
+                    "maxPending": 16,
+                    "maxBytes": 1_000_000,
+                    "wireVersion": "1.8.0",
+                },
+            },
+        ],
+    }
+    parsed = parse_manifest(manifest_doc)
+    bound = bind_manifest(parsed, {})
+    return bound, v20_bundle, v21_bundle, cam1_id, cam1_ext
+
+
+@pytest.mark.anyio
+async def test_same_manifest_mixed_v17_v20_and_v18_v21_cameras_route_and_isolate_per_camera(
+    tmp_path: Path,
+) -> None:
+    bound, v20_bundle, v21_bundle, cam1_id, cam1_ext = _setup_mixed_v17_v18_manifest(tmp_path)
+    calls: list[tuple[str, str, str]] = []
+
+    class _FakeBundleClient:
+        def __init__(self, kind: str, bundle: Any) -> None:
+            self._kind = kind
+            self._bundle = bundle
+
+        async def fetch_bundle(
+            self, camera_id: UUID | str, *, expected_camera_external_id: str, **_kwargs: Any
+        ) -> ConfigurationBundleResult:
+            calls.append((self._kind, str(camera_id), expected_camera_external_id))
+            return ConfigurationBundleResult(
+                bundle=self._bundle, etag=f'"sha256:{self._bundle.bundle_sha256}"'
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    failure, plans = await preflight_manifest(
+        bound,
+        configuration_client_factory=lambda: _FakeBundleClient("v1", v20_bundle),  # type: ignore[arg-type]
+        policy_v2_client_factory=lambda: _FakeBundleClient("v2", v20_bundle),  # type: ignore[arg-type]
+        policy_v21_client_factory=lambda: _FakeBundleClient("v21", v21_bundle),  # type: ignore[arg-type]
+        check_only=True,
+    )
+    assert failure is None
+    assert len(plans) == 2
+    assert calls == [
+        ("v2", cam1_id, cam1_ext),
+        ("v21", CAMERA_ID, CAMERA_EXT),
+    ]
+
+    bundle1 = await plans[0].store.get_bundle(cam1_ext)
+    bundle2 = await plans[1].store.get_bundle(CAMERA_EXT)
+    assert isinstance(bundle1, CameraPolicyConfigurationBundle)
+    assert bundle1.schema_version == "2.0.0"
+    assert isinstance(bundle2, MaskCameraPolicyConfigurationBundle)
+    assert bundle2.schema_version == "2.1.0"
+
+    sessions = assemble_sessions(
+        plans,
+        FakeDetector(()),  # type: ignore[arg-type]
+        backend_client_factory=lambda: None,  # type: ignore[arg-type]
+        source_factory=lambda _cfg: SimpleNamespace(config=_cfg),
+        evidence_max_bytes=1_048_576,
+        delivery_interval_seconds=0.1,
+        supplement_model_profile="nov26-12",
+        supplement_emit_negatives=True,
+        mask_supplement_model_profile="unified15-mask-only",
+        present_only_object_model_profile="yoloe-present-mhh-3",
+        observation_schema_version="1.1.0",
+        request_tracked_frame_progress=True,
+        tracked_frame_detect_ahead=True,
+    )
+    assert len(sessions) == 2
+
+    worker_v17, worker_v18 = sessions[0].worker, sessions[1].worker
+    assert worker_v17._pipeline.tracked_wire_version == "1.7.0"
+    assert worker_v17._pipeline.allows_mask is False
+    assert worker_v17._pipeline._ppe.supported_items == PPE_ITEMS
+    assert worker_v17._new_temporal_gate()._items == PPE_ITEMS
+    assert (
+        worker_v17._tracked_detect_ahead_max_age_seconds
+        == _DEFAULT_DETECT_AHEAD_MAX_AGE_SECONDS
+        == 0.25
+    )
+
+    assert worker_v18._pipeline.tracked_wire_version == "1.8.0"
+    assert worker_v18._pipeline.allows_mask is True
+    assert worker_v18._pipeline._ppe.supported_items == MASK_POLICY_PPE_ITEMS
+    assert worker_v18._new_temporal_gate()._items == MASK_POLICY_PPE_ITEMS
+    assert (
+        worker_v18._tracked_detect_ahead_max_age_seconds
+        == _DEFAULT_DETECT_AHEAD_MAX_AGE_SECONDS
+        == 0.25
+    )
+
+    # Cross-version mismatch on either camera in the same mixed manifest fails closed.
+    bad_v2_on_v21, _ = await preflight_manifest(
+        bound,
+        configuration_client_factory=lambda: _FakeBundleClient("v1", v20_bundle),  # type: ignore[arg-type]
+        policy_v2_client_factory=lambda: _FakeBundleClient("v2", v21_bundle),  # type: ignore[arg-type]
+        policy_v21_client_factory=lambda: _FakeBundleClient("v21", v21_bundle),  # type: ignore[arg-type]
+        check_only=True,
+    )
+    assert bad_v2_on_v21 is not None
+
+    bad_v21_on_v20, _ = await preflight_manifest(
+        bound,
+        configuration_client_factory=lambda: _FakeBundleClient("v1", v20_bundle),  # type: ignore[arg-type]
+        policy_v2_client_factory=lambda: _FakeBundleClient("v2", v20_bundle),  # type: ignore[arg-type]
+        policy_v21_client_factory=lambda: _FakeBundleClient("v21", v20_bundle),  # type: ignore[arg-type]
+        check_only=True,
+    )
+    assert bad_v21_on_v20 is not None
+
+
+@pytest.mark.anyio
+async def test_supplemental_mask_temporal_gate_confirms_clears_and_preserves_unknown(
+    tmp_path: Path,
+) -> None:
+    bound, v20_bundle, v21_bundle, _cam1_id, _cam1_ext = _setup_mixed_v17_v18_manifest(tmp_path)
+
+    class _Client:
+        def __init__(self, bundle: Any) -> None:
+            self._bundle = bundle
+
+        async def fetch_bundle(self, *_args: Any, **_kwargs: Any) -> ConfigurationBundleResult:
+            return ConfigurationBundleResult(
+                bundle=self._bundle, etag=f'"sha256:{self._bundle.bundle_sha256}"'
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    failure, plans = await preflight_manifest(
+        bound,
+        configuration_client_factory=lambda: _Client(v20_bundle),  # type: ignore[arg-type]
+        policy_v2_client_factory=lambda: _Client(v20_bundle),  # type: ignore[arg-type]
+        policy_v21_client_factory=lambda: _Client(v21_bundle),  # type: ignore[arg-type]
+        check_only=True,
+    )
+    assert failure is None
+    sessions = assemble_sessions(
+        plans,
+        FakeDetector(()),  # type: ignore[arg-type]
+        backend_client_factory=lambda: None,  # type: ignore[arg-type]
+        source_factory=lambda _cfg: SimpleNamespace(config=_cfg),
+        evidence_max_bytes=1_048_576,
+        delivery_interval_seconds=0.1,
+        supplement_model_profile="nov26-12",
+        supplement_emit_negatives=True,
+        mask_supplement_model_profile="unified15-mask-only",
+        present_only_object_model_profile="yoloe-present-mhh-3",
+        observation_schema_version="1.1.0",
+        request_tracked_frame_progress=True,
+        tracked_frame_detect_ahead=True,
+    )
+    worker_v17, worker_v18 = sessions[0].worker, sessions[1].worker
+    assert worker_v18._pipeline._ppe.regional_presence_enabled is False
+
+    gate = worker_v18._new_temporal_gate()
+    gate_v17 = worker_v17._new_temporal_gate()
+    confirm_n = gate._confirmation_frames
+    clear_n = gate._clear_frames
+    cooldown = gate._cooldown
+    step = min(timedelta(milliseconds=200), gate._track_expiry / 2)
+    assert confirm_n >= 1
+    assert clear_n >= 1
+
+    # Person 1 is inside REGION_ONE (region-scoped); Person 2 is outside regions (camera-scoped).
+    in_region_box = {"x1": 0.2, "y1": 0.2, "x2": 0.45, "y2": 0.8}
+    outside_box = {"x1": 0.7, "y1": 0.2, "x2": 0.9, "y2": 0.8}
+    people = (
+        NormalizedDetection(
+            class_id=0, class_name="person", confidence=0.96, bounding_box=in_region_box
+        ),
+        NormalizedDetection(
+            class_id=0, class_name="person", confidence=0.95, bounding_box=outside_box
+        ),
+    )
+    core_dets = (
+        NormalizedDetection(
+            class_id=1,
+            class_name="Hardhat",
+            confidence=0.9,
+            bounding_box={"x1": 0.25, "y1": 0.2, "x2": 0.4, "y2": 0.35},
+        ),
+    )
+
+    t = datetime(2026, 12, 4, 13, 0, 0, tzinfo=UTC)
+    seq = 0
+
+    async def step_frame(raw_u15: tuple[NormalizedDetection, ...]):
+        nonlocal t, seq
+        seq += 1
+        t += step
+        source_frame = _frame(seq, t)
+        composed = await PersonAnchoredPpeDetector(
+            ppe=SupplementalPpeDetector(
+                core=FakeDetector(core_dets),
+                supplement=CompositeSupplementalDetector(
+                    (
+                        Nov26SupplementDetector(FakeDetector(()), emit_negatives=True),
+                        Unified15MaskOnlySupplementDetector(FakeDetector(raw_u15, sha="c" * 64)),
+                        PresentOnlyObjectSupplementDetector(
+                            FakeDetector((), sha="e" * 64),
+                            prompt_class_map=_PROMPTS_3,
+                            prompt_embedding_sha256="f" * 64,
+                            include_mask=False,
+                        ),
+                    )
+                ),
+            ),
+            persons=FakeDetector(people),
+        ).detect(source_frame)
+        obs_frame = worker_v18._pipeline.observe(
+            composed, region_configuration=v21_bundle, event_id=f"evt-temp-{seq}"
+        )
+        assert obs_frame is not None
+        active_ids = tuple(obs.track_id for obs in obs_frame.observations if obs.type == "PERSON")
+        ppe_obs = tuple(obs for obs in obs_frame.observations if obs.type == "PPE")
+        confirmed = gate.update(
+            stream_id=source_frame.stream_id,
+            session_id=source_frame.session_id,
+            observed_at=source_frame.captured_at,
+            active_track_ids=active_ids,
+            observations=ppe_obs,
+            camera_configuration_version=v21_bundle.configuration_version,
+        )
+        return obs_frame, active_ids, ppe_obs, confirmed
+
+    # 1. Absent/unobservable face remains UNKNOWN and unconfirmed.
+    _, active_ids, ppe_absent, confirmed = await step_frame(())
+    assert len(active_ids) == 2
+    assert not any(getattr(obs, "ppe_item", None) == "MASK" for obs in ppe_absent)
+    assert confirmed == ()
+
+    # 2. Contradictory Mask + NO-Mask on same person stays UNKNOWN.
+    _, _, ppe_conflict, confirmed = await step_frame(
+        (
+            _det("Mask", (0.28, 0.24, 0.38, 0.36), conf=0.88),
+            _det("NO-Mask", (0.28, 0.24, 0.38, 0.36), conf=0.89),
+        )
+    )
+    assert not any(getattr(obs, "ppe_item", None) == "MASK" for obs in ppe_conflict)
+    assert confirmed == ()
+
+    # 3. Ambiguous multi-person NO-Mask overlapping both people stays UNKNOWN.
+    ambig_u15 = (_det("NO-Mask", (0.2, 0.24, 0.9, 0.36), conf=0.85),)
+    _, _, ppe_ambig, confirmed = await step_frame(ambig_u15)
+    assert not any(getattr(obs, "ppe_item", None) == "MASK" for obs in ppe_ambig)
+    assert confirmed == ()
+
+    # 4. Fewer than confirm_n MISSING frames followed by UNKNOWN resets pending streak.
+    explicit_missing_u15 = (
+        _det("NO-Mask", (0.28, 0.24, 0.38, 0.36), conf=0.88),
+        _det("NO-Mask", (0.75, 0.24, 0.85, 0.36), conf=0.91),
+    )
+    for _ in range(max(confirm_n - 1, 0)):
+        _, _, ppe_m, confirmed = await step_frame(explicit_missing_u15)
+        assert confirmed == ()
+        assert {type(o) for o in ppe_m if o.ppe_item == "MASK"} == {
+            RegionalSupplementalPpeObservation,
+            MaskCameraPpeObservation,
+        }
+    if confirm_n > 1:
+        _, _, _, confirmed = await step_frame(())
+        assert confirmed == ()
+
+    # 5. confirm_n consecutive explicit NO-Mask frames confirm BOTH region and camera scopes.
+    latest_confirmed = ()
+    last_ppe_missing = ()
+    for idx in range(confirm_n):
+        _, active_ids, last_ppe_missing, latest_confirmed = await step_frame(explicit_missing_u15)
+        if idx < confirm_n - 1:
+            assert latest_confirmed == ()
+    assert {c.ppe_item for c in latest_confirmed} == {"MASK"}
+    assert len(latest_confirmed) == 2
+    by_region = {c.region_id: c for c in latest_confirmed}
+    assert REGION_ONE in by_region
+    assert None in by_region
+    assert by_region[REGION_ONE].geometry_version == 1
+    assert by_region[None].geometry_version == v21_bundle.configuration_version
+    confirmed_at = latest_confirmed[0].confirmed_at
+    cred_id = _frame(1, t).session_id
+    assert {(tid, "MASK") for tid in active_ids} <= set(
+        gate.confirmed_track_items(
+            stream_id="cam-mask-stream",
+            session_id=cred_id,
+            active_track_ids=active_ids,
+        )
+    )
+
+    # 6. Absent/unobservable (UNKNOWN) frame cannot clear an already confirmed episode.
+    _, _, _, confirmed = await step_frame(())
+    assert confirmed == ()
+    assert {(tid, "MASK") for tid in active_ids} <= set(
+        gate.confirmed_track_items(
+            stream_id="cam-mask-stream", session_id=cred_id, active_track_ids=active_ids
+        )
+    )
+
+    # 7. clear_n consecutive explicit Mask (PRESENT) frames clear the confirmed episode.
+    explicit_present_u15 = (
+        _det("Mask", (0.28, 0.24, 0.38, 0.36), conf=0.92),
+        _det("Mask", (0.75, 0.24, 0.85, 0.36), conf=0.93),
+    )
+    for idx in range(clear_n):
+        _, _, ppe_p, _ = await step_frame(explicit_present_u15)
+        assert {o.status for o in ppe_p if o.ppe_item == "MASK"} == {"PRESENT"}
+        currently_confirmed = gate.confirmed_track_items(
+            stream_id="cam-mask-stream", session_id=cred_id, active_track_ids=active_ids
+        )
+        if idx < clear_n - 1:
+            assert {(tid, "MASK") for tid in active_ids} <= set(currently_confirmed)
+        else:
+            assert not any(item == "MASK" for _, item in currently_confirmed)
+
+    # 8. Re-trigger inside cooldown is suppressed; after advancing past cooldown it confirms again.
+    if cooldown > timedelta(0):
+        for _ in range(confirm_n):
+            _, _, _, inside_cd = await step_frame(explicit_missing_u15)
+            assert inside_cd == ()
+        while (t + step) - confirmed_at < cooldown:
+            await step_frame(explicit_present_u15)
+        for _ in range(clear_n):
+            await step_frame(explicit_present_u15)
+        reconfirmed = ()
+        for idx in range(confirm_n):
+            _, _, _, reconfirmed = await step_frame(explicit_missing_u15)
+            if idx < confirm_n - 1:
+                assert reconfirmed == ()
+        assert {c.ppe_item for c in reconfirmed} == {"MASK"}
+        assert len(reconfirmed) == 2
+
+    # 9. v1.7 temporal gate (allow_mask=False) never confirms MASK even if fed MASK observations.
+    v17_t = datetime(2026, 12, 4, 14, 0, 0, tzinfo=UTC)
+    for _ in range(confirm_n):
+        v17_t += step
+        assert (
+            gate_v17.update(
+                stream_id="cam-legacy-v17",
+                session_id=UUID("33333333-3333-4333-8333-333333333331"),
+                observed_at=v17_t,
+                active_track_ids=active_ids,
+                observations=last_ppe_missing,
+                camera_configuration_version=v20_bundle.configuration_version,
+            )
+            == ()
+        )
+    assert (
+        gate_v17.confirmed_track_items(
+            stream_id="cam-legacy-v17",
+            session_id=UUID("33333333-3333-4333-8333-333333333331"),
+            active_track_ids=active_ids,
+        )
+        == frozenset()
+    )

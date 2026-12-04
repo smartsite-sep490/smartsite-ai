@@ -78,6 +78,16 @@ def _ppe_pipeline_for_runtime(
     present_only_object_model_profile: PresentOnlyObjectProfile | None = None,
     mask_supplement_model_profile: MaskSupplementProfile | None = None,
 ) -> PpePipeline:
+    if mask_supplement_model_profile not in (None, "unified15-mask-only"):
+        raise CameraRuntimeError("unsupported mask supplement PPE profile")
+    if mask_supplement_model_profile is not None and (
+        experimental_model_profile is not None
+        or supplement_model_profile != "nov26-12"
+        or not supplement_emit_negatives
+    ):
+        raise CameraRuntimeError(
+            "Mask supplement profile requires supplemental nov26-12 with emit_negatives"
+        )
     if present_only_object_model_profile is not None and (
         experimental_model_profile is not None
         or (allow_mask and mask_supplement_model_profile != "unified15-mask-only")
@@ -101,8 +111,6 @@ def _ppe_pipeline_for_runtime(
             emit_negatives=supplement_emit_negatives,
             allow_mask=allow_mask,
         )
-    if mask_supplement_model_profile is not None:
-        raise CameraRuntimeError("Mask supplement profile requires supplemental nov26-12 profile")
     profile = experimental_ppe_profile(experimental_model_profile)
     return PpePipeline.for_model_profile(profile, allow_mask=allow_mask)
 

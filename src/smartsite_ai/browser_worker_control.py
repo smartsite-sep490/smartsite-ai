@@ -1376,7 +1376,7 @@ class BrowserWorkerHostManager:
 
 
 def parse_realtime_media_query(
-    operation: str, request: Request
+    operation: str, request: Request, *, allow_overlay_v2: bool = False
 ) -> tuple[str, dict[str, str]] | None:
     """Validate realtime media proxy query parameters fail-closed."""
     if operation not in BROWSER_MEDIA_OPERATIONS:
@@ -1384,6 +1384,7 @@ def parse_realtime_media_query(
     camera: str | None = None
     metadata_version: str | None = None
     seen_keys: set[str] = set()
+    allowed_versions = ("1", "2") if allow_overlay_v2 else ("1",)
     for key, value in request.query_params.multi_items():
         if key in seen_keys:
             return None
@@ -1393,9 +1394,9 @@ def parse_realtime_media_query(
                 return None
             camera = value
         elif key == "metadataVersion":
-            if operation != "video-stream" or value != "1":
+            if operation != "video-stream" or value not in allowed_versions:
                 return None
-            metadata_version = "1"
+            metadata_version = value
         else:
             return None
     if camera is None:
@@ -1411,11 +1412,13 @@ async def proxy_browser_media(
     preview_token: SecretStr,
     request: Request,
     operation: str,
+    *,
+    allow_overlay_v2: bool = False,
 ) -> Response | None:
     """Proxy analyzed/raw realtime media to an active owned browser worker port."""
     if operation not in BROWSER_MEDIA_OPERATIONS:
         return _json_error(400, "INVALID_CAMERA_BINDING")
-    parsed = parse_realtime_media_query(operation, request)
+    parsed = parse_realtime_media_query(operation, request, allow_overlay_v2=allow_overlay_v2)
     if parsed is None:
         return _json_error(400, "INVALID_PREVIEW_QUERY")
     external, upstream_params = parsed
@@ -1682,6 +1685,7 @@ def browser_worker_router(
     *,
     preview_token: SecretStr | None = None,
     include_media_route: bool = False,
+    allow_overlay_v2: bool = False,
 ) -> APIRouter:
     token = _require_secret(service_token.get_secret_value()).get_secret_value()
     expected = ("Bearer " + token).encode("ascii")
@@ -1784,7 +1788,13 @@ def browser_worker_router(
                 auth[0].encode("utf-8"), expected_preview
             ):
                 return _json_error(401, "UNAUTHENTICATED")
-            proxied = await proxy_browser_media(manager, checked_preview, request, operation)
+            proxied = await proxy_browser_media(
+                manager,
+                checked_preview,
+                request,
+                operation,
+                allow_overlay_v2=allow_overlay_v2,
+            )
             if proxied is None:
                 return _json_error(404, "SOURCE_SCOPE_NOT_FOUND")
             return proxied

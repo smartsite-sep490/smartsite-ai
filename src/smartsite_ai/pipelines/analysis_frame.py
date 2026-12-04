@@ -21,3 +21,16 @@ class AnalysisFrame:
     occupied_zone_regions: frozenset[tuple[int, str]] = frozenset()
     zone_anchor: Literal["BOTTOM_CENTER", "BOX_CENTER"] = "BOTTOM_CENTER"
     raw_detections: DetectionBatch | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PreliminaryObjectFrame:
+    """Stateless same-frame positive-only object preview input before durable confirmation."""
+
+    frame: FrameEnvelope
+    configuration: CameraRegionConfiguration | CameraBundle
+    ppe_region_id: str
+    raw_detections: DetectionBatch
+    zone_anchor: Literal["BOTTOM_CENTER", "BOX_CENTER"] = "BOTTOM_CENTER"
+    person_min_confidence: float | None = None
+    person_nms_iou_threshold: float | None = 0.5

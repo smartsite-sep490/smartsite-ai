@@ -7,15 +7,19 @@ import math
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID
 
 from smartsite_ai.domain.mask_policy_configuration_bundle import MaskCameraPolicyConfigurationBundle
 from smartsite_ai.domain.policy_configuration_bundle import CameraPolicyConfigurationBundle
+from smartsite_ai.evidence.models import FrameBatchBindingError
+from smartsite_ai.inference.models import NormalizedDetection
 from smartsite_ai.inference.ppe_profiles import UNIFIED_PPE_15_PROFILE
 from smartsite_ai.pipelines._geometry import point_in_polygon, to_observation_bounding_box
-from smartsite_ai.pipelines.analysis_frame import AnalysisFrame
+from smartsite_ai.pipelines.analysis_frame import AnalysisFrame, PreliminaryObjectFrame
 from smartsite_ai.processing_worker import validate_frame_batch_binding
 from smartsite_ai.runtime.jpeg_preview import thumbnail_dimensions
 from smartsite_ai.runtime.supervisor import _finish_cleanup
+from smartsite_ai.tracking.iou_tracker import bounding_box_iou
 
 MAX_OVERLAY_METADATA_BYTES = 32_768
 MAX_OVERLAY_ZONE_POLYGONS = 64
@@ -23,9 +27,77 @@ MAX_OVERLAY_DETECTIONS = 256
 MAX_OVERLAY_MODEL_OBJECTS = 512
 _REQUIRED_CORE_PPE_KEYS = ("HARD_HAT", "SAFETY_VEST")
 _ALLOWED_PPE_ITEMS = frozenset({"HARD_HAT", "SAFETY_VEST", "GLOVES", "BOOTS", "GOGGLES"})
+PRELIMINARY_OBJECT_CLASS_IDS = frozenset({0, 1, 3, 5, 7, 9, 11, 13, 14})
+_MAX_SESSION_FRONTIERS = 16
 
 
-def _validated_model_objects(item: AnalysisFrame) -> dict[str, Any] | None:
+def _validate_optional_unit_interval(value: float | None, name: str) -> float | None:
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not 0.0 < float(value) <= 1.0
+    ):
+        raise ValueError(f"Preliminary {name} must be in (0, 1]")
+    return float(value)
+
+
+def _record_session_frontier(mapping: dict[UUID, Any], session_id: UUID, value: Any) -> None:
+    if session_id not in mapping and len(mapping) >= _MAX_SESSION_FRONTIERS:
+        mapping.pop(next(iter(mapping)))
+    mapping[session_id] = value
+
+
+def _filter_preliminary_detections(
+    candidates: list[tuple[NormalizedDetection, str, dict[str, Any]]],
+    *,
+    person_min_confidence: float | None,
+    person_nms_iou_threshold: float | None,
+) -> list[tuple[NormalizedDetection, str, dict[str, Any]]]:
+    """Reuse configured Person confidence, box validity, and class-0 NMS without track IDs."""
+    valid_candidates = [
+        (idx, det, name, box)
+        for idx, (det, name, box) in enumerate(candidates)
+        if _is_valid_normalized_box(box)
+        and (
+            det.class_id != 0
+            or person_min_confidence is None
+            or float(det.confidence) >= person_min_confidence
+        )
+    ]
+    if person_nms_iou_threshold is None:
+        return [(det, name, box) for _, det, name, box in valid_candidates]
+
+    person_candidates = [item for item in valid_candidates if item[1].class_id == 0]
+    person_candidates.sort(key=lambda item: (-float(item[1].confidence), item[0]))
+    kept_persons: list[NormalizedDetection] = []
+    kept_indexes: set[int] = set()
+    for idx, det, _name, _box in person_candidates:
+        if any(
+            bounding_box_iou(det.bounding_box, kept.bounding_box) >= person_nms_iou_threshold
+            for kept in kept_persons
+        ):
+            continue
+        kept_persons.append(det)
+        kept_indexes.add(idx)
+
+    return [
+        (det, name, box)
+        for idx, det, name, box in valid_candidates
+        if det.class_id != 0 or idx in kept_indexes
+    ]
+
+
+def _validated_model_objects(
+    item: AnalysisFrame | PreliminaryObjectFrame,
+    *,
+    allowed_class_ids: frozenset[int] | None = None,
+    filter_preliminary_persons: bool = False,
+    person_min_confidence: float | None = None,
+    person_nms_iou_threshold: float | None = None,
+) -> dict[str, Any] | None:
     raw = item.raw_detections
     if raw is None:
         return None
@@ -44,6 +116,30 @@ def _validated_model_objects(item: AnalysisFrame) -> dict[str, Any] | None:
         for d, name in zip(raw.detections, object_names, strict=True)
     ):
         raise ValueError("Raw preview class mapping does not match unified-ppe-15")
+    filtered = [
+        (
+            d,
+            name,
+            to_observation_bounding_box(d.bounding_box).model_dump(by_alias=True),
+        )
+        for d, name in zip(raw.detections, object_names, strict=True)
+        if allowed_class_ids is None or d.class_id in allowed_class_ids
+    ]
+    if filter_preliminary_persons:
+        filtered = _filter_preliminary_detections(
+            filtered,
+            person_min_confidence=person_min_confidence,
+            person_nms_iou_threshold=person_nms_iou_threshold,
+        )
+    detections = [
+        {
+            "classId": d.class_id,
+            "className": name,
+            "confidence": d.confidence,
+            "boundingBox": box,
+        }
+        for d, name, box in filtered
+    ]
     return {
         # Legacy immutable v1 preview envelope identifier kept fixed at "yolo11s" for Backend/Web
         # wire compatibility (including composed runtimes that pair legacy-ppe-5 with nov26-12 and
@@ -55,18 +151,30 @@ def _validated_model_objects(item: AnalysisFrame) -> dict[str, Any] | None:
         "scope": "OBJECT_DETECTION_ONLY",
         "artifactId": raw.model_artifact_id,
         "artifactSha256": raw.model_sha256,
-        "detections": [
-            {
-                "classId": d.class_id,
-                "className": name,
-                "confidence": d.confidence,
-                "boundingBox": to_observation_bounding_box(d.bounding_box).model_dump(
-                    by_alias=True
-                ),
-            }
-            for d, name in zip(raw.detections, object_names, strict=True)
-        ],
+        "detections": detections,
     }
+
+
+def _extract_zone_polygons(configuration: Any, ppe_region_id: str) -> list[dict[str, Any]]:
+    zone_polygons: list[dict[str, Any]] = []
+    seen_regions: set[str] = set()
+    for region in configuration.regions if configuration is not None else ():
+        if region.region_id.casefold() == ppe_region_id.casefold():
+            continue
+        region_key = region.region_id.casefold()
+        if region_key in seen_regions:
+            raise ValueError("Duplicate case-insensitive zone polygon regionId")
+        seen_regions.add(region_key)
+        zone_polygons.append(
+            {
+                "regionId": region.region_id,
+                "geometryVersion": region.geometry_version,
+                "coordinates": [list(point) for point in region.polygon.coordinates],
+            }
+        )
+    if len(zone_polygons) > MAX_OVERLAY_ZONE_POLYGONS:
+        raise ValueError("Overlay metadata exceeds zone polygon limit")
+    return zone_polygons
 
 
 def _apply_policy_bundle_detections(
@@ -264,24 +372,7 @@ def encode_overlay_metadata(item: AnalysisFrame) -> dict[str, Any]:
             ui["detections"], item.configuration, ensure_core_ppe_keys=True
         )
 
-    zone_polygons: list[dict[str, Any]] = []
-    seen_regions: set[str] = set()
-    for region in item.configuration.regions if item.configuration is not None else ():
-        if region.region_id.casefold() == item.ppe_region_id.casefold():
-            continue
-        region_key = region.region_id.casefold()
-        if region_key in seen_regions:
-            raise ValueError("Duplicate case-insensitive zone polygon regionId")
-        seen_regions.add(region_key)
-        zone_polygons.append(
-            {
-                "regionId": region.region_id,
-                "geometryVersion": region.geometry_version,
-                "coordinates": [list(point) for point in region.polygon.coordinates],
-            }
-        )
-    if len(zone_polygons) > MAX_OVERLAY_ZONE_POLYGONS:
-        raise ValueError("Overlay metadata exceeds zone polygon limit")
+    zone_polygons = _extract_zone_polygons(item.configuration, item.ppe_region_id)
 
     detections: list[dict[str, Any]] = []
     seen_tracks: set[int] = set()
@@ -370,6 +461,71 @@ def encode_overlay_metadata(item: AnalysisFrame) -> dict[str, Any]:
     return payload
 
 
+def encode_overlay_metadata_v2_tracked(item: AnalysisFrame) -> dict[str, Any]:
+    """Encode an explicit opt-in overlay-metadata v2 packet for tracked analysis."""
+    payload = encode_overlay_metadata(item)
+    payload["overlayVersion"] = 2
+    payload["overlayStage"] = "TRACKED_ANALYSIS"
+    encoded_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if len(encoded_bytes) > MAX_OVERLAY_METADATA_BYTES and "modelObjects" in payload:
+        payload.pop("modelObjects", None)
+        encoded_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode(
+            "utf-8"
+        )
+    if len(encoded_bytes) > MAX_OVERLAY_METADATA_BYTES:
+        raise ValueError("Overlay metadata exceeds 32768 byte limit")
+    return payload
+
+
+def encode_overlay_metadata_v2_preliminary(item: PreliminaryObjectFrame) -> dict[str, Any]:
+    """Encode an opt-in v2 preliminary positive-only object packet with zero verdicts."""
+    if item.zone_anchor not in ("BOTTOM_CENTER", "BOX_CENTER"):
+        raise ValueError("Invalid Zone preview anchor")
+    if item.raw_detections is None:
+        raise ValueError("Preliminary preview requires raw detections")
+    person_min_conf = _validate_optional_unit_interval(
+        item.person_min_confidence, "person_min_confidence"
+    )
+    person_nms_iou = _validate_optional_unit_interval(
+        item.person_nms_iou_threshold, "person_nms_iou_threshold"
+    )
+    model_objects = _validated_model_objects(
+        item,
+        allowed_class_ids=PRELIMINARY_OBJECT_CLASS_IDS,
+        filter_preliminary_persons=True,
+        person_min_confidence=person_min_conf,
+        person_nms_iou_threshold=person_nms_iou,
+    )
+    if model_objects is None:
+        raise ValueError("Preliminary preview requires raw detections")
+    if len(model_objects["detections"]) > MAX_OVERLAY_MODEL_OBJECTS:
+        model_objects = {
+            **model_objects,
+            "detections": model_objects["detections"][:MAX_OVERLAY_MODEL_OBJECTS],
+        }
+    out_width, out_height = thumbnail_dimensions(item.frame.width, item.frame.height, 1280)
+    zone_polygons = _extract_zone_polygons(item.configuration, item.ppe_region_id)
+    payload: dict[str, Any] = {
+        "type": "overlay-metadata",
+        "overlayVersion": 2,
+        "overlayStage": "PRELIMINARY_OBJECT_PREVIEW",
+        "sourceKind": "LIVE",
+        "cameraExternalId": item.frame.camera_external_id,
+        "sessionId": str(item.frame.session_id),
+        "sequenceNumber": str(item.frame.sequence_number),
+        "capturedAt": item.frame.captured_at_iso,
+        "width": out_width,
+        "height": out_height,
+        "zoneAnchor": item.zone_anchor,
+        "zonePolygons": zone_polygons,
+        "modelObjects": model_objects,
+    }
+    encoded_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if len(encoded_bytes) > MAX_OVERLAY_METADATA_BYTES:
+        raise ValueError("Overlay metadata exceeds 32768 byte limit")
+    return payload
+
+
 class AnalysisPreviewObserver:
     """One pending analysis packet and one drained encoder, never an unbounded backlog."""
 
@@ -377,24 +533,107 @@ class AnalysisPreviewObserver:
         self,
         camera_external_id: str,
         *,
-        current: Callable[[AnalysisFrame], Awaitable[bool]],
+        current: Callable[[AnalysisFrame | PreliminaryObjectFrame], Awaitable[bool]],
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         encoder: Callable[[AnalysisFrame], dict[str, Any]] = encode_analysis_frame,
         metadata_encoder: Callable[[AnalysisFrame], dict[str, Any]] = encode_overlay_metadata,
+        metadata_v2_tracked_encoder: Callable[[AnalysisFrame], dict[str, Any]] = (
+            encode_overlay_metadata_v2_tracked
+        ),
+        metadata_v2_preliminary_encoder: Callable[[PreliminaryObjectFrame], dict[str, Any]] = (
+            encode_overlay_metadata_v2_preliminary
+        ),
     ) -> None:
         self.camera_external_id = camera_external_id
         self._current, self._clock, self._encoder = current, clock, encoder
         self._metadata_encoder = metadata_encoder
+        self._metadata_v2_tracked_encoder = metadata_v2_tracked_encoder
+        self._metadata_v2_preliminary_encoder = metadata_v2_preliminary_encoder
         self._pending: AnalysisFrame | None = None
         self._latest: tuple[AnalysisFrame, dict[str, Any]] | None = None
         self._pending_metadata: AnalysisFrame | None = None
         self._latest_metadata: tuple[AnalysisFrame, dict[str, Any]] | None = None
+        self._pending_preliminary: PreliminaryObjectFrame | None = None
+        self._latest_tracked_metadata_v2: tuple[AnalysisFrame, dict[str, Any]] | None = None
+        self._latest_preliminary_metadata: tuple[PreliminaryObjectFrame, dict[str, Any]] | None = (
+            None
+        )
+        self._latest_tracked_seq_by_session: dict[UUID, int] = {}
+        self._latest_tracked_captured_at_by_session: dict[UUID, datetime] = {}
+        self._latest_prelim_seq_by_session: dict[UUID, int] = {}
+        self._latest_prelim_captured_at_by_session: dict[UUID, datetime] = {}
         self._subscribers: set[asyncio.Event] = set()
         self._ready = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._stopping = False
         self.state = "IDLE"
         self.reason: str | None = None
+
+    def invalidate_tracked_stage(self) -> None:
+        """Clear pending/cached TRACKED_ANALYSIS metadata slots without touching frontiers."""
+        self._pending_metadata = None
+        self._latest_metadata = None
+        self._latest_tracked_metadata_v2 = None
+
+    def invalidate_preliminary_stage(self) -> None:
+        """Clear pending/cached PRELIMINARY_OBJECT_PREVIEW metadata slots."""
+        self._pending_preliminary = None
+        self._latest_preliminary_metadata = None
+
+    def reset_stage_slots(self, *, keep_session_id: UUID | None = None) -> None:
+        """Clear both v2 stage slots, caches, and frontiers on session or revision reset."""
+        if keep_session_id is None:
+            self.invalidate_tracked_stage()
+            self.invalidate_preliminary_stage()
+            self._latest_tracked_seq_by_session.clear()
+            self._latest_tracked_captured_at_by_session.clear()
+            self._latest_prelim_seq_by_session.clear()
+            self._latest_prelim_captured_at_by_session.clear()
+            self._notify()
+            return
+        if (
+            self._pending_metadata is not None
+            and self._pending_metadata.frame.session_id != keep_session_id
+        ):
+            self._pending_metadata = None
+        if (
+            self._latest_metadata is not None
+            and self._latest_metadata[0].frame.session_id != keep_session_id
+        ):
+            self._latest_metadata = None
+        if (
+            self._latest_tracked_metadata_v2 is not None
+            and self._latest_tracked_metadata_v2[0].frame.session_id != keep_session_id
+        ):
+            self._latest_tracked_metadata_v2 = None
+        if (
+            self._pending_preliminary is not None
+            and self._pending_preliminary.frame.session_id != keep_session_id
+        ):
+            self._pending_preliminary = None
+        if (
+            self._latest_preliminary_metadata is not None
+            and self._latest_preliminary_metadata[0].frame.session_id != keep_session_id
+        ):
+            self._latest_preliminary_metadata = None
+        for mapping in (
+            self._latest_tracked_seq_by_session,
+            self._latest_tracked_captured_at_by_session,
+            self._latest_prelim_seq_by_session,
+            self._latest_prelim_captured_at_by_session,
+        ):
+            for stale_sid in [k for k in mapping if k != keep_session_id]:
+                del mapping[stale_sid]
+        self._notify()
+
+    def _clear_slots_and_frontiers(self) -> None:
+        self._latest = self._pending = None
+        self.invalidate_tracked_stage()
+        self.invalidate_preliminary_stage()
+        self._latest_tracked_seq_by_session.clear()
+        self._latest_tracked_captured_at_by_session.clear()
+        self._latest_prelim_seq_by_session.clear()
+        self._latest_prelim_captured_at_by_session.clear()
 
     def subscribe(self, event: asyncio.Event) -> None:
         self._subscribers.add(event)
@@ -406,9 +645,34 @@ class AnalysisPreviewObserver:
         for event in tuple(self._subscribers):
             event.set()
 
-    def _fresh(self, item: AnalysisFrame) -> bool:
+    def _fresh(self, item: AnalysisFrame | PreliminaryObjectFrame) -> bool:
         age = (self._clock() - item.frame.captured_at).total_seconds()
         return item.frame.camera_external_id == self.camera_external_id and -1 <= age < 2
+
+    def latest_known_sequence(self, session_id: UUID) -> int | None:
+        """Highest sequence offered to this observer for a session across tracked/preliminary."""
+        candidates: list[int] = []
+        tracked = self._latest_tracked_seq_by_session.get(session_id)
+        if tracked is not None:
+            candidates.append(tracked)
+        prelim_seen = self._latest_prelim_seq_by_session.get(session_id)
+        if prelim_seen is not None:
+            candidates.append(prelim_seen)
+        prelim = self._pending_preliminary
+        if prelim is not None and prelim.frame.session_id == session_id:
+            candidates.append(prelim.frame.sequence_number)
+        return max(candidates) if candidates else None
+
+    def pending_preliminary_identity(self) -> tuple[str, int] | None:
+        """Return (session_id, sequence_number) of the currently fresh pending preliminary slot."""
+        if self.state != "RUNNING" or self._pending_preliminary is None:
+            return None
+        if not self._fresh(self._pending_preliminary):
+            return None
+        return (
+            str(self._pending_preliminary.frame.session_id),
+            self._pending_preliminary.frame.sequence_number,
+        )
 
     def offer(self, item: AnalysisFrame) -> None:
         if self.state != "RUNNING" or not self._fresh(item):
@@ -421,14 +685,92 @@ class AnalysisPreviewObserver:
             or event.frame_dimensions.width != item.frame.width
             or event.frame_dimensions.height != item.frame.height
         ):
-            self._latest = self._pending = None
-            self._latest_metadata = self._pending_metadata = None
+            self._clear_slots_and_frontiers()
             self.reason = "analysis_frame_binding_invalid"
             self._notify()
             return
+        sid = item.frame.session_id
+        prev_seq = self._latest_tracked_seq_by_session.get(sid)
+        if prev_seq is None or item.frame.sequence_number > prev_seq:
+            _record_session_frontier(
+                self._latest_tracked_seq_by_session, sid, item.frame.sequence_number
+            )
+        prev_cap = self._latest_tracked_captured_at_by_session.get(sid)
+        if prev_cap is None or item.frame.captured_at > prev_cap:
+            _record_session_frontier(
+                self._latest_tracked_captured_at_by_session, sid, item.frame.captured_at
+            )
+        prelim = self._pending_preliminary
+        if prelim is not None:
+            if prelim.frame.session_id != sid:
+                self._latest_prelim_seq_by_session.pop(prelim.frame.session_id, None)
+                self._latest_prelim_captured_at_by_session.pop(prelim.frame.session_id, None)
+                self.invalidate_preliminary_stage()
+            elif (
+                prelim.configuration is not item.configuration
+                or prelim.frame.sequence_number <= item.frame.sequence_number
+            ):
+                self.invalidate_preliminary_stage()
+        if self._latest_preliminary_metadata is not None:
+            cached_prelim = self._latest_preliminary_metadata[0]
+            if (
+                cached_prelim.frame.session_id != sid
+                or cached_prelim.configuration is not item.configuration
+                or cached_prelim.frame.sequence_number <= item.frame.sequence_number
+            ):
+                self._latest_preliminary_metadata = None
         self._pending = item
         self._pending_metadata = item
+        self._latest_metadata = None
+        self._latest_tracked_metadata_v2 = None
         self._ready.set()
+        self._notify()
+
+    def offer_preliminary(self, item: PreliminaryObjectFrame) -> None:
+        """Store at most one preliminary object preview if strictly advancing its frontier."""
+        if self.state != "RUNNING" or not self._fresh(item):
+            return
+        sid = item.frame.session_id
+        tracked = self._pending_metadata
+        if tracked is not None and (
+            tracked.frame.session_id != sid or tracked.configuration is not item.configuration
+        ):
+            if tracked.frame.session_id != sid:
+                self._latest_tracked_seq_by_session.pop(tracked.frame.session_id, None)
+                self._latest_tracked_captured_at_by_session.pop(tracked.frame.session_id, None)
+            self.invalidate_tracked_stage()
+        else:
+            if self._latest_tracked_metadata_v2 is not None:
+                cached_tracked = self._latest_tracked_metadata_v2[0]
+                if (
+                    cached_tracked.frame.session_id != sid
+                    or cached_tracked.configuration is not item.configuration
+                ):
+                    self._latest_tracked_metadata_v2 = None
+            if self._latest_metadata is not None:
+                cached_v1 = self._latest_metadata[0]
+                if (
+                    cached_v1.frame.session_id != sid
+                    or cached_v1.configuration is not item.configuration
+                ):
+                    self._latest_metadata = None
+        tracked_seq = self._latest_tracked_seq_by_session.get(sid, -1)
+        if item.frame.sequence_number <= tracked_seq:
+            return
+        prev_prelim_seq = self._latest_prelim_seq_by_session.get(sid)
+        if prev_prelim_seq is not None and item.frame.sequence_number <= prev_prelim_seq:
+            return
+        prev_prelim_cap = self._latest_prelim_captured_at_by_session.get(sid)
+        if prev_prelim_cap is not None and item.frame.captured_at < prev_prelim_cap:
+            return
+        self._pending_preliminary = item
+        self._latest_preliminary_metadata = None
+        _record_session_frontier(
+            self._latest_prelim_seq_by_session, sid, item.frame.sequence_number
+        )
+        _record_session_frontier(
+            self._latest_prelim_captured_at_by_session, sid, item.frame.captured_at
+        )
         self._notify()
 
     async def latest(self) -> dict[str, Any] | None:
@@ -490,6 +832,191 @@ class AnalysisPreviewObserver:
             self._latest_metadata = candidate, copy.deepcopy(payload)
         return payload
 
+    def _eligible_v2(
+        self,
+        candidate: AnalysisFrame | PreliminaryObjectFrame | None,
+        *,
+        expected_session_id: str | None,
+        after_sequence: int | None,
+        max_sequence: int | None,
+        min_captured_at: datetime | None = None,
+    ) -> bool:
+        if candidate is None or not self._fresh(candidate):
+            return False
+        if (
+            expected_session_id is not None
+            and str(candidate.frame.session_id) != expected_session_id
+        ):
+            return False
+        if after_sequence is not None and candidate.frame.sequence_number <= after_sequence:
+            return False
+        if max_sequence is not None and candidate.frame.sequence_number > max_sequence:
+            return False
+        return min_captured_at is None or candidate.frame.captured_at >= min_captured_at
+
+    def _invalidate_tracked_if_candidate(self, candidate: AnalysisFrame) -> None:
+        if self._pending_metadata is candidate:
+            self._pending_metadata = None
+        if self._latest_metadata is not None and self._latest_metadata[0] is candidate:
+            self._latest_metadata = None
+        if (
+            self._latest_tracked_metadata_v2 is not None
+            and self._latest_tracked_metadata_v2[0] is candidate
+        ):
+            self._latest_tracked_metadata_v2 = None
+
+    def _invalidate_preliminary_if_candidate(self, candidate: PreliminaryObjectFrame) -> None:
+        if self._pending_preliminary is candidate:
+            self._pending_preliminary = None
+        if (
+            self._latest_preliminary_metadata is not None
+            and self._latest_preliminary_metadata[0] is candidate
+        ):
+            self._latest_preliminary_metadata = None
+
+    async def latest_tracked_metadata_v2(
+        self,
+        *,
+        expected_session_id: str | None = None,
+        after_sequence: int | None = None,
+        max_sequence: int | None = None,
+        min_captured_at: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Return latest valid TRACKED_ANALYSIS v2 metadata along its independent stage frontier."""
+        if self.state != "RUNNING":
+            return None
+        candidate = self._pending_metadata
+        if candidate is None:
+            return None
+        if not self._fresh(candidate):
+            self._invalidate_tracked_if_candidate(candidate)
+            return None
+        if not self._eligible_v2(
+            candidate,
+            expected_session_id=expected_session_id,
+            after_sequence=after_sequence,
+            max_sequence=max_sequence,
+            min_captured_at=min_captured_at,
+        ):
+            return None
+        if (
+            not await self._current(candidate)
+            or not self._fresh(candidate)
+            or self.state != "RUNNING"
+        ):
+            self._invalidate_tracked_if_candidate(candidate)
+            return None
+        if (
+            self._latest_tracked_metadata_v2 is not None
+            and self._latest_tracked_metadata_v2[0] is candidate
+        ):
+            return copy.deepcopy(self._latest_tracked_metadata_v2[1])
+        try:
+            payload = self._metadata_v2_tracked_encoder(candidate)
+        except (ValueError, FrameBatchBindingError):
+            self._invalidate_tracked_if_candidate(candidate)
+            return None
+        if (
+            self.state != "RUNNING"
+            or not self._fresh(candidate)
+            or not await self._current(candidate)
+        ):
+            self._invalidate_tracked_if_candidate(candidate)
+            return None
+        if self._pending_metadata is candidate:
+            self._latest_tracked_metadata_v2 = candidate, copy.deepcopy(payload)
+        return payload
+
+    async def latest_preliminary_metadata_v2(
+        self,
+        *,
+        expected_session_id: str | None = None,
+        after_sequence: int | None = None,
+        max_sequence: int | None = None,
+        min_captured_at: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Return latest valid PRELIMINARY_OBJECT_PREVIEW v2 metadata without tracked verdicts."""
+        if self.state != "RUNNING":
+            return None
+        candidate = self._pending_preliminary
+        if candidate is None:
+            return None
+        if not self._fresh(candidate):
+            self._invalidate_preliminary_if_candidate(candidate)
+            return None
+        if not self._eligible_v2(
+            candidate,
+            expected_session_id=expected_session_id,
+            after_sequence=after_sequence,
+            max_sequence=max_sequence,
+            min_captured_at=min_captured_at,
+        ):
+            return None
+        if (
+            not await self._current(candidate)
+            or not self._fresh(candidate)
+            or self.state != "RUNNING"
+        ):
+            self._invalidate_preliminary_if_candidate(candidate)
+            return None
+        if (
+            self._latest_preliminary_metadata is not None
+            and self._latest_preliminary_metadata[0] is candidate
+        ):
+            return copy.deepcopy(self._latest_preliminary_metadata[1])
+        try:
+            payload = self._metadata_v2_preliminary_encoder(candidate)
+        except (ValueError, FrameBatchBindingError):
+            self._invalidate_preliminary_if_candidate(candidate)
+            return None
+        if (
+            self.state != "RUNNING"
+            or not self._fresh(candidate)
+            or not await self._current(candidate)
+        ):
+            self._invalidate_preliminary_if_candidate(candidate)
+            return None
+        if self._pending_preliminary is candidate:
+            self._latest_preliminary_metadata = candidate, copy.deepcopy(payload)
+        return payload
+
+    async def latest_metadata_v2(
+        self,
+        *,
+        expected_session_id: str | None = None,
+        after_sequence: int | None = None,
+        max_sequence: int | None = None,
+        min_captured_at: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Return latest valid opt-in v2 overlay packet, preferring TRACKED_ANALYSIS on ties."""
+        if self.state != "RUNNING":
+            return None
+        tracked_seq = (
+            self._pending_metadata.frame.sequence_number
+            if self._pending_metadata is not None
+            else -1
+        )
+        prelim_seq = (
+            self._pending_preliminary.frame.sequence_number
+            if self._pending_preliminary is not None
+            else -1
+        )
+        getters = (
+            (self.latest_tracked_metadata_v2, self.latest_preliminary_metadata_v2)
+            if tracked_seq >= prelim_seq
+            else (self.latest_preliminary_metadata_v2, self.latest_tracked_metadata_v2)
+        )
+        for getter in getters:
+            payload = await getter(
+                expected_session_id=expected_session_id,
+                after_sequence=after_sequence,
+                max_sequence=max_sequence,
+                min_captured_at=min_captured_at,
+            )
+            if payload is not None:
+                return payload
+        return None
+
     async def start(self) -> None:
         if self.state == "RUNNING":
             return
@@ -514,16 +1041,14 @@ class AnalysisPreviewObserver:
         except Exception:
             self.state, self.reason = "FAILED", "analysis_preview_encoding_failed"
         finally:
-            self._latest = self._pending = None
-            self._latest_metadata = self._pending_metadata = None
+            self._clear_slots_and_frontiers()
             if self.state != "FAILED":
                 self.state = "STOPPED"
             self._notify()
 
     async def stop(self) -> bool:
         self._stopping = True
-        self._latest = self._pending = None
-        self._latest_metadata = self._pending_metadata = None
+        self._clear_slots_and_frontiers()
         self._ready.set()
         self._notify()
         if self._task is None:

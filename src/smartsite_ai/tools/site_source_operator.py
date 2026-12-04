@@ -349,7 +349,7 @@ def _command(
 
 
 def build_site_operator_app(
-    profile_path: Path, environ: Mapping[str, str]
+    profile_path: Path, environ: Mapping[str, str], *, allow_overlay_v2: bool = False
 ) -> tuple[FastAPI, SiteSourceOperators]:
     owners = SiteSourceOperators(profile_path, environ)
     policy = SourcePolicy(owners.host.webcams, owners.host.videos, owners.host.networks)
@@ -593,13 +593,17 @@ def build_site_operator_app(
             return _error(401, "UNAUTHENTICATED")
         if operation not in _MEDIA:
             return _error(400, "INVALID_CAMERA_BINDING")
-        parsed = parse_realtime_media_query(operation, request)
+        parsed = parse_realtime_media_query(operation, request, allow_overlay_v2=allow_overlay_v2)
         if parsed is None:
             return _error(400, "INVALID_PREVIEW_QUERY")
         external, upstream_params = parsed
         if owners.browser_workers is not None and not owners.closed:
             proxied = await proxy_browser_media(
-                owners.browser_workers, owners.preview_token, request, operation
+                owners.browser_workers,
+                owners.preview_token,
+                request,
+                operation,
+                allow_overlay_v2=allow_overlay_v2,
             )
             if proxied is not None:
                 return proxied

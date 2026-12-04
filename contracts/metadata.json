@@ -151,5 +151,19 @@
     "examplePath": "contracts/examples/v1/tracked-part-delivery-responses.json",
     "sourceExamplePath": "contracts/examples/v1/tracked-part-delivery-responses.json",
     "exampleSha256": "02d5ab8b12e8d5a82e614491c545e00d770c07ba070c1d1ea76608bf8f7db975"
+  },
+  "cameraObjectPreviewV2": {
+    "overlayVersion": 2,
+    "sourceRepository": "smartsite-sep490/smartsite",
+    "sourceCommitSha": "446ba3168491fd8149ef6adf1bc31e99780da595",
+    "docPath": "contracts/camera-object-preview-v2.md",
+    "sourceDocPath": "contracts/camera-object-preview-v2.md",
+    "docSha256": "531a43ae9e842c514bf49ca5d254a51a0e3ab746dd9a1275d6973031d510bd0a",
+    "contractPath": "contracts/src/camera-preview.ts",
+    "sourceContractPath": "contracts/src/camera-preview.ts",
+    "contractSha256": "e0bb95a6e61dec810115b3450cb5202f268b09cb1f7f4f635797f690f3ead2c0",
+    "testPath": "contracts/test/camera-object-preview.test.ts",
+    "sourceTestPath": "contracts/test/camera-object-preview.test.ts",
+    "testSha256": "2b5cd319cf042acd2942fa868bc99f4dac4eb981a2cc188d91c9684ca63d106b"
   }
 }

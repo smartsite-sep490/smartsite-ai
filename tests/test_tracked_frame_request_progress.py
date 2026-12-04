@@ -21,9 +21,14 @@ from smartsite_ai.core.canonical_hash import compute_canonical_payload_hash
 from smartsite_ai.integrations.backend_client import (
     BackendClient,
     BoundDeliveryCredentialUnavailable,
+    TrackedFrameRecoveryRequired,
 )
 from smartsite_ai.integrations.backend_configuration_client import BackendConfigurationClient
-from smartsite_ai.integrations.outbox import OutboxDispatcher, SqliteEventOutbox
+from smartsite_ai.integrations.outbox import (
+    OutboxDeliveryBlocked,
+    OutboxDispatcher,
+    SqliteEventOutbox,
+)
 from smartsite_ai.runtime.assembly import (
     assemble_sessions,
     close_configuration_clients,
@@ -1152,3 +1157,366 @@ async def test_default_off_replay_preserves_batch_upload_before_reconcile_withou
         ("GET", _result_path(credential, frame_ids[2])),
     ]
     assert not await outbox.has_pending_tracked_frame(credential)
+
+
+@pytest.mark.anyio
+async def test_request_tracked_frame_progress_terminal_review_only_raises_recovery_required():
+    event, _, credential, _, _, _ = packet()
+    frame_id = event["framePartition"]["frameId"]
+    service_token = "synthetic-service-token-secret"
+    gen_secret = credential.secret.get_secret_value()
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _process_path(credential, frame_id):
+            return httpx.Response(
+                200,
+                json={"kind": "TRACKED_FRAME_CHECKED", "frame": {"status": "REVIEW_ONLY"}},
+            )
+        pytest.fail(f"Unexpected path: {request.url.path}")
+
+    async with BackendClient(
+        "https://backend.example",
+        service_token,
+        transport=httpx.MockTransport(backend),
+    ) as client:
+        with pytest.raises(TrackedFrameRecoveryRequired) as exc_info:
+            await client.request_tracked_frame_progress(credential, frame_id)
+
+    assert exc_info.value.reason == "SOURCE_RECOVERY_REQUIRED"
+    assert service_token not in str(exc_info.value)
+    assert gen_secret not in str(exc_info.value)
+    assert service_token not in repr(exc_info.value)
+    assert gen_secret not in repr(exc_info.value)
+
+
+@pytest.mark.anyio
+async def test_request_tracked_frame_progress_accepts_nonterminal_tracked_frame_checked():
+    event, _, credential, _, _, _ = packet()
+    frame_id = event["framePartition"]["frameId"]
+
+    async with BackendClient(
+        "https://backend.example",
+        "synthetic-service",
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, json={"kind": "TRACKED_FRAME_CHECKED"})
+        ),
+    ) as client:
+        assert await client.request_tracked_frame_progress(credential, frame_id) is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("status", "payload"),
+    [
+        (200, {"kind": "TRACKED_FRAME_CHECKED", "frame": None}),
+        (200, {"kind": "TRACKED_FRAME_CHECKED", "frame": "REVIEW_ONLY"}),
+        (200, {"kind": "TRACKED_FRAME_CHECKED", "frame": []}),
+        (200, {"kind": "TRACKED_FRAME_CHECKED", "frame": {}}),
+        (200, {"kind": "TRACKED_FRAME_CHECKED", "frame": {"status": "SEALED"}}),
+        (200, {"kind": "TRACKED_FRAME_CHECKED", "frame": {"status": "PENDING"}}),
+        (200, {"kind": "TRACKED_FRAME_CHECKED", "frame": {"status": "UNKNOWN"}}),
+        (200, {"kind": "TRACKED_FRAME_CHECKED", "frame": {"status": ""}}),
+        (200, {"kind": "TRACKED_FRAME_CHECKED", "frame": {"status": "review_only"}}),
+        (200, {"kind": "TRACKED_FRAME_CHECKED", "frame": {"status": 1}}),
+        (
+            200,
+            {
+                "kind": "TRACKED_FRAME_CHECKED",
+                "frame": {"status": "REVIEW_ONLY", "reason": "LEAK"},
+            },
+        ),
+        (
+            200,
+            {
+                "kind": "TRACKED_FRAME_CHECKED",
+                "frame": {"status": "REVIEW_ONLY", "result": {}},
+            },
+        ),
+        (200, {"frame": {"status": "REVIEW_ONLY"}}),
+        (200, {"kind": "SEALED", "frame": {"status": "REVIEW_ONLY"}}),
+        (
+            200,
+            {
+                "kind": "TRACKED_FRAME_CHECKED",
+                "frame": {"status": "REVIEW_ONLY"},
+                "extra": 1,
+            },
+        ),
+        (202, {"kind": "TRACKED_FRAME_CHECKED", "frame": {"status": "REVIEW_ONLY"}}),
+        (200, {"kind": None}),
+        (200, {"kind": ""}),
+        (200, {"kind": 123}),
+        (200, {"kind": "bad kind"}),
+    ],
+)
+async def test_request_tracked_frame_progress_rejects_malformed_frame_and_kind_markers(
+    status, payload
+):
+    event, _, credential, _, _, _ = packet()
+    frame_id = event["framePartition"]["frameId"]
+    service_token = "synthetic-service-token-secret"
+    gen_secret = credential.secret.get_secret_value()
+
+    async with BackendClient(
+        "https://backend.example",
+        service_token,
+        transport=httpx.MockTransport(lambda _: httpx.Response(status, json=payload)),
+    ) as client:
+        with pytest.raises(ValueError) as exc_info:
+            await client.request_tracked_frame_progress(credential, frame_id)
+
+    message = str(exc_info.value)
+    assert service_token not in message
+    assert gen_secret not in message
+    assert "LEAK" not in message
+
+
+@pytest.mark.anyio
+async def test_opt_in_dispatcher_terminal_review_only_process_fails_fast_without_get(tmp_path):
+    parts, context, credential, refs = frame_parts()
+    frame_id = parts[0]["framePartition"]["frameId"]
+    outbox = SqliteEventOutbox(
+        tmp_path / "terminal_process.sqlite",
+        clock=lambda: NOW,
+        tracked_initial_result_delay=timedelta(0),
+    )
+    await enqueue(outbox, parts, refs)
+    calls: list[tuple[str, str]] = []
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/api/v1/integrations/ai/tracked-parts":
+            return _admitted_raw_response(request, context)
+        if request.url.path == _process_path(credential, frame_id):
+            return httpx.Response(
+                200,
+                json={"kind": "TRACKED_FRAME_CHECKED", "frame": {"status": "REVIEW_ONLY"}},
+            )
+        if request.url.path == _result_path(credential, frame_id):
+            pytest.fail("GET /result must NOT run when /process returns terminal REVIEW_ONLY")
+        pytest.fail(f"Unexpected request path: {request.url.path}")
+
+    async with BackendClient(
+        "https://backend.example",
+        "synthetic-service",
+        transport=httpx.MockTransport(backend),
+    ) as client:
+        dispatcher = OutboxDispatcher(
+            outbox,
+            client,
+            generation_credential=credential,
+            tracked_batch_limit=2,
+            request_tracked_frame_progress=True,
+        )
+        with pytest.raises(OutboxDeliveryBlocked, match="source recovery"):
+            await dispatcher.drain_once(limit=2)
+
+    assert calls == [
+        ("POST", "/api/v1/integrations/ai/tracked-parts"),
+        ("POST", "/api/v1/integrations/ai/tracked-parts"),
+        ("POST", _process_path(credential, frame_id)),
+    ]
+    assert await outbox.read_tracked_predecessor(refs.scope_sha256, refs.sequence_number) is None
+    assert await outbox.has_pending_tracked_frame(credential)
+
+
+@pytest.mark.anyio
+async def test_worker_detect_ahead_terminal_review_only_process_fails_fast_and_cancels(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from test_mf05_mf06_bundle_policy import detection, scene_batch
+    from test_tracked_policy_pipeline import pipeline, policy_bundle
+
+    from smartsite_ai.core.region_configuration_store import RegionConfigurationStore
+    from smartsite_ai.evidence.local_publisher import LocalEvidencePublisher
+    from smartsite_ai.ingestion.envelope import FrameEnvelope
+    from smartsite_ai.ingestion.queue import QueueClosedError
+    from smartsite_ai.ingestion.status import StreamState
+    from smartsite_ai.processing_worker import HeadlessCameraProcessingWorker, TrackedCapturePolicy
+
+    bundle = policy_bundle(outside=True)
+    store = RegionConfigurationStore(allow_policy_v2=True)
+    await store.apply_bundle(bundle)
+    template = scene_batch()
+    _, old_context, old_credential, *_ = packet()
+    context = old_context.model_copy(
+        update={
+            "camera_id": bundle.camera_id,
+            "stream_session_id": str(template.session_id),
+            "configuration_version": bundle.configuration_version,
+            "view_revision": bundle.view_revision,
+            "bundle_sha256": bundle.bundle_sha256,
+            "source_kind": "LIVE",
+        }
+    )
+    credential = old_credential.model_copy(
+        update={
+            "camera_id": bundle.camera_id,
+            "stream_session_id": str(template.session_id),
+            "expires_at": (NOW + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+        }
+    )
+    site_id = "00000000-0000-4000-8000-000000000077"
+    scope = compute_canonical_payload_hash(
+        {
+            **context.model_dump(by_alias=True, exclude={"schema_version", "receipt_command_id"}),
+            "siteId": site_id,
+            "profileSha256": "b" * 64,
+        }
+    )
+    outbox = SqliteEventOutbox(
+        tmp_path / "worker_terminal_process.sqlite",
+        clock=lambda: NOW,
+        tracked_initial_result_delay=timedelta(0),
+    )
+    publisher = LocalEvidencePublisher(root_dir=tmp_path, bind_content_hash=True)
+    frame3_detected = asyncio.Event()
+    release_frame2_process = asyncio.Event()
+    detected_sequences: list[int] = []
+    preview_sequences: list[tuple[int, frozenset]] = []
+    frame_seq_by_id: dict[str, str] = {}
+    sealed_refs_by_id: dict[str, dict[str, object]] = {}
+    calls: list[tuple[str, str]] = []
+
+    class CoordinatingDetector:
+        async def detect(self, source: FrameEnvelope):
+            detected_sequences.append(source.sequence_number)
+            batch = template.model_copy(
+                update={
+                    "camera_external_id": source.camera_external_id,
+                    "sequence_number": source.sequence_number,
+                    "captured_at": source.captured_at,
+                    "detections": (
+                        template.detections[0],
+                        detection("no-hardhat", (0.40, 0.22, 0.48, 0.30)),
+                    ),
+                }
+            )
+            if source.sequence_number == 3:
+                frame3_detected.set()
+                release_frame2_process.set()
+            return batch
+
+    class TerminalProcessTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            calls.append((request.method, request.url.path))
+            if request.url.path == "/api/v1/integrations/ai/tracked-parts":
+                raw_event = json.loads(request.content)["event"]
+                part = raw_event["framePartition"]
+                f_id = part["frameId"]
+                seq = part["sequenceNumber"]
+                frame_seq_by_id[f_id] = seq
+                if seq == "1":
+                    sealed_refs_by_id[f_id] = {
+                        "kind": "ADMITTED_TRACKED_FRAME",
+                        "scopeSha256": scope,
+                        "sequenceNumber": seq,
+                        "subjects": [
+                            {
+                                "segmentId": item["segmentId"],
+                                "eventId": raw_event["eventId"],
+                                "personObservationIndex": item["personObservationIndex"],
+                            }
+                            for item in raw_event["continuity"]["subjects"]
+                        ],
+                        "retiredSegmentIds": [],
+                    }
+                return _admitted_raw_response(request, context)
+            if request.url.path.endswith("/process"):
+                f_id = request.url.path.split("/")[-2]
+                if frame_seq_by_id.get(f_id) == "2":
+                    await asyncio.wait_for(release_frame2_process.wait(), timeout=2.0)
+                    return httpx.Response(
+                        200,
+                        json={
+                            "kind": "TRACKED_FRAME_CHECKED",
+                            "frame": {"status": "REVIEW_ONLY"},
+                        },
+                    )
+                return httpx.Response(200, json={"kind": "TRACKED_FRAME_CHECKED"})
+            if request.url.path.endswith("/result"):
+                f_id = request.url.path.split("/")[-2]
+                if frame_seq_by_id.get(f_id) == "2":
+                    pytest.fail("GET /result must NOT run after terminal REVIEW_ONLY /process")
+                return httpx.Response(200, json=sealed_refs_by_id[f_id])
+            pytest.fail(f"Unexpected request path: {request.url.path}")
+
+    next_seq = 0
+
+    async def get_frame() -> FrameEnvelope:
+        nonlocal next_seq
+        next_seq += 1
+        if next_seq > 5:
+            raise QueueClosedError("done")
+        return FrameEnvelope(
+            stream_id=template.stream_id,
+            session_id=template.session_id,
+            camera_external_id=bundle.camera_external_id,
+            captured_at=NOW + timedelta(milliseconds=next_seq),
+            sequence_number=next_seq,
+            width=template.frame_width,
+            height=template.frame_height,
+            payload=bytes([10 + next_seq]) * (template.frame_width * template.frame_height * 3),
+        )
+
+    async def issue_context(_bundle, _frame, kind):
+        assert kind == "LIVE"
+        return context
+
+    stream = SimpleNamespace(
+        config=SimpleNamespace(
+            is_live=True,
+            camera_external_id=bundle.camera_external_id,
+            stream_id=template.stream_id,
+        ),
+        start=AsyncMock(),
+        stop=AsyncMock(),
+        get_frame=get_frame,
+        snapshot=lambda: SimpleNamespace(state=StreamState.STOPPED),
+    )
+
+    pipe = pipeline()
+    async with BackendClient(
+        "https://backend.example",
+        "synthetic-service",
+        transport=TerminalProcessTransport(),
+    ) as client:
+        dispatcher = OutboxDispatcher(
+            outbox,
+            client,
+            generation_credential=credential,
+            tracked_batch_limit=2,
+            request_tracked_frame_progress=True,
+        )
+        worker = HeadlessCameraProcessingWorker(
+            stream=stream,
+            detector=CoordinatingDetector(),
+            pipeline=pipe,
+            ppe_region_id=bundle.regions[0].region_id,
+            configurations=store,
+            outbox=outbox,
+            dispatcher=dispatcher,
+            delivery_interval_seconds=0.01,
+            evidence_publisher=publisher,
+            delivery_context_provider=issue_context,
+            tracked_capture=TrackedCapturePolicy(credential, site_id, "b" * 64, 30, 5, 2, 100_000),
+            confirm_tracked_before_capture=True,
+            tracked_detect_ahead=True,
+            tracked_detect_ahead_max_age_seconds=1.0,
+            analysis_observer=lambda af: preview_sequences.append(
+                (af.frame.sequence_number, af.confirmed_ppe_items)
+            ),
+        )
+        with pytest.raises(OutboxDeliveryBlocked, match="source recovery"):
+            await asyncio.wait_for(worker.run(), timeout=5.0)
+
+    assert frame3_detected.is_set()
+    assert detected_sequences == [1, 2, 3]
+    assert next_seq == 3
+    assert [seq for seq, _ in preview_sequences] == [1, 2]
+    assert worker._last_tracked_sequence == 2
+    assert pipe._tracker._last_sequence == 2
+    assert await outbox.read_tracked_predecessor(scope, "1") is not None
+    assert await outbox.read_tracked_predecessor(scope, "2") is None
+    assert await outbox.has_pending_tracked_frame(credential)
+    stream.stop.assert_awaited()

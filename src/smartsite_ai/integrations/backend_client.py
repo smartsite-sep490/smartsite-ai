@@ -29,8 +29,20 @@ INGESTION_ENDPOINT_PATH = "/api/v1/integrations/ai/events"
 BOUND_INGESTION_ENDPOINT_PATH = "/api/v1/integrations/ai/worker-events"
 
 
+_PROCESS_KIND_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+
+
 class BoundDeliveryCredentialUnavailable(RuntimeError):
     """The original event credential is unavailable; never substitute a newer one."""
+
+
+class TrackedFrameRecoveryRequired(RuntimeError):
+    """Backend marked a tracked frame terminal REVIEW_ONLY; source recovery is required."""
+
+    reason: Literal["SOURCE_RECOVERY_REQUIRED"] = "SOURCE_RECOVERY_REQUIRED"
+
+    def __init__(self) -> None:
+        super().__init__("Tracked frame requires source recovery")
 
 
 class BackendIngestionResponse(BaseModel):
@@ -594,6 +606,23 @@ class BackendClient:
             raise ValueError("Tracked frame progress response is invalid") from None
         if not isinstance(parsed, dict):
             raise ValueError("Tracked frame progress response is invalid")
+        if "kind" in parsed:
+            kind = parsed["kind"]
+            if type(kind) is not str or _PROCESS_KIND_RE.fullmatch(kind) is None:
+                raise ValueError("Tracked frame progress response is invalid")
+        if "frame" in parsed:
+            frame = parsed["frame"]
+            if (
+                response.status_code != 200
+                or parsed.get("kind") != "TRACKED_FRAME_CHECKED"
+                or set(parsed) != {"kind", "frame"}
+                or not isinstance(frame, dict)
+                or set(frame) != {"status"}
+                or type(frame.get("status")) is not str
+                or frame.get("status") != "REVIEW_ONLY"
+            ):
+                raise ValueError("Tracked frame progress response is invalid")
+            raise TrackedFrameRecoveryRequired()
         return True
 
     async def read_tracked_frame_result(

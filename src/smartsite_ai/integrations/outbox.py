@@ -28,6 +28,7 @@ from smartsite_ai.domain.tracked_raw_receipt import TrackedRawReceipt
 from smartsite_ai.integrations.backend_client import (
     BackendClient,
     BoundDeliveryCredentialUnavailable,
+    TrackedFrameRecoveryRequired,
 )
 from smartsite_ai.integrations.worker_generation import WorkerGenerationCredential
 
@@ -852,7 +853,10 @@ class SqliteEventOutbox:
                 if not self._reserve_tracked_poll_slot(source, now_ts):
                     break
             if request_progress:
-                await client.request_tracked_frame_progress(credential, row["frame_id"])
+                try:
+                    await client.request_tracked_frame_progress(credential, row["frame_id"])
+                except TrackedFrameRecoveryRequired:
+                    raise OutboxDeliveryBlocked("Tracked frame requires source recovery") from None
             result = await client.read_tracked_frame_result(
                 credential,
                 row["frame_id"],

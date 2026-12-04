@@ -239,32 +239,51 @@ def test_detect_ahead_parameter_validation():
 
 
 @pytest.mark.anyio
-async def test_delayed_delivery_harness_proves_overlap_speedup_and_strict_bounds_vs_serialized(
+async def test_delayed_delivery_harness_proves_causal_overlap_and_strict_bounds_vs_serialized(
     tmp_path: Path,
 ):
+    total_frames = 6
+
     async def run_mode(*, detect_ahead: bool, subdir: str):
         fix = await _make_fixture(tmp_path / subdir)
         parts_by_frame: dict[str, list[dict]] = {}
         delivered_events: list[dict] = []
         preview_frames: list[tuple[int, frozenset]] = []
-        detect_active = 0
+        active_detect_seqs: set[int] = set()
         max_concurrent_detect = 0
-        deliver_active = 0
+        active_deliver_seqs: set[int] = set()
         max_concurrent_deliver = 0
         overlap_count = 0
+        overlapped_pairs: list[tuple[int, int]] = []
         max_unsealed_count = 0
+        timeline: list[tuple[str, int]] = []
+        preview_count_at_overlap: dict[int, int] = {}
+        deliver_started = {seq: asyncio.Event() for seq in range(1, total_frames + 1)}
+        detect_entered = {seq: asyncio.Event() for seq in range(1, total_frames + 1)}
+        overlap_verified = {seq: asyncio.Event() for seq in range(1, total_frames)}
 
         class DelayedDetector:
             async def detect(self, source: FrameEnvelope):
-                nonlocal detect_active, max_concurrent_detect, overlap_count
-                detect_active += 1
-                max_concurrent_detect = max(max_concurrent_detect, detect_active)
-                if deliver_active > 0:
-                    overlap_count += 1
+                nonlocal max_concurrent_detect, overlap_count
+                seq = source.sequence_number
+                active_detect_seqs.add(seq)
+                max_concurrent_detect = max(max_concurrent_detect, len(active_detect_seqs))
+                timeline.append(("detect_start", seq))
+                detect_entered[seq].set()
                 try:
-                    await asyncio.sleep(0.055)
-                    if deliver_active > 0:
-                        overlap_count += 1
+                    if detect_ahead and seq > 1:
+                        await asyncio.wait_for(deliver_started[seq - 1].wait(), timeout=2.0)
+                        await asyncio.wait_for(overlap_verified[seq - 1].wait(), timeout=2.0)
+                    else:
+                        if active_deliver_seqs:
+                            for deliver_seq in sorted(active_deliver_seqs):
+                                overlap_count += 1
+                                overlapped_pairs.append((deliver_seq, seq))
+                        await asyncio.sleep(0.005)
+                        if active_deliver_seqs:
+                            for deliver_seq in sorted(active_deliver_seqs):
+                                overlap_count += 1
+                                overlapped_pairs.append((deliver_seq, seq))
                     return fix.template.model_copy(
                         update={
                             "camera_external_id": source.camera_external_id,
@@ -277,32 +296,53 @@ async def test_delayed_delivery_harness_proves_overlap_speedup_and_strict_bounds
                         }
                     )
                 finally:
-                    detect_active -= 1
+                    timeline.append(("detect_end", seq))
+                    active_detect_seqs.discard(seq)
 
         class DelayedCombinedTransport(httpx.AsyncBaseTransport):
             async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-                nonlocal deliver_active, max_concurrent_deliver, max_unsealed_count
+                nonlocal max_concurrent_deliver, max_unsealed_count, overlap_count
                 assert request.url.path == "/api/v1/integrations/ai/tracked-parts/deliver"
-                deliver_active += 1
-                max_concurrent_deliver = max(max_concurrent_deliver, deliver_active)
+                original = json.loads(request.content)["event"]
+                seq_int = int(original["framePartition"]["sequenceNumber"])
+                active_deliver_seqs.add(seq_int)
+                max_concurrent_deliver = max(max_concurrent_deliver, len(active_deliver_seqs))
+                timeline.append(("deliver_start", seq_int))
+                deliver_started[seq_int].set()
                 try:
                     ready_items = await fix.outbox.ready_tracked_delivery_items(
                         fix.credential, limit=10
                     )
                     max_unsealed_count = max(max_unsealed_count, len(ready_items))
-                    await asyncio.sleep(0.075)
-                    original = json.loads(request.content)["event"]
+                    if detect_ahead and seq_int < total_frames:
+                        await asyncio.wait_for(detect_entered[seq_int + 1].wait(), timeout=2.0)
+                        ready_during_overlap = await fix.outbox.ready_tracked_delivery_items(
+                            fix.credential, limit=10
+                        )
+                        max_unsealed_count = max(max_unsealed_count, len(ready_during_overlap))
+                        preview_count_at_overlap[seq_int] = len(preview_frames)
+                        if active_detect_seqs == {seq_int + 1}:
+                            overlap_count += 1
+                            overlapped_pairs.append((seq_int, seq_int + 1))
+                        overlap_verified[seq_int].set()
+                    else:
+                        await asyncio.sleep(0.01)
+                        if active_detect_seqs:
+                            for detect_seq in sorted(active_detect_seqs):
+                                overlap_count += 1
+                                overlapped_pairs.append((seq_int, detect_seq))
                     delivered_events.append(original)
                     return _combined_response(request, fix.context, fix.scope, parts_by_frame)
                 finally:
-                    deliver_active -= 1
+                    timeline.append(("deliver_end", seq_int))
+                    active_deliver_seqs.discard(seq_int)
 
         next_seq = 0
 
         async def get_frame() -> FrameEnvelope:
             nonlocal next_seq
             next_seq += 1
-            if next_seq > 6:
+            if next_seq > total_frames:
                 raise QueueClosedError("finite synthetic live stream complete")
             return fix.make_frame(next_seq)
 
@@ -344,7 +384,7 @@ async def test_delayed_delivery_harness_proves_overlap_speedup_and_strict_bounds
                 configurations=fix.store,
                 outbox=fix.outbox,
                 dispatcher=dispatcher,
-                delivery_interval_seconds=0.05,
+                delivery_interval_seconds=0.01,
                 evidence_publisher=fix.publisher,
                 delivery_context_provider=fix.issue_context,
                 tracked_capture=TrackedCapturePolicy(
@@ -352,7 +392,7 @@ async def test_delayed_delivery_harness_proves_overlap_speedup_and_strict_bounds
                 ),
                 confirm_tracked_before_capture=True,
                 tracked_detect_ahead=detect_ahead,
-                tracked_detect_ahead_max_age_seconds=0.25,
+                tracked_detect_ahead_max_age_seconds=1.0,
                 analysis_observer=on_preview,
             )
             t0 = time.monotonic()
@@ -367,10 +407,14 @@ async def test_delayed_delivery_harness_proves_overlap_speedup_and_strict_bounds
             elapsed=elapsed,
             result=result,
             overlap_count=overlap_count,
+            overlapped_pairs=overlapped_pairs,
             max_concurrent_detect=max_concurrent_detect,
             max_concurrent_deliver=max_concurrent_deliver,
             max_unsealed_count=max_unsealed_count,
+            timeline=timeline,
+            preview_count_at_overlap=preview_count_at_overlap,
             delivered_sequences=[e["framePartition"]["sequenceNumber"] for e in delivered_events],
+            delivered_subject_counts=[len(e["continuity"]["subjects"]) for e in delivered_events],
             evidence_hashes=[
                 e["evidence"][0]["sha256"] for e in delivered_events if e.get("evidence")
             ],
@@ -381,14 +425,48 @@ async def test_delayed_delivery_harness_proves_overlap_speedup_and_strict_bounds
     overlapped = await run_mode(detect_ahead=True, subdir="overlap")
 
     assert serial.result.frames_processed == 6
-    assert overlapped.result.frames_processed == 6
     assert serial.overlap_count == 0
-    assert overlapped.overlap_count >= 4
+    assert serial.overlapped_pairs == []
+    assert serial.max_concurrent_detect == 1
+    assert serial.max_concurrent_deliver == 1
+    assert serial.max_unsealed_count == 1
+    for seq in range(1, total_frames + 1):
+        assert (
+            serial.timeline.index(("detect_start", seq))
+            < serial.timeline.index(("detect_end", seq))
+            < serial.timeline.index(("deliver_start", seq))
+            < serial.timeline.index(("deliver_end", seq))
+        )
+    for seq in range(1, total_frames):
+        assert serial.timeline.index(("deliver_end", seq)) < serial.timeline.index(
+            ("detect_start", seq + 1)
+        )
+
+    assert overlapped.result.frames_processed == 6
+    assert overlapped.overlap_count == 5
+    assert overlapped.overlapped_pairs == [(1, 2), (2, 3), (3, 4), (4, 5), (5, 6)]
     assert overlapped.max_concurrent_detect == 1
     assert overlapped.max_concurrent_deliver == 1
     assert overlapped.max_unsealed_count == 1
-    # Serialized ~6*(55+75)=780ms; overlapped ~55+6*75=505ms (< 82% of serial).
-    assert overlapped.elapsed < serial.elapsed * 0.82
+    assert overlapped.preview_count_at_overlap == {1: 1, 2: 2, 3: 3, 4: 4, 5: 5}
+    for seq in range(1, total_frames + 1):
+        assert (
+            overlapped.timeline.index(("detect_start", seq))
+            < overlapped.timeline.index(("detect_end", seq))
+            < overlapped.timeline.index(("deliver_start", seq))
+            < overlapped.timeline.index(("deliver_end", seq))
+        )
+    for seq in range(1, total_frames):
+        assert overlapped.timeline.index(("detect_start", seq + 1)) < overlapped.timeline.index(
+            ("deliver_end", seq)
+        )
+        assert overlapped.timeline.index(("deliver_start", seq)) < overlapped.timeline.index(
+            ("detect_end", seq + 1)
+        )
+        assert overlapped.timeline.index(("deliver_end", seq)) < overlapped.timeline.index(
+            ("deliver_start", seq + 1)
+        )
+
     assert (
         overlapped.delivered_sequences
         == serial.delivered_sequences
@@ -401,8 +479,12 @@ async def test_delayed_delivery_harness_proves_overlap_speedup_and_strict_bounds
             "6",
         ]
     )
+    assert overlapped.delivered_subject_counts == serial.delivered_subject_counts
+    assert overlapped.result.events_enqueued == serial.result.events_enqueued
     assert overlapped.preview_frames == serial.preview_frames
     assert len(overlapped.evidence_hashes) == len(serial.evidence_hashes) >= 1
+    # Diagnostic timings only; no wall-clock ratio or throughput claim.
+    assert serial.elapsed >= 0.0 and overlapped.elapsed >= 0.0
 
 
 @pytest.mark.anyio

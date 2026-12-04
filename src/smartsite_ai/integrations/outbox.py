@@ -1405,6 +1405,8 @@ class OutboxDispatcher:
         self._combined_tracked_delivery = combined_tracked_delivery
         self._tracked_backoff_until: float | None = None
         self._tracked_cycle_active = False
+        self._tracked_cycle_done = asyncio.Event()
+        self._tracked_cycle_done.set()
 
     async def drain_tracked_once(self, *, limit: int) -> int:
         """Send one bounded batch. A failed part leaves the full frame retryable."""
@@ -1458,12 +1460,15 @@ class OutboxDispatcher:
     async def _run_tracked_cycle(self, limit: int) -> None:
         # Capture-side confirmation and periodic delivery share one producer.
         if self._request_tracked_frame_progress and self._tracked_cycle_active:
+            await self._tracked_cycle_done.wait()
             return
         self._tracked_cycle_active = True
+        self._tracked_cycle_done.clear()
         try:
             await self._run_tracked_cycle_once(limit)
         finally:
             self._tracked_cycle_active = False
+            self._tracked_cycle_done.set()
 
     async def _run_tracked_cycle_once(self, limit: int) -> None:
         credential = self._generation_credential

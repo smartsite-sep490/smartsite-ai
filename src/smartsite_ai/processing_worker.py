@@ -75,6 +75,19 @@ class _LiveStagedEntry:
     committed: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class _DetectedFrame:
+    frame: FrameEnvelope
+    configuration: CameraRegionConfiguration | CameraBundle
+    batch: DetectionBatch
+    captured_monotonic: float
+    detect_seconds: float
+
+
+_DEFAULT_DETECT_AHEAD_MAX_AGE_SECONDS = 0.25
+_MAX_DETECT_AHEAD_AGE_SECONDS = 1.0
+
+
 def validate_frame_batch_binding(frame: FrameEnvelope, batch: DetectionBatch) -> None:
     """Validate strict exact-frame binding between ingested frame and detection batch."""
     if (
@@ -167,6 +180,8 @@ class HeadlessCameraProcessingWorker:
         partitioned_frame_delivery: bool = False,
         tracked_capture: TrackedCapturePolicy | None = None,
         confirm_tracked_before_capture: bool = False,
+        tracked_detect_ahead: bool = False,
+        tracked_detect_ahead_max_age_seconds: float = _DEFAULT_DETECT_AHEAD_MAX_AGE_SECONDS,
         analysis_observer: Callable[[AnalysisFrame], None] | None = None,
         experimental_object_preview: bool = False,
         delivery_context_provider: Callable[
@@ -189,8 +204,24 @@ class HeadlessCameraProcessingWorker:
             raise ValueError("Tracked capture confirmation must be a boolean")
         if confirm_tracked_before_capture and tracked_capture is None:
             raise ValueError("Tracked capture confirmation requires a LIVE tracked source")
+        if type(tracked_detect_ahead) is not bool:
+            raise ValueError("Tracked detect-ahead scheduling must be a boolean")
+        if tracked_detect_ahead and not confirm_tracked_before_capture:
+            raise ValueError(
+                "Tracked detect-ahead scheduling requires confirm_tracked_before_capture=True"
+            )
+        if (
+            type(tracked_detect_ahead_max_age_seconds) not in (int, float)
+            or not isfinite(tracked_detect_ahead_max_age_seconds)
+            or not (0.0 < tracked_detect_ahead_max_age_seconds <= _MAX_DETECT_AHEAD_AGE_SECONDS)
+        ):
+            raise ValueError(
+                "Tracked detect-ahead max age must be a finite number in (0, 1.0] seconds"
+            )
         self._tracked_capture = tracked_capture
         self._confirm_tracked_before_capture = confirm_tracked_before_capture
+        self._tracked_detect_ahead = tracked_detect_ahead
+        self._tracked_detect_ahead_max_age_seconds = float(tracked_detect_ahead_max_age_seconds)
         self._stream = stream
         self._detector = detector
         self._analysis_observer = analysis_observer
@@ -206,6 +237,7 @@ class HeadlessCameraProcessingWorker:
         self._partitioned_frame_delivery = partitioned_frame_delivery
         self._delivery_context_provider = delivery_context_provider
         self._last_frame_event_count = 0
+        self._last_frame_detect_seconds = 0.0
         self._live_staging_queue: asyncio.Queue[Callable[[], Awaitable[None]] | None] | None = None
         self._live_staged_event_count = 0
         self._live_staged_entries: deque[_LiveStagedEntry] = deque()
@@ -227,22 +259,145 @@ class HeadlessCameraProcessingWorker:
         while (stage := await queue.get()) is not None:
             await stage()
 
+    def _tracked_clock_now(self) -> datetime:
+        clock_fn = getattr(self._outbox, "_clock", None)
+        if callable(clock_fn):
+            current = clock_fn()
+            if isinstance(current, datetime):
+                return current
+        return datetime.now(UTC)
+
+    def _validate_tracked_scope_unchanged(
+        self, configuration: CameraRegionConfiguration | CameraBundle
+    ) -> None:
+        policy_bundles = (CameraPolicyConfigurationBundle, MaskCameraPolicyConfigurationBundle)
+        all_bundles = (CameraConfigurationBundle, *policy_bundles)
+        if (
+            self._tracked_capture is not None
+            and self._active_snapshot is not None
+            and (
+                not isinstance(configuration, all_bundles)
+                or not isinstance(self._active_snapshot, all_bundles)
+                or (
+                    configuration.configuration_version,
+                    configuration.bundle_sha256,
+                    configuration.view_revision,
+                )
+                != (
+                    self._active_snapshot.configuration_version,
+                    self._active_snapshot.bundle_sha256,
+                    self._active_snapshot.view_revision,
+                )
+            )
+        ):
+            raise TrackedScopeTransitionRequired(
+                "Tracked source requires a trusted scope transition"
+            )
+
+    async def _detect_ahead_one(self) -> _DetectedFrame | None:
+        """Pure 1-slot detect-ahead: fetch + detect only, never mutate pipeline or preview."""
+        if self._configuration_guard is not None:
+            self._configuration_guard()
+        try:
+            frame = await self._stream.get_frame()
+        except QueueClosedError:
+            return None
+        captured_monotonic = asyncio.get_running_loop().time()
+        if self._configuration_guard is not None:
+            self._configuration_guard()
+        configuration = await self._configurations.get_active_configuration(
+            frame.camera_external_id
+        )
+        if configuration is None:
+            raise RuntimeError("active camera region configuration became unavailable")
+        self._validate_tracked_scope_unchanged(configuration)
+        detect_started = asyncio.get_running_loop().time()
+        batch = await self._detector.detect(frame)
+        detect_seconds = asyncio.get_running_loop().time() - detect_started
+        validate_frame_batch_binding(frame, batch)
+        return _DetectedFrame(
+            frame=frame,
+            configuration=configuration,
+            batch=batch,
+            captured_monotonic=captured_monotonic,
+            detect_seconds=detect_seconds,
+        )
+
     async def _capture_frames(self) -> tuple[int, int]:
         frames_processed = 0
         events_enqueued = 0
-        while True:
-            if self._confirm_tracked_before_capture and self._tracked_capture is not None:
-                await self._wait_tracked_confirmation(self._tracked_capture.credential)
-            try:
-                frame = await self._stream.get_frame()
-            except QueueClosedError:
-                if self._live_staging_queue is not None:
-                    await self._live_staging_queue.put(None)
-                return frames_processed, events_enqueued
-            await self._process_frame(frame)
-            frames_processed += 1
-            if self._last_frame_enqueued:
-                events_enqueued += self._last_frame_event_count
+        loop = asyncio.get_running_loop()
+        detect_ahead_task: asyncio.Task[_DetectedFrame | None] | None = None
+        detect_ahead_eligible = True
+        try:
+            while True:
+                confirm_elapsed = 0.0
+                if self._confirm_tracked_before_capture and self._tracked_capture is not None:
+                    confirm_started = loop.time()
+                    await self._wait_tracked_confirmation(self._tracked_capture.credential)
+                    if frames_processed > 0:
+                        confirm_elapsed = loop.time() - confirm_started
+                        last_detect = getattr(self, "_last_frame_detect_seconds", 0.0)
+                        detect_ahead_eligible = (
+                            max(last_detect, confirm_elapsed)
+                            <= self._tracked_detect_ahead_max_age_seconds
+                        )
+
+                prefetched: _DetectedFrame | None = None
+                if detect_ahead_task is not None:
+                    prefetched = await detect_ahead_task
+                    detect_ahead_task = None
+                    if prefetched is None:
+                        if self._live_staging_queue is not None:
+                            await self._live_staging_queue.put(None)
+                        return frames_processed, events_enqueued
+                    now_monotonic = loop.time()
+                    now_wall = self._tracked_clock_now()
+                    prefetch_age = max(
+                        now_monotonic - prefetched.captured_monotonic,
+                        (now_wall - prefetched.frame.captured_at).total_seconds(),
+                    )
+                    if prefetch_age > self._tracked_detect_ahead_max_age_seconds:
+                        # Total prefetch age (queue + detect + confirm/scheduling) exceeded the
+                        # advertised freshness budget; discard before tracker/preview/outbox
+                        # mutation and fall back to a fresh serialized frame.
+                        prefetched = None
+                        detect_ahead_eligible = False
+
+                if prefetched is not None:
+                    await self._process_frame(
+                        prefetched.frame,
+                        prefetched_detection=(prefetched.configuration, prefetched.batch),
+                    )
+                    self._last_frame_detect_seconds = getattr(prefetched, "detect_seconds", 0.0)
+                else:
+                    try:
+                        frame = await self._stream.get_frame()
+                    except QueueClosedError:
+                        if self._live_staging_queue is not None:
+                            await self._live_staging_queue.put(None)
+                        return frames_processed, events_enqueued
+                    await self._process_frame(frame)
+
+                frames_processed += 1
+                if self._last_frame_enqueued:
+                    events_enqueued += self._last_frame_event_count
+                    if (
+                        self._tracked_detect_ahead
+                        and self._tracked_capture is not None
+                        and detect_ahead_task is None
+                        and detect_ahead_eligible
+                        and getattr(self, "_last_frame_detect_seconds", 0.0)
+                        <= self._tracked_detect_ahead_max_age_seconds
+                    ):
+                        detect_ahead_task = asyncio.create_task(
+                            self._detect_ahead_one(), name="detect-ahead-tracked-frame"
+                        )
+        finally:
+            if detect_ahead_task is not None:
+                if not detect_ahead_task.done():
+                    detect_ahead_task.cancel()
+                await _finish_cleanup(asyncio.gather(detect_ahead_task, return_exceptions=True))
 
     async def run(self) -> ProcessingWorkerResult:
         if self._started:
@@ -418,14 +573,20 @@ class HeadlessCameraProcessingWorker:
                 break
         self._live_staged_entries.clear()
 
-    async def _process_frame(self, frame: FrameEnvelope) -> None:
+    async def _process_frame(
+        self,
+        frame: FrameEnvelope,
+        *,
+        prefetched_detection: tuple[CameraRegionConfiguration | CameraBundle, DetectionBatch]
+        | None = None,
+    ) -> None:
         snapshot = self._capture_state_snapshot()
         self._current_frame_snapshot = snapshot
         self._discard_frame = False
         self._durably_committed = False
         completed = False
         try:
-            await self._process_frame_once(frame)
+            await self._process_frame_once(frame, prefetched_detection=prefetched_detection)
             completed = not self._discard_frame
         finally:
             self._current_frame_snapshot = None
@@ -444,9 +605,16 @@ class HeadlessCameraProcessingWorker:
         allow_mask = bool(getattr(self._pipeline, "allows_mask", False))
         return TemporalPpeCandidateGate(track_expiry=expiry, allow_mask=allow_mask)
 
-    async def _process_frame_once(self, frame: FrameEnvelope) -> None:
+    async def _process_frame_once(
+        self,
+        frame: FrameEnvelope,
+        *,
+        prefetched_detection: tuple[CameraRegionConfiguration | CameraBundle, DetectionBatch]
+        | None = None,
+    ) -> None:
         self._last_frame_enqueued = False
         self._last_frame_event_count = 0
+        self._last_frame_detect_seconds = 0.0
         if self._configuration_guard is not None:
             self._configuration_guard()
         configuration = await self._configurations.get_active_configuration(
@@ -456,27 +624,7 @@ class HeadlessCameraProcessingWorker:
             raise RuntimeError("active camera region configuration became unavailable")
         policy_bundles = (CameraPolicyConfigurationBundle, MaskCameraPolicyConfigurationBundle)
         all_bundles = (CameraConfigurationBundle, *policy_bundles)
-        if (
-            self._tracked_capture is not None
-            and self._active_snapshot is not None
-            and (
-                not isinstance(configuration, all_bundles)
-                or not isinstance(self._active_snapshot, all_bundles)
-                or (
-                    configuration.configuration_version,
-                    configuration.bundle_sha256,
-                    configuration.view_revision,
-                )
-                != (
-                    self._active_snapshot.configuration_version,
-                    self._active_snapshot.bundle_sha256,
-                    self._active_snapshot.view_revision,
-                )
-            )
-        ):
-            raise TrackedScopeTransitionRequired(
-                "Tracked source requires a trusted scope transition"
-            )
+        self._validate_tracked_scope_unchanged(configuration)
         delivery_context = None
         if self._delivery_context_provider is not None:
             if not isinstance(configuration, all_bundles):
@@ -500,7 +648,16 @@ class HeadlessCameraProcessingWorker:
         if ppe_region is None and not isinstance(configuration, all_bundles):
             raise RuntimeError("required PPE region is absent from active camera configuration")
 
-        batch = await self._detector.detect(frame)
+        if prefetched_detection is not None:
+            prefetched_configuration, batch = prefetched_detection
+            if prefetched_configuration is not configuration:
+                raise TrackedScopeTransitionRequired(
+                    "Tracked source requires a trusted scope transition"
+                )
+        else:
+            detect_started = asyncio.get_running_loop().time()
+            batch = await self._detector.detect(frame)
+            self._last_frame_detect_seconds = asyncio.get_running_loop().time() - detect_started
         validate_frame_batch_binding(frame, batch)
         if self._configuration_guard is not None:
             self._configuration_guard()
@@ -514,6 +671,8 @@ class HeadlessCameraProcessingWorker:
                     "Tracked source requires a trusted scope transition"
                 )
             return
+        if self._tracked_capture is not None:
+            self._tracked_capture.credential.ensure_current(self._tracked_clock_now())
         if (
             self._current_session_id != batch.session_id
             or self._active_snapshot is not configuration
@@ -728,7 +887,7 @@ class HeadlessCameraProcessingWorker:
                 if staging_queue is not None:
                     # The queued observation may have waited across a configuration change.
                     await check_context()
-                now = datetime.now(UTC)
+                now = self._tracked_clock_now()
                 credential_expiry = datetime.fromisoformat(tracked.credential.expires_at)
                 tracked.credential.ensure_current(now)
                 expires_at = min(

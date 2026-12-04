@@ -261,6 +261,7 @@ def assemble_sessions(
     preview_observers: dict[str, CameraPreviewObserver] | None = None,
     request_tracked_frame_progress: bool = False,
     combined_tracked_frame_delivery: bool = False,
+    tracked_frame_detect_ahead: bool = False,
 ) -> tuple[CameraSession, ...]:
     """Create isolated tracker, poller, outbox, and evidence state per camera."""
 
@@ -272,6 +273,12 @@ def assemble_sessions(
         combined_tracked_frame_delivery and not request_tracked_frame_progress
     ):
         raise CameraRuntimeError("Combined delivery requires explicit request-driven progress")
+    if type(tracked_frame_detect_ahead) is not bool or (
+        tracked_frame_detect_ahead and not request_tracked_frame_progress
+    ):
+        raise CameraRuntimeError(
+            "Detect-ahead scheduling requires explicit request-driven progress"
+        )
     if preview_observers is not None and (
         not isinstance(preview_observers, dict) or preview_observers
     ):
@@ -459,6 +466,7 @@ def assemble_sessions(
             confirm_tracked_before_capture=(
                 tracked_capture is not None and request_tracked_frame_progress
             ),
+            tracked_detect_ahead=(tracked_capture is not None and tracked_frame_detect_ahead),
             analysis_observer=analysis.offer if analysis is not None else None,
             experimental_object_preview=(
                 experimental_model_profile == "unified-ppe-15"

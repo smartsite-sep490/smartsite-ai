@@ -168,6 +168,7 @@ class BackendConfigurationClient:
         backoff_factor: float = DEFAULT_BACKOFF_FACTOR,
         policy_v2: bool = False,
         policy_v21: bool = False,
+        negotiate_policy: bool = False,
     ) -> None:
         if not base_url or not str(base_url).strip():
             raise ValueError("BackendConfigurationClient requires a non-empty base_url")
@@ -214,8 +215,13 @@ class BackendConfigurationClient:
             raise TypeError("policy_v21 must be a boolean")
         if policy_v21 and not policy_v2:
             raise ValueError("policy_v21 requires explicit policy_v2 support")
+        if type(negotiate_policy) is not bool:
+            raise TypeError("negotiate_policy must be a boolean")
+        if negotiate_policy and (not policy_v2 or policy_v21):
+            raise ValueError("Policy negotiation requires an explicit v2 client")
         self._policy_v2 = policy_v2
         self._policy_v21 = policy_v21
+        self._negotiate_policy = negotiate_policy
         self._timeout = timeout if timeout is not None else DEFAULT_TIMEOUT
         self._transport = transport
         self._sleep = sleep_func if sleep_func is not None else asyncio.sleep
@@ -341,7 +347,13 @@ class BackendConfigurationClient:
             expected_external_id: str,
         ) -> ConfigurationBundleResult:
             try:
-                bundle = decoder.from_wire_bytes(payload)
+                if self._negotiate_policy:
+                    try:
+                        bundle = MaskCameraPolicyConfigurationBundle.from_wire_bytes(payload)
+                    except (TypeError, ValueError):
+                        bundle = CameraPolicyConfigurationBundle.from_wire_bytes(payload)
+                else:
+                    bundle = decoder.from_wire_bytes(payload)
             except (TypeError, ValueError):
                 raise BackendConfigurationResponseError(
                     "Backend configuration bundle response body is invalid"

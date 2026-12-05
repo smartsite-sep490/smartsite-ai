@@ -214,7 +214,7 @@ def _secret(environ: Mapping[str, str], name: str) -> SecretStr:
 
 def _load_bindings(
     profile: OperatorProfile, environ: Mapping[str, str], *, selected: bool = False
-) -> tuple[HostManifest, HostConfiguration, bool, bool]:
+) -> tuple[HostManifest, HostConfiguration, bool, bool, bool]:
     scope = (str(profile.site_id), profile.camera_external_id)
     host = HostManifest.model_validate_json(_read_document(profile.host_manifest, 65_536))
     capture_document = json.loads(_read_document(profile.capture_manifest, 16_384))
@@ -250,6 +250,7 @@ def _load_bindings(
         capture,
         camera.assigned_configuration,
         camera.tracked_v17.wire_version == "1.8.0",
+        runtime.mask_tracking_profile_sha256 is not None,
     )
 
 
@@ -270,8 +271,13 @@ def build_operator_app(
     registry_key = _secret(environ, "SMARTSITE_AI_SOURCE_REGISTRY_KEY")
     backend_url = environ["SMARTSITE_AI_BACKEND_INGESTION_URL"]
     # Constructor validates the canonical URL without creating an HTTP client or socket.
-    host, capture, assigned_configuration, mask_policy = _load_bindings(profile, environ)
-    BackendConfigurationClient(backend_url, backend_token, policy_v2=True, policy_v21=mask_policy)
+    host, capture, assigned_configuration, mask_policy, negotiate_policy = _load_bindings(
+        profile, environ
+    )
+    policy_options = {"negotiate_policy": True} if negotiate_policy else {}
+    BackendConfigurationClient(
+        backend_url, backend_token, policy_v2=True, policy_v21=mask_policy, **policy_options
+    )
     origin = f"http://127.0.0.1:{profile.preview_port}"
 
     async def ready(generation_id: str) -> bool:
@@ -283,7 +289,7 @@ def build_operator_app(
         expected: ResumeManifest, generation: Mapping[str, str]
     ) -> ResumeConfiguration:
         client = BackendConfigurationClient(
-            backend_url, backend_token, policy_v2=True, policy_v21=mask_policy
+            backend_url, backend_token, policy_v2=True, policy_v21=mask_policy, **policy_options
         )
         try:
             if assigned_configuration:
@@ -602,7 +608,7 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
     """Own capture first, then inference only for an accepted exact resume binding."""
     values = dict(os.environ if environ is None else environ)
     profile = load_operator_profile(profile_path)
-    host, capture, _assigned_configuration, mask_policy = _load_bindings(
+    host, capture, _assigned_configuration, mask_policy, negotiate_policy = _load_bindings(
         profile, values, selected=True
     )
     source = values["SMARTSITE_AI_SOURCE_RUNTIME_SOURCE"]
@@ -641,6 +647,7 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
             _secret(values, "SMARTSITE_AI_BACKEND_SERVICE_TOKEN"),
             policy_v2=True,
             policy_v21=mask_policy,
+            **({"negotiate_policy": True} if negotiate_policy else {}),
         )
     stop_file = profile.state_directory / "STOP"
     if stop_file.is_symlink() or stop_file.exists():

@@ -68,6 +68,16 @@ The artifact spec, file SHA256 and actual YOLO11 provider metadata must agree.
 The v1.8/v2.1 camera requirements and `UNKNOWN` handling above remain unchanged.
 This is source compatibility, not a claim of accuracy or runtime activation.
 
+For a reviewed shared deployment, a capable host may additionally set
+`maskTrackingProfileSha256` to the reviewed Mask tracking profile hash while
+retaining its v1.7 camera template and existing profile hash. Assigned-camera
+preflight reads the authenticated saved policy: v2.0 keeps v1.7 and its original
+hash; v2.1 selects v1.8 and the explicit Mask hash. The Backend must configure
+that same hash in `profile.additionalProfiles["1.8.0"]` and qualify the expanded
+database fence. Physical and browser camera children inherit this opt-in;
+users do not select an AI host or edit environment variables per camera.
+Selection never changes the parent template, camera policy or authorization.
+
 The Nov26 supplement contains no Mask, Harness or Hook classes.
 Harness and Hook object evidence must never imply correct wearing, safe anchorage
 or missing-PPE findings. Filtering unsupported families from the immutable v1

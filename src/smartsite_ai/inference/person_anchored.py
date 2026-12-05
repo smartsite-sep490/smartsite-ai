@@ -8,9 +8,12 @@ from smartsite_ai.inference.models import DetectionBatch, NormalizedDetection
 from smartsite_ai.inference.ppe_profiles import (
     LEGACY_PPE_5_PROFILE,
     MASK_ONLY_SUPPLEMENT_CLASSES,
+    MASK_SUPPLEMENT_PROFILES,
+    MASK_TWO_CLASS_MAP,
     NOV26_12_CLASS_MAP,
     UNIFIED_PPE_15_PROFILE,
     YOLOE_PRESENT_MHH_3_CANONICAL_MAP,
+    MaskSupplementProfile,
 )
 from smartsite_ai.inference.protocol import DetectorProtocol
 from smartsite_ai.ingestion.envelope import FrameEnvelope
@@ -277,32 +280,50 @@ class PresentOnlyObjectSupplementDetector:
 
 
 class Unified15MaskOnlySupplementDetector:
-    """Filter a validated unified-15 detector strictly to Mask (11) and NO-Mask (12).
+    """Map an explicitly selected source taxonomy to Mask (11) and NO-Mask (12).
 
-    Validates all source labels against ``UNIFIED_PPE_15_PROFILE.class_map`` and drops
-    classes ``0..10``, ``13``, and ``14`` so baseline 5 PPE families and YOLOE Harness/Hook
-    evidence remain untouched. Exposing this adapter does not qualify any checkpoint.
+    Defaults to validated unified-15, dropping all non-Mask classes. The explicit
+    ``mask-two-class`` profile maps source 0/1 to canonical 11/12 and rejects other
+    labels. Neither profile changes the core detector or qualifies a checkpoint.
     """
 
     _MASK_CLASS_IDS: ClassVar[frozenset[int]] = frozenset(
         class_id for class_id, _name in MASK_ONLY_SUPPLEMENT_CLASSES
     )
 
-    def __init__(self, detector: DetectorProtocol) -> None:
+    def __init__(
+        self, detector: DetectorProtocol, *, profile: MaskSupplementProfile = "unified15-mask-only"
+    ) -> None:
+        if profile not in MASK_SUPPLEMENT_PROFILES:
+            raise ValueError("unsupported mask supplement PPE profile")
         self._detector = detector
+        self._profile = profile
 
     async def detect(self, frame: FrameEnvelope) -> DetectionBatch:
         raw = await self._detector.detect(frame)
         PersonAnchoredPpeDetector._require_frame(raw, frame)
-        expected = dict(UNIFIED_PPE_15_PROFILE.class_map)
+        two_class = self._profile == "mask-two-class"
+        expected = dict(MASK_TWO_CLASS_MAP if two_class else UNIFIED_PPE_15_PROFILE.class_map)
         filtered: list[NormalizedDetection] = []
         for detection in raw.detections:
             if expected.get(detection.class_id) != detection.class_name:
-                raise ValueError("Mask supplement class mapping must match unified-ppe-15")
-            if detection.class_id in self._MASK_CLASS_IDS:
+                raise ValueError(
+                    "Mask supplement class mapping must match "
+                    + ("mask-two-class" if two_class else "unified-ppe-15")
+                )
+            if two_class:
+                filtered.append(
+                    NormalizedDetection(
+                        class_id=11 + detection.class_id,
+                        class_name=detection.class_name,
+                        confidence=detection.confidence,
+                        bounding_box=detection.bounding_box,
+                    )
+                )
+            elif detection.class_id in self._MASK_CLASS_IDS:
                 filtered.append(detection)
         provenance = {
-            "adapter": "unified15-mask-only-v1",
+            "adapter": self._profile + "-v1",
             "source": [raw.model_artifact_id, raw.model_version, raw.model_sha256],
         }
         digest = hashlib.sha256(
@@ -310,7 +331,7 @@ class Unified15MaskOnlySupplementDetector:
         ).hexdigest()
         return DetectionBatch.from_frame(
             frame,
-            model_artifact_id="unified15-mask-only-supplement",
+            model_artifact_id=self._profile + "-supplement",
             model_version="v1",
             model_sha256=digest,
             detections=tuple(filtered),

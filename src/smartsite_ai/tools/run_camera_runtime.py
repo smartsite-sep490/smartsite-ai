@@ -440,7 +440,9 @@ async def _run_manifest_report(
                 )
                 if not isinstance(loaded_mask_supplement_runner, UltralyticsYoloRunner):
                     raise TypeError("runtime mask supplement loader returned an unexpected runner")
-                supplements.append(Unified15MaskOnlySupplementDetector(raw_mask))
+                supplements.append(
+                    Unified15MaskOnlySupplementDetector(raw_mask, profile=mask_profile)
+                )
             if bound.present_only_object_model_spec is not None:
                 present_profile = bound.manifest.present_only_object_model_profile
                 if present_profile is None:

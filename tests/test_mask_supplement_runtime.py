@@ -929,8 +929,9 @@ async def test_composed_v18_preflight_assembly_wire_and_preview_preserve_250ms_a
     assert encode_analysis_frame(af)  # smoke JPEG+metadata encoding succeeds
 
 
+@pytest.mark.parametrize("preview_v2", [False, True])
 def test_run_camera_runtime_loads_mask_suppresses_yoloe_mask_and_cleans_up(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preview_v2: bool
 ) -> None:
     core_spec, person_spec = _write_core_and_person_specs(tmp_path)
     nov26_spec = _write_nov26_spec(tmp_path)
@@ -1051,16 +1052,34 @@ def test_run_camera_runtime_loads_mask_suppresses_yoloe_mask_and_cleans_up(
 
     monkeypatch.setattr(run_camera_runtime, "preflight_manifest", _fake_preflight)
 
+    lane_calls: list[object] = []
+    original_lane = run_camera_runtime.PriorityDetectorLane
+
+    def make_lane(detector: Any) -> Any:
+        lane_calls.append(detector)
+        return original_lane(detector)
+
+    async def fake_preview(plan: Any, *_args: Any, **_kwargs: Any) -> Any:
+        return await run_camera_runtime.execute_runtime(
+            plan, check_cameras=(("cam-1", CAMERA_EXT),)
+        )
+
+    monkeypatch.setattr(run_camera_runtime, "PriorityDetectorLane", make_lane)
+    monkeypatch.setattr(run_camera_runtime, "run_with_camera_preview", fake_preview)
     settings = Settings(
         _env_file=None,
         backend_ingestion_url="http://127.0.0.1:3001/api/v1/ai/observations",
         backend_service_token="test-token-123456",
+        preview_object_overlay_v2=preview_v2,
+        preview_service_token="test-preview-token-123456",
     )
+    runtime_options = {"preview_port": 62099} if preview_v2 else {"check_only": True}
     report = asyncio.run(
         run_camera_runtime._run_manifest_report(  # noqa: SLF001
-            manifest_path, settings=settings, check_only=True
+            manifest_path, settings=settings, **runtime_options
         )
     )
+    assert len(lane_calls) == int(preview_v2)
     assert report.cameras[0].status == "configuration_checked"
     assert captured_yoloe_include_mask == [False]
     assert set(events_order) == {
@@ -1081,7 +1100,7 @@ def test_run_camera_runtime_loads_mask_suppresses_yoloe_mask_and_cleans_up(
     with pytest.raises(DetectorUnavailableError, match="boom"):
         asyncio.run(
             run_camera_runtime._run_manifest_report(  # noqa: SLF001
-                manifest_path, settings=settings, check_only=True
+                manifest_path, settings=settings, **runtime_options
             )
         )
     assert {"close:core", "close:nov26", "close:mask", "close:yoloe"} <= set(events_order)

@@ -1217,6 +1217,8 @@ def _setup_mixed_v17_v18_manifest(tmp_path: Path):
     cred2_file = tmp_path / "cred2.json"
     cred1_file.write_text(json.dumps(cred1_payload), encoding="utf-8")
     cred2_file.write_text(json.dumps(cred2_payload), encoding="utf-8")
+    cred1_file.chmod(0o600)
+    cred2_file.chmod(0o600)
 
     manifest_doc = {
         "schemaVersion": "1",

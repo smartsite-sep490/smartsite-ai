@@ -99,8 +99,8 @@ class SiteSourceOperators:
     def __init__(self, profile_path: Path, environ: Mapping[str, str]) -> None:
         self.profile = load_operator_profile(profile_path)
         self.environ = dict(environ)
-        self.host, self.capture, _assigned_configuration, _mask_policy = _load_bindings(
-            self.profile, environ
+        self.host, self.capture, _assigned_configuration, _mask_policy, _negotiate_policy = (
+            _load_bindings(self.profile, environ)
         )
         self.site = str(self.profile.site_id).lower()
         self.global_site_scope = has_global_site_scope(self.host.scopes)

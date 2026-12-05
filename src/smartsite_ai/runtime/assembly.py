@@ -30,7 +30,10 @@ from smartsite_ai.ingestion.queue import PreviewFrameQueue
 from smartsite_ai.ingestion.status import StreamState
 from smartsite_ai.ingestion.worker import StreamWorker
 from smartsite_ai.integrations.backend_client import BackendClient
-from smartsite_ai.integrations.backend_configuration_client import BackendConfigurationClient
+from smartsite_ai.integrations.backend_configuration_client import (
+    BackendConfigurationClient,
+    ConfigurationBundleResult,
+)
 from smartsite_ai.integrations.configuration_poller import CameraConfigurationPoller
 from smartsite_ai.integrations.frame_evidence_upload import TrackedFrameEvidenceUploader
 from smartsite_ai.integrations.outbox import OutboxDispatcher, SqliteEventOutbox
@@ -124,6 +127,7 @@ async def preflight_manifest(
     configuration_client_factory: ConfigurationClientFactory,
     policy_v2_client_factory: ConfigurationClientFactory | None = None,
     policy_v21_client_factory: ConfigurationClientFactory | None = None,
+    negotiated_policy_client_factory: ConfigurationClientFactory | None = None,
     generation_override: WorkerGenerationCredential | None = None,
     browser_capture_lease: UUID | None = None,
     check_only: bool = False,
@@ -148,13 +152,17 @@ async def preflight_manifest(
                 raise CameraRuntimeError("Source-control generation binding is invalid")
             generation_override.ensure_current(datetime.now(UTC))
         for camera in bound.cameras:
+            mask_profile = getattr(bound.manifest, "mask_tracking_profile_sha256", None)
+            negotiating = mask_profile is not None
             tracked = camera.entry.tracked_v17 is not None
             wire_version = (
                 getattr(camera.entry.tracked_v17, "wire_version", "1.7.0") if tracked else "1.7.0"
             )
             is_v18 = tracked and wire_version == "1.8.0"
             factory = (
-                policy_v21_client_factory
+                negotiated_policy_client_factory
+                if negotiating
+                else policy_v21_client_factory
                 if is_v18
                 else policy_v2_client_factory
                 if tracked
@@ -192,6 +200,41 @@ async def preflight_manifest(
                             "Assigned configuration requires a worker generation"
                         )
                     client.bind_assigned_configuration(camera.entry.tracked_v17.site_id, generation)
+                if negotiating:
+                    if not tracked or not camera.entry.assigned_configuration or generation is None:
+                        raise CameraRuntimeError(
+                            "Policy negotiation requires assigned camera credentials"
+                        )
+                    selected = await client.fetch_bundle(
+                        camera.entry.camera_id,
+                        expected_camera_external_id=camera.camera_external_id,
+                    )
+                    if not isinstance(selected, ConfigurationBundleResult) or not isinstance(
+                        selected.bundle,
+                        (CameraPolicyConfigurationBundle, MaskCameraPolicyConfigurationBundle),
+                    ):
+                        raise CameraRuntimeError("Negotiated camera policy is unavailable")
+                    if (
+                        selected.bundle.camera_id != str(camera.entry.camera_id)
+                        or selected.bundle.camera_external_id != camera.camera_external_id
+                    ):
+                        raise CameraRuntimeError("Negotiated camera policy scope changed")
+                    is_v18 = isinstance(selected.bundle, MaskCameraPolicyConfigurationBundle)
+                    selected_tracking = camera.entry.tracked_v17.model_copy(
+                        update={
+                            "wire_version": "1.8.0" if is_v18 else "1.7.0",
+                            "profile_sha256": mask_profile
+                            if is_v18
+                            else camera.entry.tracked_v17.profile_sha256,
+                        }
+                    )
+                    camera = BoundCamera(
+                        camera.entry.model_copy(update={"tracked_v17": selected_tracking}),
+                        source=camera.source,
+                        source_config=camera.source_config,
+                        outbox=camera.outbox,
+                        evidence_dir=camera.evidence_dir,
+                    )
                 if generation is not None and not check_only:
                     await SqliteEventOutbox(camera.outbox).claim_worker_session(
                         camera.entry.camera_id,

@@ -356,6 +356,17 @@ async def _run_manifest_report(
             policy_v21_client_factory=lambda: BackendConfigurationClient.from_settings(
                 runtime_settings, policy_v2=True, policy_v21=True
             ),
+            **(
+                {
+                    "negotiated_policy_client_factory": lambda: (
+                        BackendConfigurationClient.from_settings(
+                            runtime_settings, policy_v2=True, negotiate_policy=True
+                        )
+                    )
+                }
+                if bound.manifest.mask_tracking_profile_sha256 is not None
+                else {}
+            ),
             generation_override=generation_override,
             **(
                 {"browser_capture_lease": browser_assignment.lease_id} if browser_assignment else {}

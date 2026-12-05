@@ -195,6 +195,9 @@ class CameraRuntimeManifest(_StrictModel):
     mask_supplement_model_profile: MaskSupplementProfile | None = Field(
         default=None, alias="maskSupplementModelProfile"
     )
+    mask_tracking_profile_sha256: str | None = Field(
+        default=None, alias="maskTrackingProfileSha256", pattern=r"^[0-9a-f]{64}$"
+    )
     present_only_object_model_spec: str | None = Field(
         default=None, alias="presentOnlyObjectModelSpec", min_length=1, max_length=1024
     )
@@ -255,6 +258,14 @@ class CameraRuntimeManifest(_StrictModel):
             or not _is_portable_absolute_path(self.mask_supplement_model_spec)
         ):
             raise ValueError("camera runtime manifest is invalid")
+        if self.mask_tracking_profile_sha256 is not None and (
+            self.mask_supplement_model_profile not in MASK_SUPPLEMENT_PROFILES
+            or any(
+                camera.tracked_v17 is None or camera.tracked_v17.wire_version != "1.7.0"
+                for camera in self.cameras
+            )
+        ):
+            raise ValueError("Negotiated Mask policy requires a capable v1.7 host template")
         has_v18_mask_capability = (
             self.experimental_model_profile == "unified-ppe-15"
             or self.mask_supplement_model_profile in MASK_SUPPLEMENT_PROFILES

@@ -1281,3 +1281,40 @@ advance sequence only for actual images. This is not a reconnect or generation r
 persistent read failure still reaches the existing worker failure/recovery path. REPLAY
 EOF and browser-uplink capture are unchanged. Native decoder/socket stalls have their own
 I/O timeout and are not made bounded by these retry pauses.
+
+## Offline reconciliation after a database restore
+
+A restored Backend may name an older current generation than the stopped host's
+persisted capture journal. Normal resume deliberately rejects that mismatch.
+A privileged local operator can archive the complete stopped runtime state and
+write an encrypted `restoreRecovery` attestation into the source registry while
+all capture leases are released. This is an offline operator operation, with no
+HTTP field or endpoint that creates the attestation.
+
+The attestation binds the exact resume command, restored Backend generation and
+session, actual prior host generation and session, Site/camera, accepted source,
+configuration/view/bundle, archive-manifest digest and database-proof digest.
+It expires within 120 seconds. The same-command PREPARED path checks those
+bindings, the unchanged archive manifest, the actual persisted prior generation
+and released capture leases. Commit checks them again before starting the fresh
+Backend-issued generation. The old generation credential is retained as actual
+local history; no credential for the restored owner is fabricated. PREPARED's
+`currentGenerationId` is the Backend owner to retire, never a claim that the host
+ran that generation. Successful start retains the consumed proof in encrypted
+history and subsequent resumes use the ordinary path.
+If that fresh start fails, only the existing trusted failed-start reconciliation
+can retire the active proof, recording `FAILED_START_RECONCILED` after confirming
+the actual failed generation stopped. A fresh ordinary resume can then recover
+that generation; denied reconciliation preserves the active proof and journal.
+
+The Backend's existing scoped Site Manager resume remains responsible for
+canonical generation renewal and credential delivery. An expired or changed
+proof requires a new offline review; retrying another command cannot use it.
+This mechanism does not prove deployed inference or alert delivery.
+
+This is a bounded manual repair, not automatic crash recovery. If Backend
+issuance commits before host commit is confirmed, the new Backend owner may
+conflict with the still-PREPARED restored-owner request. Preserve the encrypted
+journal and credential artifacts and reconcile them manually; retries must not
+mint another owner or claim idempotent success. Proof expiry also leaves the
+existing state intact for review, rather than extending or bypassing its TTL.

@@ -13,6 +13,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from smartsite_ai.inference.ppe_profiles import (
+    MASK_SUPPLEMENT_PROFILES,
     ExperimentalPpeProfile,
     MaskSupplementProfile,
     PresentOnlyObjectProfile,
@@ -256,7 +257,7 @@ class CameraRuntimeManifest(_StrictModel):
             raise ValueError("camera runtime manifest is invalid")
         has_v18_mask_capability = (
             self.experimental_model_profile == "unified-ppe-15"
-            or self.mask_supplement_model_profile == "unified15-mask-only"
+            or self.mask_supplement_model_profile in MASK_SUPPLEMENT_PROFILES
         )
         if (
             any(

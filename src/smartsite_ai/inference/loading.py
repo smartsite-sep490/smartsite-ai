@@ -34,6 +34,7 @@ from smartsite_ai.inference.artifacts import (
 )
 from smartsite_ai.inference.ppe_profiles import (
     LEGACY_PPE_5_PROFILE,
+    MASK_TWO_CLASS_MAP,
     NATIVE_PPE_10_PROFILE,
     NOV26_12_CLASS_MAP,
     UNIFIED_PPE_15_PROFILE,
@@ -195,6 +196,10 @@ class _ArtifactSpecDocument(_StrictFrozenModel):
         cls, value: dict[str, str], info: ValidationInfo
     ) -> dict[str, str]:
         context = info.context or {}
+        if context.get("taxonomy") == "mask-two-class":
+            if value != {str(key): name for key, name in MASK_TWO_CLASS_MAP}:
+                raise ValueError("classMap must match the exact mask-two-class taxonomy")
+            return value
         if context.get("taxonomy") == "coco-80-person":
             if value != _CANONICAL_COCO_80_JSON_CLASS_MAP:
                 raise ValueError("classMap must match the exact canonical COCO 80 taxonomy")
@@ -333,8 +338,10 @@ def load_supplemental_artifact_spec(
 def load_mask_supplement_artifact_spec(
     path: Path, *, profile: MaskSupplementProfile = "unified15-mask-only"
 ) -> ModelArtifactSpec:
-    """Read a strict opt-in unified-15 artifact spec used solely for Mask/NO-Mask classes."""
+    """Read an explicit source taxonomy used solely for canonical Mask/NO-Mask evidence."""
 
+    if profile == "mask-two-class":
+        return _load_validated_spec(path, context={"taxonomy": "mask-two-class"})
     if profile != "unified15-mask-only":
         raise ArtifactValidationError("unsupported mask supplement PPE profile")
     return _load_validated_spec(path, context={"experimental_profile": "unified-ppe-15"})
@@ -610,7 +617,7 @@ def load_yolo11_mask_supplement_detector(
     runner_factory: RunnerFactory,
     profile: MaskSupplementProfile = "unified15-mask-only",
 ) -> LoadedDetectorStack:
-    """Verify and load an opted-in YOLO11 unified-15 checkpoint for Mask/NO-Mask filtering."""
+    """Verify and load an opted-in YOLO11 checkpoint with its exact Mask source taxonomy."""
 
     spec = load_mask_supplement_artifact_spec(path, profile=profile)
     return load_detector_artifact(

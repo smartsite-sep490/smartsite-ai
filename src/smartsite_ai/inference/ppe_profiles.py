@@ -6,7 +6,9 @@ from typing import Literal
 ExperimentalPpeProfile = Literal["native-ppe-10", "unified-ppe-15"]
 SupplementalPpeProfile = Literal["nov26-12"]
 PresentOnlyObjectProfile = Literal["yoloe-present-mhh-3"]
-MaskSupplementProfile = Literal["unified15-mask-only"]
+MaskSupplementProfile = Literal["unified15-mask-only", "mask-two-class"]
+MASK_SUPPLEMENT_PROFILES = ("unified15-mask-only", "mask-two-class")
+MASK_TWO_CLASS_MAP = ((0, "Mask"), (1, "NO-Mask"))
 
 MASK_ONLY_SUPPLEMENT_CLASSES: tuple[tuple[int, str], ...] = (
     (11, "Mask"),
@@ -163,7 +165,7 @@ def composed_runtime_capabilities(
     elif supplement_model_profile is not None:
         raise ValueError("unsupported supplemental PPE profile")
 
-    if mask_supplement_model_profile == "unified15-mask-only":
+    if mask_supplement_model_profile in MASK_SUPPLEMENT_PROFILES:
         if supplement_model_profile != "nov26-12" or not supplement_emit_negatives:
             raise ValueError("mask supplement profile requires nov26-12 with emit_negatives=True")
         wearer_items.append("MASK")
@@ -171,7 +173,7 @@ def composed_runtime_capabilities(
         raise ValueError("unsupported mask supplement PPE profile")
 
     if present_only_object_model_profile == "yoloe-present-mhh-3":
-        if mask_supplement_model_profile == "unified15-mask-only":
+        if mask_supplement_model_profile in MASK_SUPPLEMENT_PROFILES:
             preview_only_items.extend(("FULL_BODY_HARNESS", "LANYARD_HOOK"))
         else:
             preview_only_items.extend(("MASK", "FULL_BODY_HARNESS", "LANYARD_HOOK"))
@@ -182,7 +184,7 @@ def composed_runtime_capabilities(
         core_profile=LEGACY_PPE_5_PROFILE.name,
         wearer_policy_items=tuple(wearer_items),
         object_preview_only_items=tuple(preview_only_items),
-        supports_v18_mask_wire=mask_supplement_model_profile == "unified15-mask-only",
+        supports_v18_mask_wire=mask_supplement_model_profile in MASK_SUPPLEMENT_PROFILES,
     )
 
 

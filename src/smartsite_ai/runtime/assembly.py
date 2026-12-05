@@ -16,6 +16,7 @@ from smartsite_ai.domain.mask_policy_configuration_bundle import MaskCameraPolic
 from smartsite_ai.domain.policy_configuration_bundle import CameraPolicyConfigurationBundle
 from smartsite_ai.evidence.local_publisher import LocalEvidencePublisher
 from smartsite_ai.inference.ppe_profiles import (
+    MASK_SUPPLEMENT_PROFILES,
     ExperimentalPpeProfile,
     MaskSupplementProfile,
     PresentOnlyObjectProfile,
@@ -80,7 +81,7 @@ def _ppe_pipeline_for_runtime(
     present_only_object_model_profile: PresentOnlyObjectProfile | None = None,
     mask_supplement_model_profile: MaskSupplementProfile | None = None,
 ) -> PpePipeline:
-    if mask_supplement_model_profile not in (None, "unified15-mask-only"):
+    if mask_supplement_model_profile not in (None, *MASK_SUPPLEMENT_PROFILES):
         raise CameraRuntimeError("unsupported mask supplement PPE profile")
     if mask_supplement_model_profile is not None and (
         experimental_model_profile is not None
@@ -92,7 +93,7 @@ def _ppe_pipeline_for_runtime(
         )
     if present_only_object_model_profile is not None and (
         experimental_model_profile is not None
-        or (allow_mask and mask_supplement_model_profile != "unified15-mask-only")
+        or (allow_mask and mask_supplement_model_profile not in MASK_SUPPLEMENT_PROFILES)
     ):
         raise CameraRuntimeError(
             "Present-only object profile cannot combine with experimental or v1.8 Mask profiles"
@@ -102,7 +103,7 @@ def _ppe_pipeline_for_runtime(
             allow_mask
             and (
                 not supplement_emit_negatives
-                or mask_supplement_model_profile != "unified15-mask-only"
+                or mask_supplement_model_profile not in MASK_SUPPLEMENT_PROFILES
             )
         ):
             raise CameraRuntimeError(
@@ -319,7 +320,7 @@ def assemble_sessions(
         raise CameraRuntimeError("unsupported supplemental PPE profile")
     if present_only_object_model_profile not in (None, "yoloe-present-mhh-3"):
         raise CameraRuntimeError("unsupported present-only object profile")
-    if mask_supplement_model_profile not in (None, "unified15-mask-only"):
+    if mask_supplement_model_profile not in (None, *MASK_SUPPLEMENT_PROFILES):
         raise CameraRuntimeError("unsupported mask supplement PPE profile")
     if type(supplement_emit_negatives) is not bool:
         raise CameraRuntimeError("supplement_emit_negatives must be a boolean")
@@ -553,7 +554,7 @@ def assemble_sessions(
             experimental_object_preview=(
                 experimental_model_profile == "unified-ppe-15"
                 or supplement_model_profile == "nov26-12"
-                or mask_supplement_model_profile == "unified15-mask-only"
+                or mask_supplement_model_profile in MASK_SUPPLEMENT_PROFILES
                 or present_only_object_model_profile == "yoloe-present-mhh-3"
             ),
             delivery_context_provider=plan.poller.snapshot_delivery_context

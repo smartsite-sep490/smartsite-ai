@@ -60,6 +60,14 @@ support for a practical demo; model accuracy and live runtime acceptance remain
 unverified. An optional `yoloe-present-mhh-3` supplement suppresses its duplicate
 Mask proposals and retains Harness/Hook positive object evidence only.
 
+An existing two-class Mask checkpoint can instead opt into
+`maskSupplementModelProfile: "mask-two-class"`. This profile requires the exact
+source labels `0: Mask`, `1: NO-Mask` and remaps them to canonical `11: Mask`,
+`12: NO-Mask`; a unified-15 artifact is rejected under this profile and vice versa.
+The artifact spec, file SHA256 and actual YOLO11 provider metadata must agree.
+The v1.8/v2.1 camera requirements and `UNKNOWN` handling above remain unchanged.
+This is source compatibility, not a claim of accuracy or runtime activation.
+
 The Nov26 supplement contains no Mask, Harness or Hook classes.
 Harness and Hook object evidence must never imply correct wearing, safe anchorage
 or missing-PPE findings. Filtering unsupported families from the immutable v1

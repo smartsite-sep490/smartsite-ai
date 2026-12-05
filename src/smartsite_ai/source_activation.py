@@ -295,6 +295,13 @@ class SourceActivator:
             currentGenerationId=failed_generation_id,
             reconciledFailedGenerationId=failed_generation_id,
         )
+        if "restoreRecovery" in reconciled:
+            reconciled["failedRestoreRecovery"] = {
+                "outcome": "FAILED_START_RECONCILED",
+                "failedGenerationId": failed_generation_id,
+                "reconciledAt": self.clock().isoformat(),
+                "proof": reconciled.pop("restoreRecovery"),
+            }
         self.registry.write(scope, reconciled)
         return reconciled
 
@@ -538,6 +545,100 @@ class SourceActivator:
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
         await driver.verify_unowned_capture_released(scope, source=source)
 
+    async def _verify_restore_recovery(
+        self, scope: Scope, row: dict[str, object], request: ResumePrepare
+    ) -> ResumeBinding:
+        # Only the privileged offline writer can create this encrypted registry attestation.
+        try:
+            proof = row.get("restoreRecovery")
+            keys = {
+                "schemaVersion",
+                "preparedAt",
+                "expiresAt",
+                "commandId",
+                "requestSha256",
+                "siteId",
+                "cameraExternalId",
+                "sourceSha256",
+                "oldGenerationBinding",
+                "restoredGenerationBinding",
+                "configuration",
+                "archiveSha256",
+                "archiveManifestPath",
+                "databaseProofSha256",
+            }
+            if not isinstance(proof, dict) or set(proof) != keys:
+                raise ValueError()
+            source = row.get("source")
+            prior = row.get("generation")
+            old = ResumeBinding.model_validate(proof["oldGenerationBinding"])
+            restored = ResumeBinding.model_validate(proof["restoredGenerationBinding"])
+            prepared = datetime.fromisoformat(proof["preparedAt"])
+            expires = datetime.fromisoformat(proof["expiresAt"])
+            fingerprint = hashlib.sha256(request.model_dump_json().encode()).hexdigest()
+            if (
+                type(proof["schemaVersion"]) is not int
+                or proof["schemaVersion"] != 1
+                or row.get("state") != "PREPARED"
+                or row.get("operation") != "RESUME"
+                or row.get("commandId") != request.commandId
+                or proof["commandId"] != request.commandId
+                or proof["requestSha256"] != fingerprint
+                or row.get("requestHash") != fingerprint
+                or proof["siteId"] != scope[0]
+                or proof["cameraExternalId"] != scope[1]
+                or not isinstance(source, str)
+                or not source
+                or proof["sourceSha256"] != hashlib.sha256(source.encode()).hexdigest()
+                or row.get("sourceKind") != "LIVE"
+                or type(row.get("sourceRevision")) is not int
+                or row["sourceRevision"] != request.expectedRevision
+                or restored != request.generationBinding
+                or old.cameraId != restored.cameraId
+                or old.workerGenerationId == restored.workerGenerationId
+                or old.streamSessionId == restored.streamSessionId
+                or row.get("currentGenerationId") != restored.workerGenerationId
+                or not isinstance(prior, dict)
+                or prior.get("workerGenerationId") != old.workerGenerationId
+                or prior.get("streamSessionId") != old.streamSessionId
+                or proof["configuration"] != request.configuration.model_dump()
+                or prepared.utcoffset() != timedelta(0)
+                or expires.utcoffset() != timedelta(0)
+                or not prepared <= self.clock() < expires
+                or not timedelta(0) < expires - prepared <= timedelta(seconds=120)
+            ):
+                raise ValueError()
+            for name in ("archiveSha256", "databaseProofSha256"):
+                digest = proof[name]
+                if (
+                    not isinstance(digest, str)
+                    or len(digest) != 64
+                    or any(c not in "0123456789abcdef" for c in digest)
+                ):
+                    raise ValueError()
+            archive = Path(proof["archiveManifestPath"])
+            if not archive.is_absolute() or archive.resolve(strict=True) != archive.absolute():
+                raise ValueError()
+            if any(part.is_symlink() or part.is_junction() for part in (archive, *archive.parents)):
+                raise ValueError()
+            with archive.open("rb") as saved:
+                raw = saved.read(1_000_001)
+            if len(raw) > 1_000_000 or hashlib.sha256(raw).hexdigest() != proof["archiveSha256"]:
+                raise ValueError()
+            driver = self._resume_driver(scope)
+            if (
+                not isinstance(driver, StoppedOwnerResumeDriver)
+                or not driver.supports_stopped_owner_resume(scope)
+                or not driver.can_resume_stopped_owner(scope, source, old)
+                or await self.driver.generation_id(scope) != old.workerGenerationId
+                or await self.driver.is_running(scope, old.workerGenerationId)
+            ):
+                raise ValueError()
+            await driver.verify_unowned_capture_released(scope, source=source)
+            return old
+        except (ValueError, TypeError, KeyError, OSError):
+            raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED") from None
+
     async def prepare_resume(self, scope: Scope, request: ResumePrepare) -> dict[str, object]:
         # Revalidate even callers using model_copy/model_construct; freeze before awaiting.
         request = ResumePrepare.model_validate(request.model_dump())
@@ -559,6 +660,9 @@ class SourceActivator:
                         scope, row
                     ) or not await self.driver.is_running(scope, str(row["currentGenerationId"])):
                         raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+                    return self._public(row)
+                if "restoreRecovery" in row:
+                    await self._verify_restore_recovery(scope, row, request)
                     return self._public(row)
                 source = row.get("source")
                 if (
@@ -647,6 +751,13 @@ class SourceActivator:
                 workerGenerationId=generation["workerGenerationId"],
                 streamSessionId=generation["streamSessionId"],
             )
+            if "restoreRecovery" in row:
+                old = await self._verify_restore_recovery(scope, row, request)
+                if (
+                    binding.workerGenerationId == old.workerGenerationId
+                    or binding.streamSessionId == old.streamSessionId
+                ):
+                    raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
             expiry = datetime.fromisoformat(generation["expiresAt"])
             if (
                 expiry.tzinfo is None
@@ -666,6 +777,8 @@ class SourceActivator:
             await driver.start_resume(scope, str(row["source"]), generation, manifest)
             if not await self.driver.is_running(scope, binding.workerGenerationId):
                 raise SourceActivationError("SOURCE_NOT_RUNNING")
+            if "restoreRecovery" in row:
+                row["completedRestoreRecovery"] = row.pop("restoreRecovery")
             row.update(state="RUNNING", currentGenerationId=binding.workerGenerationId)
             self.registry.write(scope, row)
             return self._public(row)

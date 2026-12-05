@@ -13,6 +13,7 @@ from test_policy_configuration_bundle import packet as bundle_packet
 from test_tracked_policy_pipeline import pipeline, policy_bundle
 from test_tracked_transport import packet
 
+import smartsite_ai.processing_worker as processing_worker_module
 from smartsite_ai.config import Settings
 from smartsite_ai.core.canonical_hash import compute_canonical_payload_hash
 from smartsite_ai.core.region_configuration_store import RegionConfigurationStore
@@ -1639,8 +1640,33 @@ def test_operator_and_browser_child_env_allowlists_forward_detect_ahead(tmp_path
 @pytest.mark.anyio
 async def test_paced_detect_ahead_overlaps_slow_deliveries_while_keeping_250ms_freshness(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ):
-    fix = await _make_fixture(tmp_path)
+    # Model camera/delivery latency independently of CI disk and scheduler pauses.
+    # Only the worker's clock reads change; asyncio scheduling/timeouts remain real.
+    modeled_seconds = 0.0
+    wall_origin = datetime.now(UTC)
+
+    def clock() -> datetime:
+        return wall_origin + timedelta(seconds=modeled_seconds)
+
+    async def modeled_sleep(seconds: float) -> None:
+        nonlocal modeled_seconds
+        deadline = modeled_seconds + seconds
+        await asyncio.sleep(seconds)
+        modeled_seconds = max(modeled_seconds, deadline)
+
+    monkeypatch.setattr(
+        processing_worker_module,
+        "asyncio",
+        SimpleNamespace(
+            **(
+                vars(asyncio)
+                | {"get_running_loop": lambda: SimpleNamespace(time=lambda: modeled_seconds)}
+            )
+        ),
+    )
+    fix = await _make_fixture(tmp_path, clock=clock)
     parts_by_frame: dict[str, list[dict]] = {}
     delivered_sequences: list[str] = []
     preview_sequences: list[int] = []
@@ -1675,7 +1701,7 @@ async def test_paced_detect_ahead_overlaps_slow_deliveries_while_keeping_250ms_f
             if seq in (4, 5, 6):
                 await asyncio.wait_for(overlap_verified[seq - 1].wait(), timeout=2.0)
             try:
-                await asyncio.sleep(0.050)
+                await modeled_sleep(0.050)
                 return fix.template.model_copy(
                     update={
                         "camera_external_id": source.camera_external_id,
@@ -1706,7 +1732,7 @@ async def test_paced_detect_ahead_overlaps_slow_deliveries_while_keeping_250ms_f
                 max_unsealed_count = max(max_unsealed_count, len(ready_items))
                 if seq_int == 1:
                     await asyncio.wait_for(detect_entered[2].wait(), timeout=2.0)
-                    await asyncio.sleep(0.28)
+                    await modeled_sleep(0.28)
                 elif seq_int in (3, 4, 5):
                     deliver_started[seq_int].set()
                     await asyncio.wait_for(detect_entered[seq_int + 1].wait(), timeout=2.0)
@@ -1715,7 +1741,7 @@ async def test_paced_detect_ahead_overlaps_slow_deliveries_while_keeping_250ms_f
                     )
                     max_unsealed_count = max(max_unsealed_count, len(ready_during))
                     overlap_verified[seq_int].set()
-                    await asyncio.sleep(0.075)
+                    await modeled_sleep(0.075)
                 delivered_sequences.append(seq_str)
                 return _combined_response(request, fix.context, fix.scope, parts_by_frame)
             finally:
@@ -1728,7 +1754,7 @@ async def test_paced_detect_ahead_overlaps_slow_deliveries_while_keeping_250ms_f
         next_seq += 1
         if next_seq > 6:
             raise QueueClosedError("done")
-        captured_monotonic[next_seq] = asyncio.get_running_loop().time()
+        captured_monotonic[next_seq] = modeled_seconds
         return fix.make_frame(next_seq)
 
     stream = SimpleNamespace(
@@ -1746,9 +1772,7 @@ async def test_paced_detect_ahead_overlaps_slow_deliveries_while_keeping_250ms_f
     def on_preview(af):
         seq = af.frame.sequence_number
         preview_sequences.append(seq)
-        preview_ages_seconds.append(
-            (seq, asyncio.get_running_loop().time() - captured_monotonic[seq])
-        )
+        preview_ages_seconds.append((seq, modeled_seconds - captured_monotonic[seq]))
 
     async with BackendClient(
         "https://backend.example",
@@ -1797,7 +1821,9 @@ async def test_paced_detect_ahead_overlaps_slow_deliveries_while_keeping_250ms_f
             start_delay_seconds: float = 0.0,
             wake_event: asyncio.Event | None = None,
         ):
+            nonlocal modeled_seconds
             observed_start_delays.append(start_delay_seconds)
+            modeled_seconds += start_delay_seconds
             return await orig_detect_ahead_one(
                 start_delay_seconds=start_delay_seconds,
                 wake_event=wake_event,

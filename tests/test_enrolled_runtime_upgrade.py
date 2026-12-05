@@ -3,6 +3,7 @@
 import hashlib
 import json
 import socket
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,19 @@ from test_site_source_operator import configured, enroll
 from test_source_operator import CONTROL_TOKEN, _op
 
 from smartsite_ai.tools.enrolled_runtime_upgrade import upgrade_enrolled_runtime
+
+
+@pytest.fixture(autouse=True)
+def synthetic_probe(monkeypatch):
+    async def capture(_source, _live):
+        return {
+            "width": 2,
+            "height": 2,
+            "capturedAt": datetime.now(UTC).isoformat(),
+            "imageDataUrl": "data:image/jpeg;base64,/9j/2Q==",
+        }
+
+    monkeypatch.setattr("smartsite_ai.tools.run_source_control.capture_source", capture)
 
 
 def prepared(tmp_path):

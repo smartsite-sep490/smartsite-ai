@@ -1,5 +1,41 @@
 # SmartSite AI
 
+## Updating an enrolled control runtime template
+
+Persisted physical-camera enrollment manifests are immutable at normal startup.
+Changing the parent model/runtime template makes startup fail closed with
+`Enrolled template changed; operator reconciliation required`; restarting does
+not silently upgrade existing children.
+
+After a verified cooperative stop of the control and all its camera readers, an
+operator may explicitly reconcile runtime manifests using the reviewed old and
+candidate file hashes:
+
+```sh
+python -m smartsite_ai.tools.enrolled_runtime_upgrade \
+  --profile /private/operator-profile.json \
+  --candidate /private/reviewed-runtime.json \
+  --expected-parent-sha256 <old-file-sha256> \
+  --expected-candidate-sha256 <candidate-file-sha256> \
+  --control-port 62046
+```
+
+The default is a dry run. Review its runtime-file pins, then repeat with `--apply`.
+The command holds the control maintenance lease, control/preview ports and
+physical capture leases, rejects unresolved browser owners or changed child
+attribution, and backs up affected runtime manifests before replacement. Camera
+entries, source registries, generation credentials, outboxes and evidence remain
+unchanged. New control processes hold the same maintenance lease from before
+application construction through shutdown. Older installed control versions do
+not honor that lease: stop and disable their launcher during maintenance.
+
+Restart one control with the reviewed interpreter and resume cameras through the
+Backend's normal generation/configuration lifecycle. Do not delete ownership
+markers or outboxes to force an upgrade. A hard crash during multi-file replacement
+may leave mismatched manifests; keep the backup and reconcile while stopped.
+This command does not activate a Backend release, authorize a model, or prove
+deployed camera/evidence/notification behavior.
+
 ## Staged additional PPE support
 
 The optional `nov26-12` supplement adds Gloves, Boots and Goggles detections while

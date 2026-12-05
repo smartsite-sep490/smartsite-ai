@@ -180,7 +180,11 @@ class PpePipeline:
 
     @classmethod
     def for_supplemental_profile(
-        cls, profile: SupplementalPpeProfile, *, emit_negatives: bool = False
+        cls,
+        profile: SupplementalPpeProfile,
+        *,
+        emit_negatives: bool = False,
+        allow_mask: bool = False,
     ) -> "PpePipeline":
         """Build a pipeline exposing only actually supported supplemental families.
 
@@ -189,12 +193,18 @@ class PpePipeline:
         cannot produce false MISSING alerts; visible Gloves/Boots/Goggles still
         flow through preview ``modelObjects``. When ``emit_negatives=True``,
         explicit ``Gloves/Boots/Goggles`` + ``NO-*`` classes are mapped while
-        ``MASK``, ``FULL_BODY_HARNESS``, and ``LANYARD_HOOK`` remain excluded.
+        ``MASK`` requires explicit opt-in ``allow_mask=True`` (never inferred from
+        absent/unobservable faces), and ``FULL_BODY_HARNESS`` / ``LANYARD_HOOK``
+        remain excluded.
         """
         if profile != "nov26-12":
             raise ValueError("unsupported supplemental PPE profile")
         if type(emit_negatives) is not bool:
             raise ValueError("emit_negatives must be an explicit boolean")
+        if type(allow_mask) is not bool:
+            raise ValueError("allow_mask must be an explicit boolean")
+        if allow_mask and not emit_negatives:
+            raise ValueError("Opt-in Mask observations require emit_negatives=True")
         if not emit_negatives:
             return cls()
         present: dict[MaskPolicyPpeItem, frozenset[str]] = {
@@ -209,7 +219,14 @@ class PpePipeline:
             "BOOTS": frozenset({"no-boots"}),
             "GOGGLES": frozenset({"no-goggles"}),
         }
-        return cls(class_names_by_item=present, missing_class_names_by_item=missing)
+        if allow_mask:
+            present["MASK"] = frozenset({"mask"})
+            missing["MASK"] = frozenset({"no-mask"})
+        return cls(
+            class_names_by_item=present,
+            missing_class_names_by_item=missing,
+            allow_mask=allow_mask,
+        )
 
     def process_regional_presence(
         self,

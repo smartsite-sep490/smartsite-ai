@@ -17,6 +17,7 @@ from smartsite_ai.domain.policy_configuration_bundle import CameraPolicyConfigur
 from smartsite_ai.evidence.local_publisher import LocalEvidencePublisher
 from smartsite_ai.inference.ppe_profiles import (
     ExperimentalPpeProfile,
+    MaskSupplementProfile,
     PresentOnlyObjectProfile,
     SupplementalPpeProfile,
     experimental_ppe_profile,
@@ -77,20 +78,40 @@ def _ppe_pipeline_for_runtime(
     supplement_emit_negatives: bool,
     allow_mask: bool,
     present_only_object_model_profile: PresentOnlyObjectProfile | None = None,
+    mask_supplement_model_profile: MaskSupplementProfile | None = None,
 ) -> PpePipeline:
+    if mask_supplement_model_profile not in (None, "unified15-mask-only"):
+        raise CameraRuntimeError("unsupported mask supplement PPE profile")
+    if mask_supplement_model_profile is not None and (
+        experimental_model_profile is not None
+        or supplement_model_profile != "nov26-12"
+        or not supplement_emit_negatives
+    ):
+        raise CameraRuntimeError(
+            "Mask supplement profile requires supplemental nov26-12 with emit_negatives"
+        )
     if present_only_object_model_profile is not None and (
-        experimental_model_profile is not None or allow_mask
+        experimental_model_profile is not None
+        or (allow_mask and mask_supplement_model_profile != "unified15-mask-only")
     ):
         raise CameraRuntimeError(
             "Present-only object profile cannot combine with experimental or v1.8 Mask profiles"
         )
     if supplement_model_profile is not None:
-        if experimental_model_profile is not None or allow_mask:
+        if experimental_model_profile is not None or (
+            allow_mask
+            and (
+                not supplement_emit_negatives
+                or mask_supplement_model_profile != "unified15-mask-only"
+            )
+        ):
             raise CameraRuntimeError(
                 "Supplemental nov26 profile cannot combine with experimental or v1.8 Mask profiles"
             )
         return PpePipeline.for_supplemental_profile(
-            supplement_model_profile, emit_negatives=supplement_emit_negatives
+            supplement_model_profile,
+            emit_negatives=supplement_emit_negatives,
+            allow_mask=allow_mask,
         )
     profile = experimental_ppe_profile(experimental_model_profile)
     return PpePipeline.for_model_profile(profile, allow_mask=allow_mask)
@@ -189,6 +210,9 @@ async def preflight_manifest(
                     present_only_object_model_profile=getattr(
                         bound.manifest, "present_only_object_model_profile", None
                     ),
+                    mask_supplement_model_profile=getattr(
+                        bound.manifest, "mask_supplement_model_profile", None
+                    ),
                 )
                 store = RegionConfigurationStore(
                     allow_policy_v2=tracked and not is_v18,
@@ -259,6 +283,7 @@ def assemble_sessions(
     supplement_model_profile: SupplementalPpeProfile | None = None,
     supplement_emit_negatives: bool = False,
     present_only_object_model_profile: PresentOnlyObjectProfile | None = None,
+    mask_supplement_model_profile: MaskSupplementProfile | None = None,
     observation_schema_version: Literal["1.0.0", "1.1.0"] = "1.0.0",
     preview_observers: dict[str, CameraPreviewObserver] | None = None,
     request_tracked_frame_progress: bool = False,
@@ -294,18 +319,30 @@ def assemble_sessions(
         raise CameraRuntimeError("unsupported supplemental PPE profile")
     if present_only_object_model_profile not in (None, "yoloe-present-mhh-3"):
         raise CameraRuntimeError("unsupported present-only object profile")
+    if mask_supplement_model_profile not in (None, "unified15-mask-only"):
+        raise CameraRuntimeError("unsupported mask supplement PPE profile")
     if type(supplement_emit_negatives) is not bool:
         raise CameraRuntimeError("supplement_emit_negatives must be a boolean")
     if (
-        supplement_model_profile is not None or present_only_object_model_profile is not None
+        supplement_model_profile is not None
+        or present_only_object_model_profile is not None
+        or mask_supplement_model_profile is not None
     ) and experimental_model_profile is not None:
         raise CameraRuntimeError(
             "Supplemental profiles cannot combine with experimental PPE profile"
         )
+    if mask_supplement_model_profile is not None and (
+        supplement_model_profile != "nov26-12" or not supplement_emit_negatives
+    ):
+        raise CameraRuntimeError(
+            "Mask supplement profile requires supplemental nov26-12 with emit_negatives"
+        )
     if observation_schema_version not in ("1.0.0", "1.1.0"):
         raise CameraRuntimeError("unsupported observation schema version")
     if (
-        experimental_model_profile is not None or supplement_model_profile is not None
+        experimental_model_profile is not None
+        or supplement_model_profile is not None
+        or mask_supplement_model_profile is not None
     ) and observation_schema_version != "1.1.0":
         raise CameraRuntimeError("expanded PPE requires a configured v1.1.0 consumer")
     sessions: list[CameraSession] = []
@@ -386,6 +423,7 @@ def assemble_sessions(
                 supplement_emit_negatives=supplement_emit_negatives,
                 allow_mask=is_v18,
                 present_only_object_model_profile=present_only_object_model_profile,
+                mask_supplement_model_profile=mask_supplement_model_profile,
             ),
             zones=RestrictedZonePipeline(
                 continuity_policy=continuity_policy, anchor=camera.entry.zone_anchor
@@ -515,6 +553,7 @@ def assemble_sessions(
             experimental_object_preview=(
                 experimental_model_profile == "unified-ppe-15"
                 or supplement_model_profile == "nov26-12"
+                or mask_supplement_model_profile == "unified15-mask-only"
                 or present_only_object_model_profile == "yoloe-present-mhh-3"
             ),
             delivery_context_provider=plan.poller.snapshot_delivery_context

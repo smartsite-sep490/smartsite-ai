@@ -35,6 +35,31 @@ only when its validated runtime manifest selects `1.8.0`; existing `1.7.0`
 operators retain `2.0.0` and reject the newer policy. Platform PR #414 adds paired
 MF06 reader support, but public policy writes still issue `2.0.0`. These source
 changes do not activate a Mask model or qualify an operational Mask release.
+A composed legacy-core runtime may instead opt into the explicit Mask-only supplement:
+
+```json
+{
+  "observationSchemaVersion": "1.1.0",
+  "supplementModelSpec": "/absolute/private/nov26-artifact-spec.json",
+  "supplementModelProfile": "nov26-12",
+  "supplementEmitNegatives": true,
+  "maskSupplementModelSpec": "/absolute/private/unified15-artifact-spec.json",
+  "maskSupplementModelProfile": "unified15-mask-only"
+}
+```
+
+This fragment retains the existing `legacy-ppe-5` core. The Mask supplement verifies
+an exact `unified-ppe-15` artifact taxonomy but forwards only Mask and NO-Mask;
+it does not replace the core detector or advertise unified15 core weights. Each
+tracked camera separately selects `trackedV17.wireVersion: "1.8.0"` for Mask and
+policy bundle `2.1.0`; a `1.7.0` camera retains its five-family policy and `2.0.0`
+bundle. A v1.8 camera without a compatible explicit Mask profile is rejected.
+Explicit unambiguous NO-Mask can emit `MISSING`; absence, occlusion, contradictory
+Mask/NO-Mask and ambiguous ownership remain `UNKNOWN`. This opt-in enables source
+support for a practical demo; model accuracy and live runtime acceptance remain
+unverified. An optional `yoloe-present-mhh-3` supplement suppresses its duplicate
+Mask proposals and retains Harness/Hook positive object evidence only.
+
 The Nov26 supplement contains no Mask, Harness or Hook classes.
 Harness and Hook object evidence must never imply correct wearing, safe anchorage
 or missing-PPE findings. Filtering unsupported families from the immutable v1

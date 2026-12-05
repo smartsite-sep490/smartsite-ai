@@ -825,13 +825,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=62035)
     parser.add_argument("--child", action="store_true")
     args = parser.parse_args(argv)
+    control_lease = None
     try:
         if args.child:
             return asyncio.run(run_operator_child(args.profile))
         if not 1 <= args.port <= 65535:
             raise ValueError("Invalid control port")
-        app, driver = build_operator_app(args.profile, os.environ)
         profile = load_operator_profile(args.profile)
+        from smartsite_ai.operator_lifecycle_lease import operator_lifecycle_lease
+
+        control_lease = operator_lifecycle_lease(profile.state_directory)
+        control_lease.acquire()
+        app, driver = build_operator_app(args.profile, os.environ)
         if args.port in (
             profile.preview_port,
             *profile.enrollment_preview_ports,
@@ -852,6 +857,9 @@ def main(argv: list[str] | None = None) -> int:
     except (Exception, KeyboardInterrupt):
         print(json.dumps({"state": "SOURCE_OPERATOR_FAILED", "code": "OPERATOR_UNAVAILABLE"}))
         return 1
+    finally:
+        if control_lease is not None:
+            control_lease.release()
 
 
 if __name__ == "__main__":

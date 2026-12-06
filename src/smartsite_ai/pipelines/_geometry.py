@@ -26,6 +26,19 @@ def bottom_center(box: NormalizedBoundingBox) -> tuple[float, float]:
     return ((box.x1 + box.x2) / 2.0, box.y2)
 
 
+def upper_half_box(box: NormalizedBoundingBox) -> NormalizedBoundingBox:
+    """Return the upper vertical half of a normalized bounding box."""
+
+    midpoint_y = (box.y1 + box.y2) / 2.0
+    return NormalizedBoundingBox(
+        x1=box.x1,
+        y1=box.y1,
+        x2=box.x2,
+        y2=midpoint_y if midpoint_y > box.y1 else box.y2,
+        coordinate_space=box.coordinate_space,
+    )
+
+
 def intersection_over_second(first: NormalizedBoundingBox, second: NormalizedBoundingBox) -> float:
     """Return the fraction of ``second`` covered by ``first``."""
 
@@ -77,4 +90,5 @@ __all__ = [
     "intersection_over_second",
     "point_in_polygon",
     "to_observation_bounding_box",
+    "upper_half_box",
 ]

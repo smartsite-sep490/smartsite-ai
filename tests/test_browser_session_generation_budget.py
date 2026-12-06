@@ -38,7 +38,8 @@ async def test_browser_session_budget_preserves_owner_after_original_two_minutes
         site_id=doc["siteId"],
         camera_id=camera,
         generation_id=generation,
-        expires_at=now[0] + timedelta(hours=8),
+        # Backend requests three minutes below the host ceiling; DB may be ahead.
+        expires_at=now[0] + timedelta(hours=8, minutes=-3, seconds=2),
     )
     request = mod.BrowserWorkerStartRequest.model_validate(payload)
     try:

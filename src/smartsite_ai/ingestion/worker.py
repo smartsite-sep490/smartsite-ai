@@ -419,6 +419,12 @@ class StreamWorker:
         """Asynchronously retrieve the next frame envelope from the bounded queue."""
         return await self.queue.get()
 
+    def latest_ingested_sequence(self, session_id: UUID) -> int | None:
+        """Latest validated source sequence ingested for one stream session."""
+        if self._current_session_id != session_id:
+            return None
+        return self._last_sequence_number
+
     def owns_current_frame(self, frame: FrameEnvelope) -> bool:
         """Check source lineage for observer publication; this is not Worker identity."""
         return (

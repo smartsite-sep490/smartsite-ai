@@ -111,6 +111,7 @@ class PpePipeline:
         self._emit_missing = emit_missing
         self._allow_mask = allow_mask
         self._regional_presence_enabled = False
+        self._regional_presence_include_mask = False
 
     @property
     def supported_items(self) -> tuple[MaskPolicyPpeItem, ...]:
@@ -126,6 +127,19 @@ class PpePipeline:
     def regional_presence_enabled(self) -> bool:
         """Object evidence support is separate from the five required-PPE policies."""
         return self._regional_presence_enabled
+
+    @property
+    def regional_presence_includes_mask(self) -> bool:
+        return self._regional_presence_enabled and self._regional_presence_include_mask
+
+    def enable_regional_presence(self, *, include_mask: bool) -> None:
+        """Attach positive object evidence from a configured supplemental detector."""
+        if type(include_mask) is not bool:
+            raise ValueError("include_mask must be an explicit boolean")
+        if include_mask and self._allow_mask:
+            raise ValueError("regional presence Mask cannot combine with allow_mask=True")
+        self._regional_presence_enabled = True
+        self._regional_presence_include_mask = include_mask
 
     @property
     def minimum_schema_version(self) -> Literal["1.0.0", "1.1.0"]:
@@ -176,6 +190,9 @@ class PpePipeline:
             allow_mask=allow_mask,
         )
         pipeline._regional_presence_enabled = profile == UNIFIED_PPE_15_PROFILE
+        pipeline._regional_presence_include_mask = (
+            pipeline._regional_presence_enabled and not allow_mask
+        )
         return pipeline
 
     @classmethod
@@ -249,7 +266,7 @@ class PpePipeline:
             "fullbody-harness": ("FULL_BODY_HARNESS", "PRESENT"),
             "lanyard-hook": ("LANYARD_HOOK", "PRESENT"),
         }
-        if include_mask:
+        if include_mask and self._regional_presence_include_mask:
             mapping["mask"] = ("MASK", "PRESENT")
             mapping["no-mask"] = ("MASK", "MISSING")
         associations, conflicts = self._associate(

@@ -86,6 +86,8 @@ def _ppe_pipeline_for_runtime(
 ) -> PpePipeline:
     if mask_supplement_model_profile not in (None, *MASK_SUPPLEMENT_PROFILES):
         raise CameraRuntimeError("unsupported mask supplement PPE profile")
+    if present_only_object_model_profile not in (None, "yoloe-present-mhh-3"):
+        raise CameraRuntimeError("unsupported present-only object profile")
     if mask_supplement_model_profile is not None and (
         experimental_model_profile is not None
         or supplement_model_profile != "nov26-12"
@@ -112,13 +114,18 @@ def _ppe_pipeline_for_runtime(
             raise CameraRuntimeError(
                 "Supplemental nov26 profile cannot combine with experimental or v1.8 Mask profiles"
             )
-        return PpePipeline.for_supplemental_profile(
+        pipeline = PpePipeline.for_supplemental_profile(
             supplement_model_profile,
             emit_negatives=supplement_emit_negatives,
             allow_mask=allow_mask,
         )
-    profile = experimental_ppe_profile(experimental_model_profile)
-    return PpePipeline.for_model_profile(profile, allow_mask=allow_mask)
+    else:
+        profile = experimental_ppe_profile(experimental_model_profile)
+        pipeline = PpePipeline.for_model_profile(profile, allow_mask=allow_mask)
+    if present_only_object_model_profile == "yoloe-present-mhh-3":
+        # A shared Mask detector must not leak observations into a v1.7 camera.
+        pipeline.enable_regional_presence(include_mask=mask_supplement_model_profile is None)
+    return pipeline
 
 
 async def preflight_manifest(

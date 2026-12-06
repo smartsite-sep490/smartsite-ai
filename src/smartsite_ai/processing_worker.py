@@ -62,6 +62,30 @@ async def _finish_cleanup[T](work: Awaitable[T]) -> T:
     return result
 
 
+async def _wait_for_any_event(events: tuple[asyncio.Event, ...], *, timeout: float) -> bool:
+    """Wait until any event is set or timeout elapses, cancelling unfinished waiters."""
+    if any(event.is_set() for event in events):
+        return True
+    if timeout <= 0.0:
+        return False
+    waiters = tuple(asyncio.create_task(event.wait()) for event in events)
+    try:
+        done, pending = await asyncio.wait(
+            waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        return bool(done)
+    except BaseException:
+        for task in waiters:
+            if not task.done():
+                task.cancel()
+        await _finish_cleanup(asyncio.gather(*waiters, return_exceptions=True))
+        raise
+
+
 @dataclass(frozen=True, slots=True)
 class _WorkerStateSnapshot:
     restore_pipeline: Callable[[object], None] | None
@@ -239,12 +263,16 @@ class HeadlessCameraProcessingWorker:
         self._delivery_context_provider = delivery_context_provider
         self._last_frame_event_count = 0
         self._last_frame_detect_seconds = 0.0
+        self._discard_frame = False
         self._live_staging_queue: asyncio.Queue[Callable[[], Awaitable[None]] | None] | None = None
         self._live_staged_event_count = 0
         self._live_staged_entries: deque[_LiveStagedEntry] = deque()
+        self._live_staging_busy = False
+        self._live_staging_progress = asyncio.Event()
         self._current_frame_snapshot: _WorkerStateSnapshot | None = None
         self._stop_delivery = asyncio.Event()
         self._delivery_wakeup = asyncio.Event()
+        self._delivery_cycle_done = asyncio.Event()
         self._current_session_id: UUID | None = None
         self._current_ppe_geometry_version: int | None = None
         self._temporal_gate = self._new_temporal_gate()
@@ -255,11 +283,71 @@ class HeadlessCameraProcessingWorker:
         self._active_snapshot: CameraRegionConfiguration | CameraBundle | None = None
         self._started = False
 
+    def _notify_staging_progress(self) -> None:
+        progress = self._live_staging_progress
+        self._live_staging_progress = asyncio.Event()
+        progress.set()
+
+    def _continuity_bridge_policy(self) -> FrameContinuityPolicy | None:
+        tracked = self._tracked_capture
+        if (
+            tracked is None
+            or not self._stream.config.is_live
+            or tracked.continuity_policy is None
+            or tracked.continuity_policy.max_capture_gap is None
+        ):
+            return None
+        return tracked.continuity_policy
+
+    def _uses_live_staging(self) -> bool:
+        if not self._stream.config.is_live or self._tracked_capture is None:
+            return False
+        return (
+            not self._confirm_tracked_before_capture or self._continuity_bridge_policy() is not None
+        )
+
+    def _live_staging_idle(self) -> bool:
+        queue = self._live_staging_queue
+        return (
+            not self._live_staging_busy
+            and not self._live_staged_entries
+            and (queue is None or queue.empty())
+        )
+
+    def _continuity_bridge_interval_seconds(self, policy: FrameContinuityPolicy) -> float:
+        assert policy.max_capture_gap is not None
+        max_gap = policy.max_capture_gap.total_seconds()
+        last_detect = max(0.0, getattr(self, "_last_frame_detect_seconds", 0.0))
+        floor_interval = min(0.05, max_gap * 0.25)
+        return max(floor_interval, min(max_gap * 0.45, max_gap * 0.55 - last_detect))
+
+    def _sequence_bridge_needed(
+        self,
+        session_id: UUID | None,
+        last_sequence: int | None,
+        policy: FrameContinuityPolicy,
+    ) -> bool:
+        if session_id is None or last_sequence is None:
+            return False
+        latest_fn = getattr(self._stream, "latest_ingested_sequence", None)
+        if not callable(latest_fn):
+            return False
+        latest_seq = latest_fn(session_id)
+        if type(latest_seq) is not int:
+            return False
+        return latest_seq - last_sequence >= max(1, policy.max_source_sequence_gap // 2)
+
     async def _stage_live_frames(
         self, queue: asyncio.Queue[Callable[[], Awaitable[None]] | None]
     ) -> None:
         while (stage := await queue.get()) is not None:
-            await stage()
+            self._live_staging_busy = True
+            self._notify_staging_progress()
+            try:
+                await stage()
+            finally:
+                self._live_staging_busy = False
+                self._notify_staging_progress()
 
     def _tracked_clock_now(self) -> datetime:
         clock_fn = getattr(self._outbox, "_clock", None)
@@ -361,16 +449,33 @@ class HeadlessCameraProcessingWorker:
         confirm_estimate_seconds: float | None = None
         prev_frame_enqueued = False
         detect_ahead_eligible = True
+        bridge_policy = self._continuity_bridge_policy()
+        last_tracked_captured_monotonic: float | None = None
+        last_tracked_captured_clock: datetime | None = None
+        last_tracked_session_id: UUID | None = None
+        last_tracked_sequence: int | None = None
         try:
             while True:
-                if self._confirm_tracked_before_capture and self._tracked_capture is not None:
+                if self._tracked_capture is not None and (
+                    self._confirm_tracked_before_capture
+                    or (bridge_policy is not None and not self._live_staging_idle())
+                ):
                     confirm_started = loop.time()
-                    await self._wait_tracked_confirmation(self._tracked_capture.credential)
+                    confirmed = await self._wait_tracked_confirmation_for_capture(
+                        self._tracked_capture.credential,
+                        bridge_policy=bridge_policy,
+                        last_captured_monotonic=last_tracked_captured_monotonic,
+                        last_captured_clock=last_tracked_captured_clock,
+                        last_session_id=last_tracked_session_id,
+                        last_sequence=last_tracked_sequence,
+                    )
                     if confirm_done is not None:
                         confirm_done.set()
                         confirm_done = None
                     if prev_frame_enqueued:
-                        confirm_estimate_seconds = loop.time() - confirm_started
+                        confirm_estimate_seconds = (
+                            loop.time() - confirm_started if confirmed else None
+                        )
                         prev_frame_enqueued = False
 
                 prefetched: _DetectedFrame | None = None
@@ -394,6 +499,9 @@ class HeadlessCameraProcessingWorker:
                         prefetched = None
 
                 if prefetched is not None:
+                    frame_for_anchor = prefetched.frame
+                    frame_captured_monotonic = prefetched.captured_monotonic
+                    frame_captured_clock = self._tracked_clock_now()
                     await self._process_frame(
                         prefetched.frame,
                         prefetched_detection=(prefetched.configuration, prefetched.batch),
@@ -406,7 +514,22 @@ class HeadlessCameraProcessingWorker:
                         if self._live_staging_queue is not None:
                             await self._live_staging_queue.put(None)
                         return frames_processed, events_enqueued
+                    frame_for_anchor = frame
+                    frame_captured_monotonic = loop.time()
+                    frame_captured_clock = self._tracked_clock_now()
                     await self._process_frame(frame)
+
+                frame_sequence = getattr(frame_for_anchor, "sequence_number", None)
+                if (
+                    self._tracked_capture is not None
+                    and not self._discard_frame
+                    and type(frame_sequence) is int
+                    and self._last_tracked_sequence == frame_sequence
+                ):
+                    last_tracked_captured_monotonic = frame_captured_monotonic
+                    last_tracked_captured_clock = frame_captured_clock
+                    last_tracked_session_id = getattr(frame_for_anchor, "session_id", None)
+                    last_tracked_sequence = frame_sequence
 
                 frames_processed += 1
                 prev_frame_enqueued = bool(self._last_frame_enqueued)
@@ -465,11 +588,8 @@ class HeadlessCameraProcessingWorker:
                 self._delivery_loop(),
                 name=f"outbox-dispatch-{self._stream.config.stream_id}",
             )
-            if (
-                self._stream.config.is_live
-                and self._tracked_capture is not None
-                and not self._confirm_tracked_before_capture
-            ):
+            if self._uses_live_staging():
+                assert self._tracked_capture is not None
                 self._live_staging_queue = asyncio.Queue(
                     maxsize=min(_LIVE_STAGING_LIMIT, self._tracked_capture.max_pending)
                 )
@@ -539,6 +659,11 @@ class HeadlessCameraProcessingWorker:
             # Clear before scanning so a commit during dispatch schedules another pass.
             self._delivery_wakeup.clear()
             await self._dispatcher.drain_once()
+            completed = self._delivery_cycle_done
+            self._delivery_cycle_done = asyncio.Event()
+            completed.set()
+            if self._delivery_wakeup.is_set():
+                continue
             try:
                 await asyncio.wait_for(
                     self._delivery_wakeup.wait(),
@@ -571,6 +696,85 @@ class HeadlessCameraProcessingWorker:
             if (remaining := await self._next_tracked_confirmation_seconds(credential)) is None:
                 return
             await asyncio.sleep(min(self._delivery_interval_seconds, remaining))
+
+    async def _wait_tracked_confirmation_for_capture(
+        self,
+        credential: WorkerGenerationCredential,
+        *,
+        bridge_policy: FrameContinuityPolicy | None,
+        last_captured_monotonic: float | None,
+        last_captured_clock: datetime | None,
+        last_session_id: UUID | None,
+        last_sequence: int | None,
+    ) -> bool:
+        """Wait for Backend confirmation while preventing continuity-breaking capture stalls.
+
+        Returns True when all tracked frames are confirmed and staged work is idle, or False
+        when the continuity bridge threshold elapsed and a bounded staging slot is available.
+        Delivery stays owned by _delivery_loop so timing out the capture wait never cancels an
+        in-flight Backend request.
+        """
+        if bridge_policy is None:
+            await self._wait_tracked_confirmation(credential)
+            return True
+
+        loop = asyncio.get_running_loop()
+        staging_queue = self._live_staging_queue
+        bridge_interval = self._continuity_bridge_interval_seconds(bridge_policy)
+        poll_step = min(self._delivery_interval_seconds, 0.05)
+
+        while True:
+            remaining = await self._next_tracked_confirmation_seconds(credential)
+            if remaining is None and self._live_staging_idle():
+                return True
+
+            stream_queue = getattr(self._stream, "queue", None)
+            if (
+                getattr(stream_queue, "is_closed", False)
+                and staging_queue is not None
+                and not staging_queue.full()
+            ):
+                return False
+
+            can_bridge = (
+                last_captured_monotonic is not None
+                and last_captured_clock is not None
+                and staging_queue is not None
+                and not staging_queue.full()
+            )
+            bridge_remaining: float | None = None
+            if can_bridge:
+                if self._sequence_bridge_needed(last_session_id, last_sequence, bridge_policy):
+                    return False
+                elapsed = max(
+                    0.0,
+                    loop.time() - last_captured_monotonic,
+                    (self._tracked_clock_now() - last_captured_clock).total_seconds(),
+                )
+                bridge_remaining = bridge_interval - elapsed
+                if bridge_remaining <= 0.0:
+                    return False
+
+            events: list[asyncio.Event] = [
+                self._delivery_cycle_done,
+                self._live_staging_progress,
+            ]
+            head_changed = getattr(self._outbox, "_tracked_head_changed", None)
+            if isinstance(head_changed, asyncio.Event):
+                events.append(head_changed)
+
+            # Re-verify after capturing current event handles so a concurrent seal cannot be lost.
+            remaining = await self._next_tracked_confirmation_seconds(credential)
+            if remaining is None and self._live_staging_idle():
+                return True
+
+            timeout_candidates = [poll_step]
+            if remaining is not None:
+                timeout_candidates.append(remaining)
+            if bridge_remaining is not None:
+                timeout_candidates.append(bridge_remaining)
+            wait_timeout = max(0.0, min(timeout_candidates))
+            await _wait_for_any_event(tuple(events), timeout=wait_timeout)
 
     def _capture_state_snapshot(self) -> _WorkerStateSnapshot:
         checkpoint = getattr(self._pipeline, "checkpoint_derived_state", None)
@@ -888,9 +1092,14 @@ class HeadlessCameraProcessingWorker:
 
             camera_external_id = frame.camera_external_id
             staging_queue = self._live_staging_queue
+            defer_staging = staging_queue is not None and (
+                not self._confirm_tracked_before_capture
+                or not self._live_staging_idle()
+                or await self._outbox.has_pending_tracked_frame(tracked.credential)
+            )
             staged_entry = (
                 _LiveStagedEntry(pre_snapshot=self._current_frame_snapshot)
-                if staging_queue is not None
+                if defer_staging
                 else None
             )
             # Retain pixels only for frames that can produce tracked evidence.
@@ -915,20 +1124,21 @@ class HeadlessCameraProcessingWorker:
 
             def on_staged(parts: int) -> None:
                 self._delivery_wakeup.set()
-                if staging_queue is not None:
+                if defer_staging:
                     if staged_entry is not None:
                         staged_entry.committed = True
                         staged_entry.pre_snapshot = None
                         while self._live_staged_entries and self._live_staged_entries[0].committed:
                             self._live_staged_entries.popleft()
                     self._live_staged_event_count += parts
+                    self._notify_staging_progress()
                     return
                 self._durably_committed = True
                 self._last_frame_enqueued = True
                 self._last_frame_event_count = parts
 
             async def stage() -> None:
-                if staging_queue is not None:
+                if defer_staging:
                     # The queued observation may have waited across a configuration change.
                     await check_context()
                 now = self._tracked_clock_now()
@@ -958,7 +1168,8 @@ class HeadlessCameraProcessingWorker:
                     continuity_policy=tracked.continuity_policy,
                 )
 
-            if staging_queue is not None:
+            if defer_staging:
+                assert staging_queue is not None
                 assert staged_entry is not None
                 self._live_staged_entries.append(staged_entry)
                 try:

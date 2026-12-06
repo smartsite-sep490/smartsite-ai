@@ -71,6 +71,18 @@ waits for the exact admitted predecessor, and uses the existing durable outbox.
 Normal source completion drains the queue. If staging fails, the worker stops
 and retains the events already committed to the outbox for retry.
 
+When request-driven tracked confirmation is enabled alongside `sampledContinuity`,
+normal fast confirmations stay on the direct post-seal path without spilling into
+deferred staging. If Backend confirmation is delayed past the continuity-safe
+capture pacing threshold (by elapsed time or ingested source sequence advance),
+the worker hands subsequent fresh frames to the same single ordered staging task
+without cancelling the in-flight Backend request, keeping consecutive processed
+frames within the configured 64-frame / 2000 ms bounds until the finite queue
+fills. If a genuine external source stall or sustained Backend outage still
+exceeds the finite staging buffer or `predecessorWaitSeconds`, the worker fails
+closed, rolls back uncommitted derived state, and preserves durably committed
+outbox rows for recovery.
+
 A tracked LIVE camera manifest may opt into `sampledContinuity` with both
 `maxSourceSequenceGap` (strict integer 1–64) and `maxCaptureGapMs` (strict
 integer 1–2000). Omission preserves strict consecutive-sequence behavior. This

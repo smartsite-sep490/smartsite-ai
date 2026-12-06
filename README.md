@@ -1247,6 +1247,15 @@ reserves a private binding; allocation does not establish that a probe or activa
 succeeded. Source selection still uses the configured device/video/network policy,
 and existing receipt-bound prepare/commit and generation renewal remain required.
 
+The optional operator profile field `browserWorkerGenerationMaxLifetimeSeconds`
+defaults to 300 seconds and accepts integers from 300 through 28800. Set it to
+28800 only for a reviewed Backend paired with browser session generations. The
+Backend still caps each generation at the owning login session expiry; the AI
+host rejects deadlines beyond its configured budget. Stopped-generation
+tombstones use the same budget so a delayed start cannot resurrect a stopped
+owner. This setting is browser-only and is not copied into physical-camera
+operator profiles. Capture/reader leases and revocation checks remain unchanged.
+
 Derived capture/runtime/operator manifests live under
 `stateDirectory/enrolled/<cameraUUID>/`. They inherit the reviewed model and source
 policy and use distinct outbox/evidence/state paths; HTTP accepts no manifest path,

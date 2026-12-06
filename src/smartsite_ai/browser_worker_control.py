@@ -454,6 +454,10 @@ class BrowserWorkerHostManager:
             or any(not 1 <= p <= 65535 for p in ports)
         ):
             raise ValueError("Invalid browserWorkerPreviewPorts pool configuration")
+        lifetime = getattr(profile, "browser_worker_generation_max_lifetime_seconds", 300)
+        if type(lifetime) is not int or not 300 <= lifetime <= 28_800:
+            raise ValueError("Invalid browser worker generation lifetime budget")
+        self._max_generation_ttl = timedelta(seconds=lifetime)
         self._site_id = str(profile.site_id).lower()
         normalized_scopes: set[tuple[str, str]] = set()
         for raw_site, raw_ext in host.scopes:
@@ -734,7 +738,7 @@ class BrowserWorkerHostManager:
         pruned = {
             gid: rec for gid, rec in self._stopped_tombstones.items() if rec.retain_until_dt > now
         }
-        target_retain = now + STOPPED_TOMBSTONE_TTL
+        target_retain = now + self._max_generation_ttl
         if min_retain_until is not None and min_retain_until > target_retain:
             target_retain = min_retain_until
         target_retain = _ceil_utc_ms(target_retain)
@@ -991,7 +995,7 @@ class BrowserWorkerHostManager:
 
         now = self._clock()
         expiry_dt = datetime.fromisoformat(f"{body.generation.expires_at[:-1]}+00:00")
-        if expiry_dt <= now or expiry_dt > now + MAX_GENERATION_TTL:
+        if expiry_dt <= now or expiry_dt > now + self._max_generation_ttl:
             raise BrowserWorkerError(400, "INVALID_BROWSER_WORKER_COMMAND")
 
         gen_payload: dict[str, Any] = {
@@ -1066,7 +1070,7 @@ class BrowserWorkerHostManager:
         if not ok:
             raise BrowserWorkerError(409, "BROWSER_WORKER_CONFLICT")
         now_after = self._clock()
-        if expiry_dt <= now_after or expiry_dt > now_after + MAX_GENERATION_TTL:
+        if expiry_dt <= now_after or expiry_dt > now_after + self._max_generation_ttl:
             raise BrowserWorkerError(400, "INVALID_BROWSER_WORKER_COMMAND")
         async with self._lock:
             self._reap_dead_locked()

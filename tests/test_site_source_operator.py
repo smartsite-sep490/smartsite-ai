@@ -29,16 +29,31 @@ def enroll(client, base, headers):
     )
 
 
-def configured(tmp_path: Path):
+def configured(tmp_path: Path, *, browser_budget: int | None = None):
     path, doc, env = _operator_bundle(tmp_path)
     host = Path(str(doc["hostManifest"]))
     value = json.loads(host.read_text())
     value["scopes"] = [[doc["siteId"], "*"]]
     host.write_text(json.dumps(value))
     doc["enrollmentPreviewPorts"] = [62037, 62038]
+    if browser_budget is not None:
+        doc["browserWorkerGenerationMaxLifetimeSeconds"] = browser_budget
     path.write_text(json.dumps(doc))
     app, owners = _op().build_operator_app(path, env)
     return TestClient(app), owners, path, doc, env
+
+
+def test_browser_session_budget_does_not_change_physical_child_profile(tmp_path):
+    client, _, _, doc, _ = configured(tmp_path, browser_budget=28800)
+    camera = str(uuid4())
+    headers = {
+        "Authorization": f"Bearer {CONTROL_TOKEN}",
+        "X-SmartSite-Camera-Id": camera,
+    }
+    result = enroll(client, f"/v1/source-control/{doc['siteId']}/physical-camera", headers)
+    assert result.status_code == 200, result.text
+    child = Path(str(doc["stateDirectory"])) / "enrolled" / camera / "operator-profile.json"
+    assert "browserWorkerGenerationMaxLifetimeSeconds" not in json.loads(child.read_text())
 
 
 def test_enrollment_requires_authenticated_exact_site_and_uuid_before_state_creation(tmp_path):

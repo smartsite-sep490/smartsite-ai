@@ -80,6 +80,9 @@ class OperatorProfile(BaseModel):
     browser_worker_preview_ports: tuple[Annotated[int, Field(ge=1, le=65535)], ...] = Field(
         default=(), alias="browserWorkerPreviewPorts", max_length=2
     )
+    browser_worker_generation_max_lifetime_seconds: int = Field(
+        default=300, alias="browserWorkerGenerationMaxLifetimeSeconds", ge=300, le=28_800
+    )
 
     @field_validator("camera_external_id")
     @classmethod

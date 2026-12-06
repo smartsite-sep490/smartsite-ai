@@ -247,6 +247,7 @@ class SiteSourceOperators:
         profile = self.profile.model_dump(mode="json", by_alias=True)
         profile.pop("enrollmentPreviewPorts", None)
         profile.pop("browserWorkerPreviewPorts", None)
+        profile.pop("browserWorkerGenerationMaxLifetimeSeconds", None)
         profile.update(
             siteId=target_site,
             cameraId=camera,

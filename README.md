@@ -1339,12 +1339,24 @@ Truthful boundaries:
   (core `legacy-ppe-5`, `nov26-12`, YOLOE `.pt`, pinned `.npy` embedding digest, and prompt map) is
   cryptographically bound in `modelObjects.artifactId` and `modelObjects.artifactSha256` (and
   exposed structurally via `composed_runtime_capabilities(...)`).
+- Regional tracked evidence (`v1.7.0`/`v1.8.0`): inside an enabled Monitoring Region (non-`DISABLED`
+  PPE policy), a tracked camera with `yoloe-present-mhh-3` also emits unambiguous, person-associated
+  `RegionalSupplementalPpeObservation` (`PRESENT` only) for `FULL_BODY_HARNESS` and `LANYARD_HOOK`
+  under the existing `v1.7.0`/`v1.8.0` contract (and `MASK: PRESENT` only on legacy `v1.7.0`
+  runtimes without a dedicated `maskSupplementModelProfile`). On shared hosts that also configure
+  `maskSupplementModelProfile` (`mask-two-class` or `unified15-mask-only`), `v1.8.0` cameras keep
+  explicit `MASK` (`PRESENT`/`MISSING`) owned by the Mask supplement while `v1.7.0` cameras suppress
+  regional presence `MASK` so shared Mask detections never leak onto `v1.7.0` wire. People outside
+  all configured polygons, `DISABLED` regions, non-tracked legacy `v1.0.0`/`v1.1.0` pipelines, and
+  ambiguous multi-person overlaps emit no regional Harness/Hook wire observations (people outside
+  polygons remain visible in preview `modelObjects` only, never mixed with `scope: "CAMERA"`).
 - `Mask`, `fullbody-Harness`, and `Lanyard-Hook` outputs from this adapter are strictly positive
   object proposals (`PRESENT_ONLY`) and NEVER emit `NO-Mask`, `MISSING`, wearing compliance,
-  or fall-arrest anchorage conclusions; absence never implies a violation.
+  tie-off/fall-arrest anchorage conclusions, or standalone temporal missing-PPE delivery triggers;
+  absence never implies a violation and human Safety review remains required.
 - Open-vocabulary `Lanyard-Hook` recall on small metal snap hooks remains an open gap (`0` hook boxes
   on bounded non-frozen public verification samples) until a dedicated rights-cleared specialist
-  artifact is qualified.
+  artifact is qualified; this source support does not claim model accuracy or live runtime acceptance.
 
 ### Combined tracked delivery
 

@@ -7,7 +7,7 @@ Proves strict guardrails:
   (HARD_HAT, SAFETY_VEST, GLOVES, BOOTS, GOGGLES) are untouched.
 - PresentOnlyObjectSupplementDetector(include_mask=False) suppresses duplicate class 11
   when the explicit Mask+NO-Mask supplement owns class 11, while preserving Harness (13)
-  and Hook (14) strictly as PRESENT_ONLY preview objects.
+  and Hook (14) strictly as PRESENT_ONLY preview and regional positive evidence.
 - PpePipeline.for_supplemental_profile("nov26-12", emit_negatives=True, allow_mask=True)
   requires explicit Mask/NO-Mask detections on a clear single track and keeps absent or
   occluded faces and ambiguous overlaps as UNKNOWN (never inferred MISSING).
@@ -886,11 +886,13 @@ async def test_composed_v18_preflight_assembly_wire_and_preview_preserve_250ms_a
         ("HARD_HAT", "PRESENT", "PpeObservation"),
         ("MASK", "MISSING", "RegionalSupplementalPpeObservation"),
         ("MASK", "PRESENT", "MaskCameraPpeObservation"),
+        ("FULL_BODY_HARNESS", "PRESENT", "RegionalSupplementalPpeObservation"),
+        ("LANYARD_HOOK", "PRESENT", "RegionalSupplementalPpeObservation"),
     }
     assert all(
-        o.ppe_item not in ("FULL_BODY_HARNESS", "LANYARD_HOOK")
+        o.status == "PRESENT"
         for o in obs_frame.observations
-        if o.type == "PPE"
+        if o.type == "PPE" and o.ppe_item in ("FULL_BODY_HARNESS", "LANYARD_HOOK")
     )
 
     parts, _refs = encode_complete_tracked_frame(
@@ -1424,7 +1426,10 @@ async def test_supplemental_mask_temporal_gate_confirms_clears_and_preserves_unk
         tracked_frame_detect_ahead=True,
     )
     worker_v17, worker_v18 = sessions[0].worker, sessions[1].worker
-    assert worker_v18._pipeline._ppe.regional_presence_enabled is False
+    assert worker_v18._pipeline._ppe.regional_presence_enabled is True
+    assert worker_v18._pipeline._ppe.regional_presence_includes_mask is False
+    assert worker_v17._pipeline._ppe.regional_presence_enabled is True
+    assert worker_v17._pipeline._ppe.regional_presence_includes_mask is False
 
     gate = worker_v18._new_temporal_gate()
     gate_v17 = worker_v17._new_temporal_gate()

@@ -40,13 +40,20 @@ remain `PRESENT` only; they never assert absence, fit or safe anchorage. The
 five-family CAMERA shape and legacy DTOs remain unchanged. Same-part PERSON,
 region geometry and unmixed CAMERA/REGION checks still apply.
 
-In an explicitly configured unified15 tracked worker, enabled regional PPE
-monitoring also carries positive Mask/Harness/Hook object evidence. It uses the
-same unambiguous Person ownership checks as existing PPE. Contradictory Mask
-evidence remains unknown. Disabled regions, people outside all regions and
-legacy/native10 profiles retain their prior behavior. These extra objects do
-not enter missing-item confirmation, required-PPE policies or compliance claims;
-they remain in the complete tracked frame for Backend evidence/grouping.
+In an explicitly configured `unified-ppe-15` or composed `yoloe-present-mhh-3`
+tracked worker, enabled regional PPE monitoring also carries positive object
+evidence (`FULL_BODY_HARNESS` and `LANYARD_HOOK` strictly `PRESENT` only; plus
+`MASK: PRESENT` only on `v1.7.0` runtimes without an explicit
+`maskSupplementModelProfile`). When a shared host also configures
+`maskSupplementModelProfile`, `v1.8.0` cameras keep explicit `MASK`
+(`PRESENT`/`MISSING`) owned by the Mask supplement and `v1.7.0` cameras suppress
+regional presence `MASK` to prevent cross-camera leakage. It uses the same
+unambiguous Person ownership checks as existing PPE. Contradictory Mask evidence
+remains unknown. Disabled regions, people outside all regions, non-tracked
+pipelines and legacy/native10 profiles without `yoloe-present-mhh-3` retain
+their prior behavior. These extra objects do not enter missing-item
+confirmation, required-PPE policies, wearing/tie-off conclusions or compliance
+claims; they remain in the complete tracked frame for Backend evidence/grouping.
 
 This does not select or qualify a model, enable additional required-PPE policies
 or prove eight-family live monitoring. The five-item capability declaration

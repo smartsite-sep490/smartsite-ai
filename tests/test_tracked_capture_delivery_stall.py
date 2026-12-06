@@ -6,13 +6,17 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import re
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.parser import BytesParser
 from email.policy import default as email_policy
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import UUID
+from typing import Literal
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -85,12 +89,87 @@ def _parse_multipart(request: httpx.Request) -> dict[str, bytes]:
     return parts
 
 
-class _StrictContinuityBackend:
-    """Offline Backend model enforcing 64-frame / 2000ms gap and exact CONTINUE predecessors.
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+_ISO_INSTANT_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$"
+)
 
-    Mirrors the deployed Backend failure mode: if a frame arrives >64 source frames or
-    >2000ms after the sealed head, Backend holds it in PENDING (SOURCE_GAP) indefinitely
-    (returning 404 on /result) instead of sealing it.
+
+def _parse_captured_at_ns(raw: str) -> int:
+    """Parse an RFC 3339 timestamp into exact UTC epoch nanoseconds without float drift."""
+    match = _ISO_INSTANT_RE.fullmatch(raw)
+    if match is None:
+        raise ValueError(f"Unsupported capturedAt format: {raw!r}")
+    base, frac, tz = match.groups()
+    whole = datetime.fromisoformat(f"{base}{tz}").astimezone(UTC)
+    delta = whole - _EPOCH_UTC
+    whole_seconds = delta.days * 86_400 + delta.seconds
+    frac_ns = int((frac or "").ljust(9, "0"))
+    return whole_seconds * 1_000_000_000 + frac_ns
+
+
+@dataclass(slots=True)
+class _SegmentHead:
+    segment_id: str
+    scope_sha256: str
+    state: Literal["ACTIVE", "RETIRED"]
+    event_id: str | None
+    person_observation_index: int | None
+    sequence_number: int | None
+    captured_at_ns: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class _PredecessorRecord:
+    segment_id: str
+    scope_sha256: str
+    sequence_number: int
+    frame_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class _StoredEventRecord:
+    payload_hash: str
+    context_hash: str
+    binding_hash: str
+    scope_sha256: str
+    frame_id: str
+    sequence_number: int
+    part_index: int
+    part_count: int
+
+
+@dataclass(slots=True)
+class _StoredFrame:
+    frame_id: str
+    event_id: str
+    order_index: int
+    sequence_number: int
+    captured_at_ns: int
+    event: dict
+    receipt: dict
+    pending_until: datetime
+    state: Literal["PENDING_PARTS", "PENDING_PREDECESSOR", "SEALED", "REVIEW_ONLY"]
+    reason: str | None = None
+    seal: dict | None = None
+    source_gap_recorded: bool = False
+
+
+class _StrictContinuityBackend:
+    """Bounded offline Backend model for single-part tracked continuity and admission tests.
+
+    Faithfully models Backend's single-part storage/admission protocol from
+    tracked-head-plan.ts, tracked-frame-storage.ts, tracked-frame-parts.ts,
+    tracked-frame-admission.ts, tracked-frame-delivery.service.ts, and
+    tracked-frame-result.controller.ts:
+    - Explicitly rejects unsupported multi-part frames (partCount != 1 or partIndex != 0).
+    - Enforces 409 CONFLICT on storage idempotency mismatches, frame/sequence collisions,
+      sealed-frame mutations, and intra-frame subject/retirement overlap.
+    - Separates global watermark/64-frame PENDING_PREDECESSOR (SOURCE_GAP), EARLIER_PENDING,
+      and LATE_SOURCE_SEQUENCE from per-segment 2000ms REVIEW_ONLY (CAPTURE_GAP_EXCEEDED),
+      CAPTURE_REWIND, persistent ACTIVE/RETIRED/tombstone segments, and predecessor forks.
+    - Models exact /process wire responses (TRACKED_FRAME_CHECKED / REVIEW_ONLY / 404),
+      ascending pending recovery, and pendingUntil expiry (PREDECESSOR_EXPIRED / PARTS_EXPIRED).
     """
 
     def __init__(
@@ -102,6 +181,8 @@ class _StrictContinuityBackend:
         delay_seconds: float = 3.0,
         max_source_sequence_gap: int = 64,
         max_capture_gap_ms: int = 2000,
+        pending_ttl_seconds: float = 90.0,
+        clock: Callable[[], datetime] | None = None,
         force_review_only_index: int | None = None,
         never_seal_index: int | None = None,
     ) -> None:
@@ -111,24 +192,266 @@ class _StrictContinuityBackend:
         self._delay_seconds = delay_seconds
         self._max_seq_gap = max_source_sequence_gap
         self._max_capture_gap_ms = max_capture_gap_ms
+        self._pending_ttl_seconds = pending_ttl_seconds
+        self._clock = clock or (lambda: datetime.now(UTC))
         self._force_review_only_index = force_review_only_index
         self._never_seal_index = never_seal_index
 
         self.delivered_events: list[dict] = []
         self.sealed_events: list[dict] = []
         self.source_gap_events: list[dict] = []
+        self.review_only_events: list[tuple[dict, str]] = []
+        self.conflict_responses = 0
+        self.process_calls = 0
         self.evidence_uploads = 0
         self.delay_started = asyncio.Event()
         self.delay_finished = asyncio.Event()
         self.first_deliver_received = asyncio.Event()
 
-        self._seen_event_ids: dict[str, bytes] = {}
-        self._frame_order: dict[str, int] = {}
-        self._head_seq: int | None = None
-        self._head_captured_at: datetime | None = None
-        self._head_subjects: dict[str, tuple[str, int]] = {}
-        self._seals: dict[str, dict] = {}
-        self._pending_reason: dict[str, str] = {}
+        self._stored_events: dict[str, _StoredEventRecord] = {}
+        self._frames: dict[str, _StoredFrame] = {}
+        self._seq_to_frame_id: dict[int, str] = {}
+        self._watermark_seq: int | None = None
+        self._segments: dict[str, _SegmentHead] = {}
+        self._predecessors: dict[tuple[str, int], _PredecessorRecord] = {}
+
+    def _conflict(self) -> httpx.Response:
+        self.conflict_responses += 1
+        return httpx.Response(
+            409,
+            json={"code": "CONFLICT", "message": "Tracked raw storage is unavailable"},
+        )
+
+    def _terminalize(self, frame: _StoredFrame, reason: str) -> tuple[str, str]:
+        frame.state = "REVIEW_ONLY"
+        frame.reason = reason
+        self.review_only_events.append((frame.event, reason))
+        return ("REVIEW_ONLY", reason)
+
+    def _validate_single_part_invariants(self, event: dict, event_id: str) -> bool:
+        """Subset of inspectTrackedFrameParts invariants for single-part frames."""
+        continuity = event["continuity"]
+        observations = event["observations"]
+        retired_reasons: dict[str, str] = {}
+        for item in continuity.get("retiredSegments", []):
+            seg_id = item["segmentId"].lower()
+            if seg_id in retired_reasons and retired_reasons[seg_id] != item["reason"]:
+                return False
+            retired_reasons.setdefault(seg_id, item["reason"])
+
+        seen_subjects: set[str] = set()
+        seen_tracks: dict[int, str] = {}
+        seen_predecessors: dict[tuple[str, int], str] = {}
+        for claim in continuity["subjects"]:
+            seg_id = claim["segmentId"].lower()
+            if seg_id in seen_subjects or seg_id in retired_reasons:
+                return False
+            seen_subjects.add(seg_id)
+            obs_idx = claim["personObservationIndex"]
+            if not (0 <= obs_idx < len(observations)):
+                return False
+            track_id = observations[obs_idx]["trackId"]
+            if track_id in seen_tracks and seen_tracks[track_id] != seg_id:
+                return False
+            seen_tracks[track_id] = seg_id
+            link = claim["link"]
+            if link["kind"] == "CONTINUE":
+                prev_event = link["previousEventId"].lower()
+                prev_key = (prev_event, link["previousPersonObservationIndex"])
+                if prev_event == event_id:
+                    return False
+                if prev_key in seen_predecessors and seen_predecessors[prev_key] != seg_id:
+                    return False
+                seen_predecessors[prev_key] = seg_id
+        return True
+
+    def _admit(self, frame: _StoredFrame) -> tuple[str, dict | str]:
+        """Pure-then-commit admission mirroring tracked-frame-admission and tracked-head-plan."""
+        if frame.state == "SEALED":
+            assert frame.seal is not None
+            return ("SEALED", frame.seal)
+        if frame.state == "REVIEW_ONLY":
+            assert frame.reason is not None
+            return ("REVIEW_ONLY", frame.reason)
+
+        now = self._clock()
+        if now >= frame.pending_until:
+            reason = (
+                "PREDECESSOR_EXPIRED" if frame.state == "PENDING_PREDECESSOR" else "PARTS_EXPIRED"
+            )
+            return self._terminalize(frame, reason)
+
+        if self._never_seal_index is not None and frame.order_index == self._never_seal_index:
+            frame.state = "PENDING_PREDECESSOR"
+            frame.reason = "EARLIER_PENDING"
+            return ("PENDING_PREDECESSOR", "EARLIER_PENDING")
+
+        seq = frame.sequence_number
+        if self._watermark_seq is not None and seq <= self._watermark_seq:
+            return self._terminalize(frame, "LATE_SOURCE_SEQUENCE")
+
+        earlier_pending = any(
+            other.frame_id != frame.frame_id
+            and other.state in ("PENDING_PARTS", "PENDING_PREDECESSOR")
+            and other.sequence_number < seq
+            for other in self._frames.values()
+        )
+        if earlier_pending:
+            frame.state = "PENDING_PREDECESSOR"
+            frame.reason = "EARLIER_PENDING"
+            return ("PENDING_PREDECESSOR", "EARLIER_PENDING")
+
+        if self._watermark_seq is not None and seq - self._watermark_seq > self._max_seq_gap:
+            frame.state = "PENDING_PREDECESSOR"
+            frame.reason = "SOURCE_GAP"
+            if not frame.source_gap_recorded:
+                frame.source_gap_recorded = True
+                self.source_gap_events.append(frame.event)
+            return ("PENDING_PREDECESSOR", "SOURCE_GAP")
+
+        continuity = frame.event["continuity"]
+        planned_subjects: list[tuple[str, dict]] = []
+        for claim in continuity["subjects"]:
+            seg_id = claim["segmentId"].lower()
+            head = self._segments.get(seg_id)
+            if head is not None and head.scope_sha256 != self._scope:
+                return self._terminalize(frame, "SEGMENT_SCOPE_CONFLICT")
+            if head is not None and head.state == "RETIRED":
+                return self._terminalize(frame, "SEGMENT_RETIRED")
+            link = claim["link"]
+            if link["kind"] == "START":
+                if head is not None:
+                    return self._terminalize(frame, "SEGMENT_ALREADY_EXISTS")
+                planned_subjects.append(("START", claim))
+                continue
+
+            prev_event = link["previousEventId"].lower()
+            prev_obs = link["previousPersonObservationIndex"]
+            exact = (
+                head is not None
+                and head.event_id == prev_event
+                and head.person_observation_index == prev_obs
+            )
+            if not exact:
+                prior = self._predecessors.get((prev_event, prev_obs))
+                if prior is None:
+                    frame.state = "PENDING_PREDECESSOR"
+                    frame.reason = "MISSING_PREDECESSOR"
+                    return ("PENDING_PREDECESSOR", "MISSING_PREDECESSOR")
+                if (
+                    prior.segment_id != seg_id
+                    or prior.scope_sha256 != self._scope
+                    or prior.sequence_number >= seq
+                ):
+                    return self._terminalize(frame, "INVALID_PREDECESSOR")
+                prior_frame = self._frames[prior.frame_id]
+                if prior_frame.state == "REVIEW_ONLY":
+                    return self._terminalize(frame, "PREDECESSOR_REJECTED")
+                if prior_frame.state in ("PENDING_PARTS", "PENDING_PREDECESSOR") and (
+                    head is None
+                    or (
+                        head.sequence_number is not None
+                        and prior.sequence_number > head.sequence_number
+                    )
+                ):
+                    frame.state = "PENDING_PREDECESSOR"
+                    frame.reason = "MISSING_PREDECESSOR"
+                    return ("PENDING_PREDECESSOR", "MISSING_PREDECESSOR")
+                return self._terminalize(
+                    frame, "PREDECESSOR_FORK" if head is not None else "HEAD_UNAVAILABLE"
+                )
+
+            assert head is not None
+            if head.sequence_number is None or head.captured_at_ns is None:
+                return self._terminalize(frame, "HEAD_UNAVAILABLE")
+            if head.sequence_number >= seq:
+                return self._terminalize(frame, "LATE_SOURCE_SEQUENCE")
+            if frame.captured_at_ns < head.captured_at_ns:
+                return self._terminalize(frame, "CAPTURE_REWIND")
+            if frame.captured_at_ns - head.captured_at_ns > self._max_capture_gap_ms * 1_000_000:
+                return self._terminalize(frame, "CAPTURE_GAP_EXCEEDED")
+            planned_subjects.append(("CONTINUE", claim))
+
+        planned_retirements: list[tuple[str, bool]] = []
+        seen_retire_ids: set[str] = set()
+        for retired in continuity.get("retiredSegments", []):
+            seg_id = retired["segmentId"].lower()
+            if seg_id in seen_retire_ids:
+                continue
+            seen_retire_ids.add(seg_id)
+            head = self._segments.get(seg_id)
+            if head is not None and head.scope_sha256 != self._scope:
+                return self._terminalize(frame, "SEGMENT_SCOPE_CONFLICT")
+            if head is not None and head.state == "RETIRED":
+                continue
+            if head is not None and head.captured_at_ns is None:
+                return self._terminalize(frame, "HEAD_UNAVAILABLE")
+            if head is not None and frame.captured_at_ns < head.captured_at_ns:
+                return self._terminalize(frame, "CAPTURE_REWIND")
+            planned_retirements.append((retired["segmentId"], head is None))
+
+        # Plan is READY: commit seal, watermark, active heads, and retirements/tombstones.
+        subjects_out = [
+            {
+                "segmentId": claim["segmentId"],
+                "eventId": frame.event["eventId"],
+                "personObservationIndex": claim["personObservationIndex"],
+            }
+            for _kind, claim in planned_subjects
+        ]
+        retired_ids = [seg_id for seg_id, _tombstone in planned_retirements]
+        seal = {
+            "kind": "ADMITTED_TRACKED_FRAME",
+            "scopeSha256": self._scope,
+            "sequenceNumber": frame.event["framePartition"]["sequenceNumber"],
+            "subjects": subjects_out,
+            "retiredSegmentIds": retired_ids,
+        }
+        self._watermark_seq = seq
+        for _kind, claim in planned_subjects:
+            seg_id = claim["segmentId"].lower()
+            self._segments[seg_id] = _SegmentHead(
+                segment_id=seg_id,
+                scope_sha256=self._scope,
+                state="ACTIVE",
+                event_id=frame.event_id,
+                person_observation_index=claim["personObservationIndex"],
+                sequence_number=seq,
+                captured_at_ns=frame.captured_at_ns,
+            )
+        for seg_raw, tombstone in planned_retirements:
+            seg_id = seg_raw.lower()
+            if tombstone:
+                self._segments[seg_id] = _SegmentHead(
+                    segment_id=seg_id,
+                    scope_sha256=self._scope,
+                    state="RETIRED",
+                    event_id=None,
+                    person_observation_index=None,
+                    sequence_number=None,
+                    captured_at_ns=None,
+                )
+            else:
+                self._segments[seg_id].state = "RETIRED"
+
+        frame.state = "SEALED"
+        frame.reason = None
+        frame.seal = seal
+        self.sealed_events.append(frame.event)
+        return ("SEALED", seal)
+
+    def _recover_pending(self) -> None:
+        """Re-evaluate pending frames in ascending (sequenceNumber, eventId) order."""
+        candidates = sorted(
+            (
+                frame
+                for frame in self._frames.values()
+                if frame.state in ("PENDING_PARTS", "PENDING_PREDECESSOR")
+            ),
+            key=lambda item: (item.sequence_number, item.event_id),
+        )
+        for candidate in candidates:
+            self._admit(candidate)
 
     async def handle(self, request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/tracked-parts/evidence"):
@@ -149,153 +472,167 @@ class _StrictContinuityBackend:
                 },
             )
 
-        if request.url.path.endswith("/process"):
-            frame_id = request.url.path.rsplit("/", 2)[-2]
-            if frame_id in self._seals:
-                return httpx.Response(200, json={"kind": "SEALED"})
-            reason = self._pending_reason.get(frame_id)
-            if reason == "REVIEW_ONLY":
+        if request.method == "POST" and request.url.path.endswith("/process"):
+            if request.url.query or request.content:
+                return httpx.Response(
+                    400, json={"code": "INVALID_REQUEST", "message": "Unexpected body or query"}
+                )
+            frame_id = request.url.path.rsplit("/", 2)[-2].lower()
+            frame = self._frames.get(frame_id)
+            if frame is None:
+                return httpx.Response(404, json={"code": "NOT_FOUND"})
+            self.process_calls += 1
+            kind, _payload = self._admit(frame)
+            if kind in ("PENDING_PARTS", "PENDING_PREDECESSOR"):
+                self._recover_pending()
+            if kind == "REVIEW_ONLY":
                 return httpx.Response(
                     200,
                     json={"kind": "TRACKED_FRAME_CHECKED", "frame": {"status": "REVIEW_ONLY"}},
                 )
-            return httpx.Response(200, json={"kind": "PENDING_PREDECESSOR"})
+            return httpx.Response(200, json={"kind": "TRACKED_FRAME_CHECKED"})
 
         if request.method == "GET" and request.url.path.endswith("/result"):
-            frame_id = request.url.path.rsplit("/", 2)[-2]
-            seal = self._seals.get(frame_id)
-            if seal is None:
+            frame_id = request.url.path.rsplit("/", 2)[-2].lower()
+            frame = self._frames.get(frame_id)
+            if frame is None or frame.state != "SEALED" or frame.seal is None:
                 return httpx.Response(404, json={"code": "NOT_READY"})
-            return httpx.Response(200, json=seal)
+            return httpx.Response(200, json=frame.seal)
 
         assert request.url.path.endswith("/tracked-parts/deliver")
-        original = json.loads(request.content)["event"]
-        event_id = original["eventId"]
-        if event_id in self._seen_event_ids:
-            assert self._seen_event_ids[event_id] == request.content, (
-                "Idempotent retry must carry identical wire bytes"
-            )
-        else:
-            self._seen_event_ids[event_id] = request.content
-
+        envelope = json.loads(request.content)
+        original = envelope["event"]
+        envelope_context = envelope["context"]
         partition = original["framePartition"]
-        frame_id = partition["frameId"]
+        part_index = partition["partIndex"]
+        part_count = partition["partCount"]
+        if (
+            type(part_index) is not int
+            or type(part_count) is not int
+            or part_index != 0
+            or part_count != 1
+        ):
+            raise AssertionError(
+                "Bounded stall backend fake only models single-part frames "
+                f"(got partIndex={part_index!r}, partCount={part_count!r})"
+            )
+
+        event_id = original["eventId"].lower()
+        frame_id = partition["frameId"].lower()
         seq = int(partition["sequenceNumber"])
-        captured_at = datetime.fromisoformat(original["capturedAt"])
+        captured_at_ns = _parse_captured_at_ns(original["capturedAt"])
         digest = compute_canonical_payload_hash(original)
+        context_hash = compute_canonical_payload_hash(envelope_context)
+        binding_hash = self._context.binding_hash(digest)
         receipt = {
             "kind": "RAW_STORED",
-            "eventId": event_id,
+            "eventId": original["eventId"],
             "payloadHash": digest,
-            "bindingHash": self._context.binding_hash(digest),
+            "bindingHash": binding_hash,
         }
 
-        if frame_id not in self._frame_order:
-            self._frame_order[frame_id] = len(self._frame_order) + 1
+        existing_event = self._stored_events.get(event_id)
+        if existing_event is not None:
+            expected_record = _StoredEventRecord(
+                payload_hash=digest,
+                context_hash=context_hash,
+                binding_hash=binding_hash,
+                scope_sha256=self._scope,
+                frame_id=frame_id,
+                sequence_number=seq,
+                part_index=part_index,
+                part_count=part_count,
+            )
+            if existing_event != expected_record:
+                return self._conflict()
+            frame = self._frames[frame_id]
+        else:
+            if frame_id in self._frames or seq in self._seq_to_frame_id:
+                return self._conflict()
+            if not self._validate_single_part_invariants(original, event_id):
+                return self._conflict()
+
+            order_index = len(self._frames) + 1
+            now = self._clock()
+            pending_until = now + timedelta(seconds=self._pending_ttl_seconds)
+            initial_reason: str | None = None
+            if original["continuity"]["coverage"]["status"] != "COMPLETE":
+                initial_reason = "INCOMPLETE_COVERAGE"
+            elif (
+                self._force_review_only_index is not None
+                and order_index == self._force_review_only_index
+            ):
+                initial_reason = "SOURCE_REVIEW_ONLY"
+            elif self._watermark_seq is not None and seq <= self._watermark_seq:
+                initial_reason = "LATE_SOURCE_SEQUENCE"
+
+            frame = _StoredFrame(
+                frame_id=frame_id,
+                event_id=event_id,
+                order_index=order_index,
+                sequence_number=seq,
+                captured_at_ns=captured_at_ns,
+                event=original,
+                receipt=receipt,
+                pending_until=pending_until,
+                state="REVIEW_ONLY" if initial_reason is not None else "PENDING_PARTS",
+                reason=initial_reason,
+            )
+            if initial_reason is not None:
+                self.review_only_events.append((original, initial_reason))
+
+            self._stored_events[event_id] = _StoredEventRecord(
+                payload_hash=digest,
+                context_hash=context_hash,
+                binding_hash=binding_hash,
+                scope_sha256=self._scope,
+                frame_id=frame_id,
+                sequence_number=seq,
+                part_index=part_index,
+                part_count=part_count,
+            )
+            self._frames[frame_id] = frame
+            self._seq_to_frame_id[seq] = frame_id
+            for claim in original["continuity"]["subjects"]:
+                self._predecessors[(event_id, claim["personObservationIndex"])] = (
+                    _PredecessorRecord(
+                        segment_id=claim["segmentId"].lower(),
+                        scope_sha256=self._scope,
+                        sequence_number=seq,
+                        frame_id=frame_id,
+                    )
+                )
             self.delivered_events.append(original)
-        idx = self._frame_order[frame_id]
+
         self.first_deliver_received.set()
 
-        if self._delay_frame_index is not None and idx == self._delay_frame_index:
+        if (
+            self._delay_frame_index is not None
+            and frame.order_index == self._delay_frame_index
+            and self._delay_seconds > 0
+        ):
             self.delay_started.set()
             await asyncio.sleep(self._delay_seconds)
             self.delay_finished.set()
 
-        if self._force_review_only_index is not None and idx == self._force_review_only_index:
-            self._pending_reason[frame_id] = "REVIEW_ONLY"
-            return httpx.Response(
-                200,
-                json={
-                    "schemaVersion": "1.0.0",
-                    "kind": "TRACKED_PART_DELIVERED",
-                    "receipt": receipt,
-                    "frame": {"status": "REVIEW_ONLY", "reason": "SOURCE_REVIEW_ONLY"},
-                },
-            )
+        kind, payload = self._admit(frame)
+        if kind == "PENDING_PREDECESSOR":
+            self._recover_pending()
+            kind, payload = self._admit(frame)
 
-        if self._never_seal_index is not None and idx == self._never_seal_index:
-            self._pending_reason[frame_id] = "EARLIER_PENDING"
-            return httpx.Response(
-                200,
-                json={
-                    "schemaVersion": "1.0.0",
-                    "kind": "TRACKED_PART_DELIVERED",
-                    "receipt": receipt,
-                    "frame": {"status": "PENDING", "reason": "EARLIER_PENDING"},
-                },
-            )
-
-        if frame_id in self._seals:
-            return httpx.Response(
-                200,
-                json={
-                    "schemaVersion": "1.0.0",
-                    "kind": "TRACKED_PART_DELIVERED",
-                    "receipt": receipt,
-                    "frame": {"status": "SEALED", "result": self._seals[frame_id]},
-                },
-            )
-
-        # Enforce Backend's immutable sampled continuity ceiling (64 frames / 2000ms).
-        if self._head_seq is not None and self._head_captured_at is not None:
-            seq_gap = seq - self._head_seq
-            time_gap_ms = (captured_at - self._head_captured_at).total_seconds() * 1000.0
-            if seq_gap > self._max_seq_gap or time_gap_ms > self._max_capture_gap_ms:
-                self.source_gap_events.append(original)
-                self._pending_reason[frame_id] = "SOURCE_GAP"
-                return httpx.Response(
-                    200,
-                    json={
-                        "schemaVersion": "1.0.0",
-                        "kind": "TRACKED_PART_DELIVERED",
-                        "receipt": receipt,
-                        "frame": {"status": "PENDING", "reason": "SOURCE_GAP"},
-                    },
-                )
-
-        # Validate every CONTINUE link against the exact previously sealed head.
-        for claim in original["continuity"]["subjects"]:
-            link = claim["link"]
-            if link["kind"] == "CONTINUE":
-                prior = self._head_subjects.get(claim["segmentId"])
-                expected = (link["previousEventId"], link["previousPersonObservationIndex"])
-                assert prior == expected, (
-                    f"Predecessor corruption on seq {seq}: got {expected}, head has {prior}"
-                )
-
-        subjects = [
-            {
-                "segmentId": item["segmentId"],
-                "eventId": event_id,
-                "personObservationIndex": item["personObservationIndex"],
-            }
-            for item in original["continuity"]["subjects"]
-        ]
-        retired_ids = [
-            item["segmentId"] for item in original["continuity"].get("retiredSegments", [])
-        ]
-        seal = {
-            "kind": "ADMITTED_TRACKED_FRAME",
-            "scopeSha256": self._scope,
-            "sequenceNumber": partition["sequenceNumber"],
-            "subjects": subjects,
-            "retiredSegmentIds": retired_ids,
-        }
-        self._seals[frame_id] = seal
-        self._head_seq = seq
-        self._head_captured_at = captured_at
-        self._head_subjects = {
-            item["segmentId"]: (item["eventId"], item["personObservationIndex"])
-            for item in subjects
-        }
-        self.sealed_events.append(original)
+        if kind == "SEALED":
+            frame_out: dict = {"status": "SEALED", "result": payload}
+        elif kind == "REVIEW_ONLY":
+            frame_out = {"status": "REVIEW_ONLY", "reason": payload}
+        else:
+            frame_out = {"status": "PENDING", "reason": payload}
         return httpx.Response(
             200,
             json={
                 "schemaVersion": "1.0.0",
                 "kind": "TRACKED_PART_DELIVERED",
-                "receipt": receipt,
-                "frame": {"status": "SEALED", "result": seal},
+                "receipt": frame.receipt,
+                "frame": frame_out,
             },
         )
 
@@ -745,6 +1082,8 @@ async def test_assembled_runtime_with_request_progress_and_detect_ahead_survives
             await client.aclose()
 
     assert backend.source_gap_events == []
+    assert backend.review_only_events == []
+    assert backend.conflict_responses == 0
     assert len(backend.sealed_events) == result.frames_processed >= 5
     sealed_seqs = [int(ev["framePartition"]["sequenceNumber"]) for ev in backend.sealed_events]
     assert all(b - a <= 64 for a, b in zip(sealed_seqs, sealed_seqs[1:], strict=False))
@@ -1302,19 +1641,15 @@ async def test_cancellation_during_delayed_spillover_replays_cleanly_from_reopen
     assert tracker._last_sequence == first_seq
     assert zones._last_sequence == first_seq
 
-    # Reopen SQLite outbox after restart: exact Frame 1 replays and seals with zero duplicates.
+    # Reopen SQLite outbox after restart: exact Frame 1 replays idempotently on the SAME backend.
     reopened = SqliteEventOutbox(fix.outbox.path, tracked_initial_result_delay=timedelta(0))
     pending_items = await reopened.ready_tracked_delivery_items(fix.credential, limit=10)
     assert len(pending_items) == 1
-    backend_restart = _StrictContinuityBackend(
-        scope_sha256=fix.scope,
-        context=fix.context,
-        delay_frame_index=None,
-    )
+    backend._delay_frame_index = None
     async with BackendClient(
         "https://backend.example",
         "synthetic-service",
-        transport=httpx.MockTransport(backend_restart.handle),
+        transport=httpx.MockTransport(backend.handle),
     ) as restart_client:
         restart_dispatcher = OutboxDispatcher(
             reopened,
@@ -1329,8 +1664,11 @@ async def test_cancellation_during_delayed_spillover_replays_cleanly_from_reopen
     assert not await reopened.has_pending_tracked_frame(fix.credential)
     head = await reopened.read_tracked_predecessor(fix.scope, str(first_seq))
     assert head is not None and head.sequence_number == str(first_seq)
-    assert len(backend_restart.sealed_events) == 1
-    assert backend_restart.sealed_events[0]["eventId"] == backend.delivered_events[0]["eventId"]
+    assert len(backend.sealed_events) == 1
+    assert len(backend.delivered_events) == 1
+    assert backend.conflict_responses == 0
+    assert backend.review_only_events == []
+    assert backend.sealed_events[0]["eventId"] == backend.delivered_events[0]["eventId"]
 
 
 @pytest.mark.anyio
@@ -1434,6 +1772,634 @@ async def test_unconfirmed_mode_high_fps_paced_staging_prevents_queue_fill_stall
             result = await asyncio.wait_for(worker_task, timeout=6.0)
 
     assert backend.source_gap_events == []
+    assert backend.review_only_events == []
+    assert backend.conflict_responses == 0
     assert len(backend.sealed_events) == result.frames_processed >= 5
     sealed_seqs = [int(ev["framePartition"]["sequenceNumber"]) for ev in backend.sealed_events]
     assert all(b - a <= 64 for a, b in zip(sealed_seqs, sealed_seqs[1:], strict=False))
+
+
+def _wire_tracked_event(
+    fix,
+    *,
+    seq: int,
+    captured_at: str,
+    subjects: list[dict],
+    retired_segments: list[dict] | None = None,
+    event_id: str | None = None,
+    frame_id: str | None = None,
+    part_index: int = 0,
+    part_count: int = 1,
+    coverage_status: str = "COMPLETE",
+) -> dict:
+    """Build a minimal canonical tracked wire payload for protocol boundary tests."""
+    observations = [
+        {
+            "type": "PERSON",
+            "trackId": idx + 1,
+            "boundingBox": {"x1": 0.1, "y1": 0.1, "x2": 0.3, "y2": 0.8},
+            "confidence": 0.95,
+        }
+        for idx in range(max(1, len(subjects)))
+    ]
+    return {
+        "schemaVersion": "1.7.0",
+        "eventId": event_id or str(uuid4()),
+        "cameraExternalId": fix.bundle.camera_external_id,
+        "streamSessionId": str(fix.template.session_id),
+        "capturedAt": captured_at,
+        "frameDimensions": {"width": 64, "height": 48},
+        "framePartition": {
+            "frameId": frame_id or str(uuid4()),
+            "sequenceNumber": str(seq),
+            "partIndex": part_index,
+            "partCount": part_count,
+        },
+        "continuity": {
+            "profileSha256": "b" * 64,
+            "coverage": {"status": coverage_status},
+            "subjects": subjects,
+            "retiredSegments": retired_segments or [],
+        },
+        "observations": observations,
+        "evidence": [],
+    }
+
+
+def _deliver_request(event: dict, context_wire: dict) -> httpx.Request:
+    return httpx.Request(
+        "POST",
+        "https://backend.example/api/v1/integrations/ai/tracked-parts/deliver",
+        json={"schemaVersion": "1.0.0", "event": event, "context": context_wire},
+    )
+
+
+def _process_request(fix, frame_id: str) -> httpx.Request:
+    return httpx.Request(
+        "POST",
+        (
+            "https://backend.example/api/v1/integrations/ai/cameras/"
+            f"{fix.credential.camera_id}/generations/{fix.credential.worker_generation_id}"
+            f"/sessions/{fix.credential.stream_session_id}/tracked-frames/{frame_id}/process"
+        ),
+    )
+
+
+def _result_request(fix, frame_id: str) -> httpx.Request:
+    return httpx.Request(
+        "GET",
+        (
+            "https://backend.example/api/v1/integrations/ai/cameras/"
+            f"{fix.credential.camera_id}/generations/{fix.credential.worker_generation_id}"
+            f"/sessions/{fix.credential.stream_session_id}/tracked-frames/{frame_id}/result"
+        ),
+    )
+
+
+@pytest.mark.anyio
+async def test_fake_backend_protocol_boundaries_distinguish_gap_rewind_conflicts_and_recovery(
+    tmp_path: Path,
+) -> None:
+    """Verify the bounded fake mirrors Backend head-plan, storage 409, and /process semantics."""
+    fix = await _tracked_fixture(tmp_path)
+    context_wire = fix.context.model_dump(mode="json", by_alias=True)
+    now = [datetime(2026, 12, 6, 12, 0, 0, tzinfo=UTC)]
+    backend = _StrictContinuityBackend(
+        scope_sha256=fix.scope,
+        context=fix.context,
+        delay_frame_index=None,
+        pending_ttl_seconds=10.0,
+        clock=lambda: now[0],
+    )
+
+    # 1. Explicit rejection of unsupported multi-part frames (cannot silently seal).
+    multipart = _wire_tracked_event(
+        fix,
+        seq=1,
+        captured_at="2026-12-06T12:00:00.000Z",
+        subjects=[],
+        part_index=0,
+        part_count=2,
+    )
+    with pytest.raises(AssertionError, match="single-part"):
+        await backend.handle(_deliver_request(multipart, context_wire))
+
+    # 2. Seal Frame 10 with Segment A START + tombstone retirement of unseen Segment T.
+    seg_a = str(uuid4())
+    seg_tombstone = str(uuid4())
+    ev10 = _wire_tracked_event(
+        fix,
+        seq=10,
+        captured_at="2026-12-06T12:00:00.000Z",
+        subjects=[{"segmentId": seg_a, "personObservationIndex": 0, "link": {"kind": "START"}}],
+        retired_segments=[{"segmentId": seg_tombstone, "reason": "LOST_TRACK"}],
+    )
+    res10 = await backend.handle(_deliver_request(ev10, context_wire))
+    assert res10.status_code == 200
+    assert res10.json()["frame"]["status"] == "SEALED"
+    assert res10.json()["frame"]["result"]["retiredSegmentIds"] == [seg_tombstone]
+
+    # 3. Idempotent exact retry returns 200 SEALED; mutated payload/same-seq/sealed-frame -> 409.
+    res10_dup = await backend.handle(_deliver_request(ev10, context_wire))
+    assert res10_dup.status_code == 200
+    assert res10_dup.json()["frame"]["status"] == "SEALED"
+
+    ev10_mutated = json.loads(json.dumps(ev10))
+    ev10_mutated["capturedAt"] = "2026-12-06T12:00:00.100Z"
+    assert (await backend.handle(_deliver_request(ev10_mutated, context_wire))).status_code == 409
+
+    ev10_same_seq = _wire_tracked_event(
+        fix, seq=10, captured_at="2026-12-06T12:00:00.200Z", subjects=[]
+    )
+    assert (await backend.handle(_deliver_request(ev10_same_seq, context_wire))).status_code == 409
+
+    ev10_same_frame = _wire_tracked_event(
+        fix,
+        seq=11,
+        captured_at="2026-12-06T12:00:00.200Z",
+        subjects=[],
+        frame_id=ev10["framePartition"]["frameId"],
+    )
+    assert (
+        await backend.handle(_deliver_request(ev10_same_frame, context_wire))
+    ).status_code == 409
+
+    # Subject and retirement overlap in same frame -> 409.
+    ev_overlap = _wire_tracked_event(
+        fix,
+        seq=11,
+        captured_at="2026-12-06T12:00:00.300Z",
+        subjects=[{"segmentId": seg_a, "personObservationIndex": 0, "link": {"kind": "START"}}],
+        retired_segments=[{"segmentId": seg_a, "reason": "LOST_TRACK"}],
+    )
+    assert (await backend.handle(_deliver_request(ev_overlap, context_wire))).status_code == 409
+
+    # 4. Watermark check: seq <= watermark (seq=9) -> REVIEW_ONLY (LATE_SOURCE_SEQUENCE).
+    ev9 = _wire_tracked_event(fix, seq=9, captured_at="2026-12-06T11:59:59.500Z", subjects=[])
+    res9 = await backend.handle(_deliver_request(ev9, context_wire))
+    assert res9.json()["frame"] == {"status": "REVIEW_ONLY", "reason": "LATE_SOURCE_SEQUENCE"}
+
+    # 5. Per-segment 2000ms check across an intermediate frame:
+    # Frame 11 (t=+1.5s) omits Segment A and starts Segment B -> SEALED.
+    seg_b = str(uuid4())
+    ev11 = _wire_tracked_event(
+        fix,
+        seq=11,
+        captured_at="2026-12-06T12:00:01.500Z",
+        subjects=[{"segmentId": seg_b, "personObservationIndex": 0, "link": {"kind": "START"}}],
+    )
+    assert (await backend.handle(_deliver_request(ev11, context_wire))).json()["frame"][
+        "status"
+    ] == "SEALED"
+
+    # Frame 12 (t=+2.5s, only 1.0s after Frame 11, but 2.5s after Segment A's head!) tries to
+    # CONTINUE Segment A -> MUST be terminal REVIEW_ONLY (CAPTURE_GAP_EXCEEDED), NOT PENDING.
+    ev12_stale_a = _wire_tracked_event(
+        fix,
+        seq=12,
+        captured_at="2026-12-06T12:00:02.500Z",
+        subjects=[
+            {
+                "segmentId": seg_a,
+                "personObservationIndex": 0,
+                "link": {
+                    "kind": "CONTINUE",
+                    "previousEventId": ev10["eventId"],
+                    "previousPersonObservationIndex": 0,
+                },
+            }
+        ],
+    )
+    res12 = await backend.handle(_deliver_request(ev12_stale_a, context_wire))
+    assert res12.json()["frame"] == {"status": "REVIEW_ONLY", "reason": "CAPTURE_GAP_EXCEEDED"}
+
+    # Frame 13 tries to CONTINUE from rejected Frame 12 -> PREDECESSOR_REJECTED.
+    ev13_rej = _wire_tracked_event(
+        fix,
+        seq=13,
+        captured_at="2026-12-06T12:00:02.600Z",
+        subjects=[
+            {
+                "segmentId": seg_a,
+                "personObservationIndex": 0,
+                "link": {
+                    "kind": "CONTINUE",
+                    "previousEventId": ev12_stale_a["eventId"],
+                    "previousPersonObservationIndex": 0,
+                },
+            }
+        ],
+    )
+    assert (await backend.handle(_deliver_request(ev13_rej, context_wire))).json()["frame"] == {
+        "status": "REVIEW_ONLY",
+        "reason": "PREDECESSOR_REJECTED",
+    }
+
+    # 6. Duplicate START on active Segment B -> ALREADY_EXISTS; tombstone -> SEGMENT_RETIRED.
+    ev14_dup_start = _wire_tracked_event(
+        fix,
+        seq=14,
+        captured_at="2026-12-06T12:00:02.700Z",
+        subjects=[{"segmentId": seg_b, "personObservationIndex": 0, "link": {"kind": "START"}}],
+    )
+    assert (await backend.handle(_deliver_request(ev14_dup_start, context_wire))).json()[
+        "frame"
+    ] == {"status": "REVIEW_ONLY", "reason": "SEGMENT_ALREADY_EXISTS"}
+
+    ev15_tomb = _wire_tracked_event(
+        fix,
+        seq=15,
+        captured_at="2026-12-06T12:00:02.800Z",
+        subjects=[
+            {"segmentId": seg_tombstone, "personObservationIndex": 0, "link": {"kind": "START"}}
+        ],
+    )
+    assert (await backend.handle(_deliver_request(ev15_tomb, context_wire))).json()["frame"] == {
+        "status": "REVIEW_ONLY",
+        "reason": "SEGMENT_RETIRED",
+    }
+
+    # 7. CAPTURE_REWIND on CONTINUE and on retiredSegments -> REVIEW_ONLY (CAPTURE_REWIND).
+    ev16_rewind_cont = _wire_tracked_event(
+        fix,
+        seq=16,
+        captured_at="2026-12-06T12:00:01.000Z",
+        subjects=[
+            {
+                "segmentId": seg_b,
+                "personObservationIndex": 0,
+                "link": {
+                    "kind": "CONTINUE",
+                    "previousEventId": ev11["eventId"],
+                    "previousPersonObservationIndex": 0,
+                },
+            }
+        ],
+    )
+    assert (await backend.handle(_deliver_request(ev16_rewind_cont, context_wire))).json()[
+        "frame"
+    ] == {"status": "REVIEW_ONLY", "reason": "CAPTURE_REWIND"}
+
+    ev17_rewind_ret = _wire_tracked_event(
+        fix,
+        seq=17,
+        captured_at="2026-12-06T12:00:01.000Z",
+        subjects=[],
+        retired_segments=[{"segmentId": seg_b, "reason": "LOST_TRACK"}],
+    )
+    assert (await backend.handle(_deliver_request(ev17_rewind_ret, context_wire))).json()[
+        "frame"
+    ] == {"status": "REVIEW_ONLY", "reason": "CAPTURE_REWIND"}
+
+    # 8. >2000ms gap within <=64 frames using retirement + fresh START (no CONTINUE) -> SEALED!
+    seg_c = str(uuid4())
+    ev18_disc = _wire_tracked_event(
+        fix,
+        seq=18,
+        captured_at="2026-12-06T12:00:06.000Z",
+        subjects=[{"segmentId": seg_c, "personObservationIndex": 0, "link": {"kind": "START"}}],
+        retired_segments=[
+            {"segmentId": seg_a, "reason": "FRAME_DISCONTINUITY"},
+            {"segmentId": seg_b, "reason": "FRAME_DISCONTINUITY"},
+        ],
+    )
+    res18 = await backend.handle(_deliver_request(ev18_disc, context_wire))
+    assert res18.json()["frame"]["status"] == "SEALED"
+    assert set(res18.json()["frame"]["result"]["retiredSegmentIds"]) == {seg_a, seg_b}
+
+    # Touching retired Segment A afterward -> SEGMENT_RETIRED.
+    ev19_retired = _wire_tracked_event(
+        fix,
+        seq=19,
+        captured_at="2026-12-06T12:00:06.500Z",
+        subjects=[{"segmentId": seg_a, "personObservationIndex": 0, "link": {"kind": "START"}}],
+    )
+    assert (await backend.handle(_deliver_request(ev19_retired, context_wire))).json()["frame"] == {
+        "status": "REVIEW_ONLY",
+        "reason": "SEGMENT_RETIRED",
+    }
+
+    # 9. Global >64-frame jump (18 -> 83, +65) -> PENDING (SOURCE_GAP), even without CONTINUE.
+    ev83_gap = _wire_tracked_event(
+        fix,
+        seq=83,
+        captured_at="2026-12-06T12:00:06.800Z",
+        subjects=[],
+        retired_segments=[{"segmentId": seg_c, "reason": "FRAME_DISCONTINUITY"}],
+    )
+    res83 = await backend.handle(_deliver_request(ev83_gap, context_wire))
+    assert res83.json()["frame"] == {"status": "PENDING", "reason": "SOURCE_GAP"}
+
+    # 10. EARLIER_PENDING + /process ascending recovery + 404 unknown + pendingUntil expiry.
+    # Frame 84 arrives while Frame 83 is PENDING -> EARLIER_PENDING (cannot leapfrog!).
+    ev84 = _wire_tracked_event(fix, seq=84, captured_at="2026-12-06T12:00:07.000Z", subjects=[])
+    res84 = await backend.handle(_deliver_request(ev84, context_wire))
+    assert res84.json()["frame"] == {"status": "PENDING", "reason": "EARLIER_PENDING"}
+
+    # Unknown frameId on /process -> 404.
+    assert (await backend.handle(_process_request(fix, str(uuid4())))).status_code == 404
+
+    # /process on pending Frame 83 returns exact wire kind TRACKED_FRAME_CHECKED.
+    proc83 = await backend.handle(_process_request(fix, ev83_gap["framePartition"]["frameId"]))
+    assert proc83.status_code == 200
+    assert proc83.json() == {"kind": "TRACKED_FRAME_CHECKED"}
+
+    # Fill the gap with Frame 50 (<=64 from watermark 18): Frame 50 seals; then /process on
+    # Frame 84 recovers Frame 83 and Frame 84 in ascending sequence order!
+    ev50 = _wire_tracked_event(
+        fix,
+        seq=50,
+        captured_at="2026-12-06T12:00:06.600Z",
+        subjects=[
+            {
+                "segmentId": seg_c,
+                "personObservationIndex": 0,
+                "link": {
+                    "kind": "CONTINUE",
+                    "previousEventId": ev18_disc["eventId"],
+                    "previousPersonObservationIndex": 0,
+                },
+            }
+        ],
+    )
+    assert (await backend.handle(_deliver_request(ev50, context_wire))).json()["frame"][
+        "status"
+    ] == "SEALED"
+
+    # PREDECESSOR_FORK: Frame 51 tries to CONTINUE Segment C from stale Frame 18 instead of 50.
+    ev51_fork = _wire_tracked_event(
+        fix,
+        seq=51,
+        captured_at="2026-12-06T12:00:06.650Z",
+        subjects=[
+            {
+                "segmentId": seg_c,
+                "personObservationIndex": 0,
+                "link": {
+                    "kind": "CONTINUE",
+                    "previousEventId": ev18_disc["eventId"],
+                    "previousPersonObservationIndex": 0,
+                },
+            }
+        ],
+    )
+    assert (await backend.handle(_deliver_request(ev51_fork, context_wire))).json()["frame"] == {
+        "status": "REVIEW_ONLY",
+        "reason": "PREDECESSOR_FORK",
+    }
+
+    proc84 = await backend.handle(_process_request(fix, ev84["framePartition"]["frameId"]))
+    assert proc84.status_code == 200
+    assert proc84.json() == {"kind": "TRACKED_FRAME_CHECKED"}
+    assert (
+        await backend.handle(_result_request(fix, ev83_gap["framePartition"]["frameId"]))
+    ).status_code == 200
+    assert (
+        await backend.handle(_result_request(fix, ev84["framePartition"]["frameId"]))
+    ).status_code == 200
+
+    # Pending expiry: hold Frame 200 (>64 from 84), advance clock past pending_ttl_seconds,
+    # /process must return exact REVIEW_ONLY wire payload (PREDECESSOR_EXPIRED).
+    ev200 = _wire_tracked_event(fix, seq=200, captured_at="2026-12-06T12:00:08.000Z", subjects=[])
+    assert (await backend.handle(_deliver_request(ev200, context_wire))).json()["frame"] == {
+        "status": "PENDING",
+        "reason": "SOURCE_GAP",
+    }
+    now[0] = now[0] + timedelta(seconds=11.0)
+    proc200 = await backend.handle(_process_request(fix, ev200["framePartition"]["frameId"]))
+    assert proc200.status_code == 200
+    assert proc200.json() == {
+        "kind": "TRACKED_FRAME_CHECKED",
+        "frame": {"status": "REVIEW_ONLY"},
+    }
+    assert backend.review_only_events[-1][1] == "PREDECESSOR_EXPIRED"
+
+
+@pytest.mark.anyio
+async def test_worker_handles_process_pending_expiry_and_genuine_2000ms_discontinuity(
+    tmp_path: Path,
+) -> None:
+    """Verify worker fail-closes on /process pendingUntil expiry and seals genuine >2s pause."""
+    continuity = FrameContinuityPolicy(
+        max_source_sequence_gap=64, max_capture_gap=timedelta(milliseconds=2000)
+    )
+
+    # Case A: Backend pendingUntil expires while Frame 1 is held pending -> /process returns
+    # TRACKED_FRAME_CHECKED + REVIEW_ONLY -> worker immediately fails closed & rolls back bridges.
+    fix_exp = await _tracked_fixture(tmp_path / "process_expiry")
+    push_exp = BrowserPushFrameSource(
+        stream_id=fix_exp.template.stream_id,
+        camera_external_id=fix_exp.bundle.camera_external_id,
+        session_id=fix_exp.template.session_id,
+        read_timeout_seconds=5.0,
+    )
+    stream_exp = StreamWorker(
+        StreamConfig(
+            stream_id=fix_exp.template.stream_id,
+            camera_external_id=fix_exp.bundle.camera_external_id,
+            source_url="browser://lease",
+            is_live=True,
+            max_queue_size=1,
+            max_consecutive_failures=1,
+        ),
+        source=push_exp,
+        browser_uplink_session_id=fix_exp.template.session_id,
+    )
+    backend_exp = _StrictContinuityBackend(
+        scope_sha256=fix_exp.scope,
+        context=fix_exp.context,
+        delay_frame_index=None,
+        never_seal_index=1,
+        pending_ttl_seconds=1.1,
+    )
+    tracker_exp = IoUPersonTracker(continuity_policy=continuity)
+    zones_exp = RestrictedZonePipeline(continuity_policy=continuity)
+    stop_exp = asyncio.Event()
+    async with BackendClient(
+        "https://backend.example",
+        "synthetic-service",
+        transport=httpx.MockTransport(backend_exp.handle),
+    ) as client_exp:
+        dispatcher_exp = OutboxDispatcher(
+            fix_exp.outbox,
+            client_exp,
+            generation_credential=fix_exp.credential,
+            tracked_batch_limit=4,
+            request_tracked_frame_progress=True,
+            combined_tracked_delivery=True,
+        )
+        worker_exp = HeadlessCameraProcessingWorker(
+            stream=stream_exp,
+            detector=_FastPersonMissingDetector(fix_exp.template, delay_seconds=0.005),
+            pipeline=Mf05Mf06Pipeline(
+                tracker=tracker_exp,
+                ppe=PpePipeline(),
+                zones=zones_exp,
+                ppe_region_id=PPE_REGION_ID,
+                tracked_v17=True,
+            ),
+            ppe_region_id=fix_exp.bundle.regions[0].region_id,
+            configurations=fix_exp.store,
+            outbox=fix_exp.outbox,
+            dispatcher=dispatcher_exp,
+            delivery_interval_seconds=0.05,
+            delivery_context_provider=lambda _b, _f, _k: asyncio.sleep(0, result=fix_exp.context),
+            tracked_capture=TrackedCapturePolicy(
+                credential=fix_exp.credential,
+                site_id=SITE_ID,
+                profile_sha256="b" * 64,
+                pending_seconds=30.0,
+                predecessor_wait_seconds=10.0,
+                max_pending=4,
+                max_bytes=500_000,
+                continuity_policy=continuity,
+            ),
+            confirm_tracked_before_capture=True,
+        )
+        task_exp = asyncio.create_task(worker_exp.run())
+        while not push_exp.is_connected:
+            await asyncio.sleep(0.01)
+        push_exp.mark_ws_connected()
+        push_task_exp = asyncio.create_task(
+            _push_browser_frames(
+                push_exp,
+                lease_id=fix_exp.template.session_id,
+                stop_event=stop_exp,
+                interval_seconds=0.04,
+                start_seq=1,
+            )
+        )
+        try:
+            with pytest.raises(OutboxDeliveryBlocked, match="source recovery"):
+                await asyncio.wait_for(task_exp, timeout=4.0)
+        finally:
+            stop_exp.set()
+            await asyncio.gather(push_task_exp, return_exceptions=True)
+
+    assert backend_exp.process_calls >= 1
+    assert any(reason == "PREDECESSOR_EXPIRED" for _ev, reason in backend_exp.review_only_events)
+    first_seq_exp = int(backend_exp.delivered_events[0]["framePartition"]["sequenceNumber"])
+    assert worker_exp._last_tracked_sequence == first_seq_exp
+    assert tracker_exp._last_sequence == first_seq_exp
+    assert zones_exp._last_sequence == first_seq_exp
+
+    # Case B: Genuine external source freeze >2000ms within <=64 frames: worker retires old
+    # segment with FRAME_DISCONTINUITY + starts new segment (no illegal CONTINUE); Backend seals.
+    fix_disc = await _tracked_fixture(tmp_path / "genuine_discontinuity")
+    t0 = datetime(2026, 12, 6, 12, 10, 0, tzinfo=UTC)
+    push_now = [t0]
+    push_disc = BrowserPushFrameSource(
+        stream_id=fix_disc.template.stream_id,
+        camera_external_id=fix_disc.bundle.camera_external_id,
+        session_id=fix_disc.template.session_id,
+        clock=lambda: push_now[0],
+        read_timeout_seconds=5.0,
+    )
+    stream_disc = StreamWorker(
+        StreamConfig(
+            stream_id=fix_disc.template.stream_id,
+            camera_external_id=fix_disc.bundle.camera_external_id,
+            source_url="browser://lease",
+            is_live=True,
+            max_queue_size=1,
+            max_consecutive_failures=1,
+        ),
+        source=push_disc,
+        browser_uplink_session_id=fix_disc.template.session_id,
+    )
+    backend_disc = _StrictContinuityBackend(
+        scope_sha256=fix_disc.scope,
+        context=fix_disc.context,
+        delay_frame_index=None,
+    )
+    jpeg = _tiny_jpeg_bytes()
+    async with BackendClient(
+        "https://backend.example",
+        "synthetic-service",
+        transport=httpx.MockTransport(backend_disc.handle),
+    ) as client_disc:
+        dispatcher_disc = OutboxDispatcher(
+            fix_disc.outbox,
+            client_disc,
+            generation_credential=fix_disc.credential,
+            tracked_batch_limit=4,
+            request_tracked_frame_progress=True,
+            combined_tracked_delivery=True,
+        )
+        worker_disc = HeadlessCameraProcessingWorker(
+            stream=stream_disc,
+            detector=_FastPersonMissingDetector(fix_disc.template, delay_seconds=0.002),
+            pipeline=Mf05Mf06Pipeline(
+                tracker=IoUPersonTracker(continuity_policy=continuity),
+                ppe=PpePipeline(),
+                zones=RestrictedZonePipeline(continuity_policy=continuity),
+                ppe_region_id=PPE_REGION_ID,
+                tracked_v17=True,
+            ),
+            ppe_region_id=fix_disc.bundle.regions[0].region_id,
+            configurations=fix_disc.store,
+            outbox=fix_disc.outbox,
+            dispatcher=dispatcher_disc,
+            delivery_interval_seconds=0.03,
+            delivery_context_provider=lambda _b, _f, _k: asyncio.sleep(0, result=fix_disc.context),
+            tracked_capture=TrackedCapturePolicy(
+                credential=fix_disc.credential,
+                site_id=SITE_ID,
+                profile_sha256="b" * 64,
+                pending_seconds=30.0,
+                predecessor_wait_seconds=10.0,
+                max_pending=4,
+                max_bytes=500_000,
+                continuity_policy=continuity,
+            ),
+            confirm_tracked_before_capture=True,
+        )
+        task_disc = asyncio.create_task(worker_disc.run())
+        while not push_disc.is_connected:
+            await asyncio.sleep(0.01)
+        push_disc.mark_ws_connected()
+        # Frames 1-2 normal (100ms apart), then external 2.3s freeze before Frames 3-4!
+        schedule_frames = [
+            (1, t0),
+            (2, t0 + timedelta(milliseconds=100)),
+            (3, t0 + timedelta(milliseconds=2400)),
+            (4, t0 + timedelta(milliseconds=2500)),
+        ]
+        for seq_num, ts in schedule_frames:
+            push_now[0] = ts
+            await push_disc.push_payload(
+                encode_browser_push_binary_frame(
+                    lease_id=fix_disc.template.session_id,
+                    sequence=seq_num,
+                    captured_at=ts.isoformat().replace("+00:00", "Z"),
+                    width=64,
+                    height=48,
+                    jpeg_bytes=jpeg,
+                )
+            )
+            deadline = time.monotonic() + 2.0
+            while len(backend_disc.sealed_events) < seq_num and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+        await stream_disc.stop()
+        result_disc = await asyncio.wait_for(task_disc, timeout=5.0)
+
+    assert result_disc.frames_processed == 4
+    assert len(backend_disc.sealed_events) == 4
+    assert backend_disc.source_gap_events == []
+    assert backend_disc.review_only_events == []
+    assert backend_disc.conflict_responses == 0
+    seg_before = backend_disc.sealed_events[0]["continuity"]["subjects"][0]["segmentId"]
+    assert backend_disc.sealed_events[1]["continuity"]["subjects"][0]["segmentId"] == seg_before
+    # Frame 3 (>2000ms, <=64 frames) must retire seg_before with FRAME_DISCONTINUITY and START new.
+    ev3 = backend_disc.sealed_events[2]
+    assert ev3["continuity"]["retiredSegments"] == [
+        {"segmentId": seg_before, "reason": "FRAME_DISCONTINUITY"}
+    ]
+    seg_after = ev3["continuity"]["subjects"][0]["segmentId"]
+    assert seg_after != seg_before
+    assert ev3["continuity"]["subjects"][0]["link"] == {
+        "kind": "START",
+        "reason": "FRAME_DISCONTINUITY",
+    }
+    assert backend_disc.sealed_events[3]["continuity"]["subjects"][0]["segmentId"] == seg_after
+    assert backend_disc.sealed_events[3]["continuity"]["subjects"][0]["link"]["kind"] == "CONTINUE"

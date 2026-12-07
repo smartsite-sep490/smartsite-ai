@@ -1907,13 +1907,10 @@ async def test_v2_tracked_captured_at_bound_and_sent_raw_mismatch_fail_closed() 
             )
             for p in packets
         ]
-        # f2_future appears only AFTER media-frame(4) satisfies capturedAt bound;
-        # f4_bad_tracked never appears; f5_valid succeeds afterwards.
-        idx_raw4 = summary.index(("media-frame", "4", f4_raw.captured_at_iso, None))
-        idx_t2 = summary.index(
-            ("overlay-metadata", "2", f2_future.captured_at_iso, "TRACKED_ANALYSIS")
-        )
-        assert idx_t2 > idx_raw4
+        # f2_future (unseen raw seq=2) is suppressed rather than emitted unpaired;
+        # f4_bad_tracked fails closed & invalidates slot; f5_valid succeeds afterwards.
+        assert ("media-frame", "4", f4_raw.captured_at_iso, None) in summary
+        assert all(not (item[0] == "overlay-metadata" and item[1] == "2") for item in summary)
         assert all(
             not (
                 item[0] == "overlay-metadata"
@@ -1922,12 +1919,11 @@ async def test_v2_tracked_captured_at_bound_and_sent_raw_mismatch_fail_closed() 
             )
             for item in summary
         )
-        assert (
-            "overlay-metadata",
-            "5",
-            f5_valid.captured_at_iso,
-            "TRACKED_ANALYSIS",
-        ) in summary
+        idx_raw5 = summary.index(("media-frame", "5", f5_valid.captured_at_iso, None))
+        idx_t5 = summary.index(
+            ("overlay-metadata", "5", f5_valid.captured_at_iso, "TRACKED_ANALYSIS")
+        )
+        assert idx_t5 > idx_raw5
     finally:
         await raw.stop()
         await raw.wait_for_release()
@@ -1999,3 +1995,460 @@ async def test_preliminary_worker_wait_for_release_propagates_outer_cancellation
     with pytest.raises(asyncio.CancelledError):
         await release_task
     assert cleanup_finished is True
+
+
+def _assert_v2_overlays_pair_with_prior_exact_raw(packets: list[dict[str, Any]]) -> None:
+    """Mirror Backend CameraV2PairBuffer invariant: every overlay matches a prior sent raw frame."""
+    seen_raw: dict[tuple[str, str], str] = {}
+    last_raw_seq_by_session: dict[str, int] = {}
+    for pkt in packets:
+        session_id = str(pkt["sessionId"])
+        seq_str = str(pkt["sequenceNumber"])
+        seq_int = int(seq_str)
+        cap = str(pkt["capturedAt"])
+        if pkt["type"] == "media-frame":
+            prev = last_raw_seq_by_session.get(session_id, -1)
+            assert seq_int > prev, f"non-monotonic media-frame {seq_int} <= {prev}"
+            last_raw_seq_by_session[session_id] = seq_int
+            seen_raw[(session_id, seq_str)] = cap
+        elif pkt["type"] == "overlay-metadata":
+            assert (session_id, seq_str) in seen_raw, (
+                f"UNSEEN_RAW overlay {pkt.get('overlayStage')} seq={seq_str} "
+                f"(lastRaw={last_raw_seq_by_session.get(session_id)})"
+            )
+            assert seen_raw[(session_id, seq_str)] == cap
+
+
+@pytest.mark.anyio
+async def test_v2_late_subscriber_emits_retained_raw_and_tracked_before_newer_raw() -> None:
+    # Exact late-subscriber probe vector: cached TRACKED_ANALYSIS(258, age=1248ms)
+    # while observer.latest() has already advanced to raw(260) in the same session.
+    t0 = datetime.now(UTC)
+    now = t0 + timedelta(milliseconds=1248)
+    cfg = _configuration()
+    queue = PreviewFrameQueue()
+
+    async def always_current(_item: Any) -> bool:
+        return True
+
+    analysis = AnalysisPreviewObserver("CAM-GATE-01", current=always_current, clock=lambda: now)
+    raw = CameraPreviewObserver(
+        "CAM-GATE-01",
+        queue,
+        source_kind="LIVE",
+        is_streaming=lambda: True,
+        clock=lambda: now,
+        encoder=encoded,
+        analysis=analysis,
+        min_encode_interval_seconds=0.033,
+    )
+    token = SecretStr("x" * 32)
+    headers = {"Authorization": "Bearer " + "x" * 32}
+    app = FastAPI()
+    app.include_router(
+        camera_media_router(
+            {"CAM-GATE-01": raw},
+            token,
+            max_stream_seconds=0.2,
+            allow_overlay_v2=True,
+        )
+    )
+    await raw.start()
+    try:
+        f258 = make_test_frame(
+            "live", 258, camera_external_id="CAM-GATE-01", captured_at=t0, session_id=SESSION_A
+        )
+        f259 = make_test_frame(
+            "live",
+            259,
+            camera_external_id="CAM-GATE-01",
+            captured_at=t0 + timedelta(milliseconds=600),
+            session_id=SESSION_A,
+        )
+        f260 = make_test_frame(
+            "live",
+            260,
+            camera_external_id="CAM-GATE-01",
+            captured_at=t0 + timedelta(milliseconds=1200),
+            session_id=SESSION_A,
+        )
+        for idx, frame in enumerate((f258, f259, f260), start=1):
+            queue.put(frame)
+            await until(lambda target=idx: raw.encodes_completed >= target)
+        analysis.offer(AnalysisFrame(f258, _sample_event(f258), cfg, "ppe", frozenset()))
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            res = await client.get(
+                "/v1/realtime/video-stream?cameraExternalId=CAM-GATE-01&metadataVersion=2",
+                headers=headers,
+            )
+            assert res.status_code == 200
+            packets = [json.loads(line) for line in res.text.splitlines()]
+
+        _assert_v2_overlays_pair_with_prior_exact_raw(packets)
+        summary = [
+            (
+                p["type"],
+                p["sessionId"],
+                p["sequenceNumber"],
+                p["capturedAt"],
+                p.get("overlayVersion"),
+                p.get("overlayStage"),
+            )
+            for p in packets
+        ]
+        assert summary == [
+            ("media-frame", str(SESSION_A), "258", f258.captured_at_iso, None, None),
+            (
+                "overlay-metadata",
+                str(SESSION_A),
+                "258",
+                f258.captured_at_iso,
+                2,
+                "TRACKED_ANALYSIS",
+            ),
+            ("media-frame", str(SESSION_A), "260", f260.captured_at_iso, None, None),
+        ]
+    finally:
+        await raw.stop()
+        await raw.wait_for_release()
+
+
+@pytest.mark.anyio
+async def test_v2_late_subscriber_orders_retained_tracked_and_preliminary_before_latest_raw() -> (
+    None
+):
+    t0 = datetime.now(UTC)
+    now = t0 + timedelta(milliseconds=1248)
+    cfg = _configuration()
+    queue = PreviewFrameQueue()
+
+    async def always_current(_item: Any) -> bool:
+        return True
+
+    analysis = AnalysisPreviewObserver("CAM-GATE-01", current=always_current, clock=lambda: now)
+    raw = CameraPreviewObserver(
+        "CAM-GATE-01",
+        queue,
+        source_kind="LIVE",
+        is_streaming=lambda: True,
+        clock=lambda: now,
+        encoder=encoded,
+        analysis=analysis,
+        min_encode_interval_seconds=0.033,
+    )
+    token = SecretStr("x" * 32)
+    headers = {"Authorization": "Bearer " + "x" * 32}
+    app = FastAPI()
+    app.include_router(
+        camera_media_router(
+            {"CAM-GATE-01": raw},
+            token,
+            max_stream_seconds=0.2,
+            allow_overlay_v2=True,
+        )
+    )
+    await raw.start()
+    try:
+        f258 = make_test_frame(
+            "live", 258, camera_external_id="CAM-GATE-01", captured_at=t0, session_id=SESSION_A
+        )
+        f259 = make_test_frame(
+            "live",
+            259,
+            camera_external_id="CAM-GATE-01",
+            captured_at=t0 + timedelta(milliseconds=600),
+            session_id=SESSION_A,
+        )
+        f260 = make_test_frame(
+            "live",
+            260,
+            camera_external_id="CAM-GATE-01",
+            captured_at=t0 + timedelta(milliseconds=1200),
+            session_id=SESSION_A,
+        )
+        for idx, frame in enumerate((f258, f259, f260), start=1):
+            queue.put(frame)
+            await until(lambda target=idx: raw.encodes_completed >= target)
+        analysis.offer(AnalysisFrame(f258, _sample_event(f258), cfg, "ppe", frozenset()))
+        analysis.offer_preliminary(PreliminaryObjectFrame(f259, cfg, "ppe", _unified15_batch(f259)))
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            res = await client.get(
+                "/v1/realtime/video-stream?cameraExternalId=CAM-GATE-01&metadataVersion=2",
+                headers=headers,
+            )
+            assert res.status_code == 200
+            packets = [json.loads(line) for line in res.text.splitlines()]
+
+        _assert_v2_overlays_pair_with_prior_exact_raw(packets)
+        summary = [
+            (
+                p["type"],
+                p["sessionId"],
+                p["sequenceNumber"],
+                p.get("overlayVersion"),
+                p.get("overlayStage"),
+            )
+            for p in packets
+        ]
+        assert summary == [
+            ("media-frame", str(SESSION_A), "258", None, None),
+            ("overlay-metadata", str(SESSION_A), "258", 2, "TRACKED_ANALYSIS"),
+            ("media-frame", str(SESSION_A), "259", None, None),
+            ("overlay-metadata", str(SESSION_A), "259", 2, "PRELIMINARY_OBJECT_PREVIEW"),
+            ("media-frame", str(SESSION_A), "260", None, None),
+        ]
+    finally:
+        await raw.stop()
+        await raw.wait_for_release()
+
+
+@pytest.mark.anyio
+async def test_v2_late_subscriber_suppresses_evicted_tracked_and_resumes_on_matched_frame() -> None:
+    t0 = datetime.now(UTC)
+    now = t0 + timedelta(milliseconds=1248)
+    cfg = _configuration()
+    queue = PreviewFrameQueue()
+
+    async def always_current(_item: Any) -> bool:
+        return True
+
+    analysis = AnalysisPreviewObserver("CAM-GATE-01", current=always_current, clock=lambda: now)
+    raw = CameraPreviewObserver(
+        "CAM-GATE-01",
+        queue,
+        source_kind="LIVE",
+        is_streaming=lambda: True,
+        clock=lambda: now,
+        encoder=encoded,
+        analysis=analysis,
+        min_encode_interval_seconds=0.033,
+    )
+    token = SecretStr("x" * 32)
+    headers = {"Authorization": "Bearer " + "x" * 32}
+
+    checked_258 = asyncio.Event()
+    checked_276 = asyncio.Event()
+    orig_tracked = analysis.latest_tracked_metadata_v2
+
+    async def _spying_tracked(**kwargs: Any) -> dict[str, Any] | None:
+        res = await orig_tracked(**kwargs)
+        if res is not None and res["sequenceNumber"] == "258":
+            checked_258.set()
+        if res is not None and res["sequenceNumber"] == "276":
+            checked_276.set()
+        return res
+
+    analysis.latest_tracked_metadata_v2 = _spying_tracked  # type: ignore[method-assign]
+
+    app = FastAPI()
+    app.include_router(
+        camera_media_router(
+            {"CAM-GATE-01": raw},
+            token,
+            max_stream_seconds=1.2,
+            allow_overlay_v2=True,
+        )
+    )
+    await raw.start()
+    try:
+        # Encode 18 frames (258..275) so raw(258) is evicted from the 16-frame ring buffer.
+        frames = [
+            make_test_frame(
+                "live",
+                258 + offset,
+                camera_external_id="CAM-GATE-01",
+                captured_at=t0 + timedelta(milliseconds=offset * 65),
+                session_id=SESSION_A,
+            )
+            for offset in range(18)
+        ]
+        f258 = frames[0]
+        for idx, frame in enumerate(frames, start=1):
+            queue.put(frame)
+            await until(lambda target=idx: raw.encodes_completed >= target)
+        assert raw.encoded_frame_for(str(SESSION_A), 258) is None
+        assert raw.latest() is not None
+        assert raw.latest()["sequenceNumber"] == "275"
+        analysis.offer(AnalysisFrame(f258, _sample_event(f258), cfg, "ppe", frozenset()))
+
+        f276 = make_test_frame(
+            "live",
+            276,
+            camera_external_id="CAM-GATE-01",
+            captured_at=t0 + timedelta(milliseconds=1200),
+            session_id=SESSION_A,
+        )
+        shared_slot_preserved = False
+
+        async def _driver() -> None:
+            nonlocal shared_slot_preserved
+            await asyncio.wait_for(checked_258.wait(), timeout=2.0)
+            await asyncio.sleep(0.02)
+            # Suppressing unseen 258 for this viewer must not invalidate the shared observer slot.
+            shared_slot_preserved = (
+                analysis._pending_metadata is not None
+                and analysis._pending_metadata.frame.sequence_number == 258
+            )
+            queue.put(f276)
+            await until(lambda: raw.encodes_completed >= 19)
+            analysis.offer(AnalysisFrame(f276, _sample_event(f276), cfg, "ppe", frozenset()))
+            await asyncio.wait_for(checked_276.wait(), timeout=2.0)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            driver_task = asyncio.create_task(_driver())
+            res = await client.get(
+                "/v1/realtime/video-stream?cameraExternalId=CAM-GATE-01&metadataVersion=2",
+                headers=headers,
+            )
+            await driver_task
+            assert res.status_code == 200
+            packets = [json.loads(line) for line in res.text.splitlines()]
+
+        assert shared_slot_preserved is True
+        _assert_v2_overlays_pair_with_prior_exact_raw(packets)
+        summary = [(p["type"], p["sequenceNumber"], p.get("overlayStage")) for p in packets]
+        assert ("media-frame", "275", None) in summary
+        assert ("overlay-metadata", "258", "TRACKED_ANALYSIS") not in summary
+        idx_m276 = summary.index(("media-frame", "276", None))
+        idx_t276 = summary.index(("overlay-metadata", "276", "TRACKED_ANALYSIS"))
+        assert idx_t276 > idx_m276
+    finally:
+        await raw.stop()
+        await raw.wait_for_release()
+
+
+@pytest.mark.anyio
+async def test_v2_midstream_skipped_raw_suppresses_unpaired_tracked_and_resumes() -> None:
+    t0 = datetime.now(UTC)
+    now = t0 + timedelta(milliseconds=300)
+    cfg = _configuration()
+    queue = PreviewFrameQueue()
+
+    async def always_current(_item: Any) -> bool:
+        return True
+
+    analysis = AnalysisPreviewObserver("CAM-GATE-01", current=always_current, clock=lambda: now)
+    raw = CameraPreviewObserver(
+        "CAM-GATE-01",
+        queue,
+        source_kind="LIVE",
+        is_streaming=lambda: True,
+        clock=lambda: now,
+        encoder=encoded,
+        analysis=analysis,
+        min_encode_interval_seconds=0.033,
+    )
+    token = SecretStr("x" * 32)
+    headers = {"Authorization": "Bearer " + "x" * 32}
+
+    checked_10 = asyncio.Event()
+    checked_11 = asyncio.Event()
+    checked_13 = asyncio.Event()
+    raw12_polled = asyncio.Event()
+    orig_tracked = analysis.latest_tracked_metadata_v2
+    orig_latest = raw.latest
+
+    async def _spying_tracked(**kwargs: Any) -> dict[str, Any] | None:
+        res = await orig_tracked(**kwargs)
+        if res is not None and res["sequenceNumber"] == "10":
+            checked_10.set()
+        if res is not None and res["sequenceNumber"] == "11":
+            checked_11.set()
+        if res is not None and res["sequenceNumber"] == "13":
+            checked_13.set()
+        return res
+
+    def _spying_latest():
+        res = orig_latest()
+        if res is not None and res["sequenceNumber"] == "12":
+            raw12_polled.set()
+        return res
+
+    analysis.latest_tracked_metadata_v2 = _spying_tracked  # type: ignore[method-assign]
+    raw.latest = _spying_latest  # type: ignore[method-assign]
+
+    app = FastAPI()
+    app.include_router(
+        camera_media_router(
+            {"CAM-GATE-01": raw},
+            token,
+            max_stream_seconds=1.2,
+            allow_overlay_v2=True,
+        )
+    )
+    await raw.start()
+    try:
+        f10 = make_test_frame(
+            "live", 10, camera_external_id="CAM-GATE-01", captured_at=t0, session_id=SESSION_A
+        )
+        f11 = make_test_frame(
+            "live",
+            11,
+            camera_external_id="CAM-GATE-01",
+            captured_at=t0 + timedelta(milliseconds=50),
+            session_id=SESSION_A,
+        )
+        f12 = make_test_frame(
+            "live",
+            12,
+            camera_external_id="CAM-GATE-01",
+            captured_at=t0 + timedelta(milliseconds=100),
+            session_id=SESSION_A,
+        )
+        f13 = make_test_frame(
+            "live",
+            13,
+            camera_external_id="CAM-GATE-01",
+            captured_at=t0 + timedelta(milliseconds=150),
+            session_id=SESSION_A,
+        )
+        queue.put(f10)
+        await until(lambda: raw.encodes_completed >= 1)
+        analysis.offer(AnalysisFrame(f10, _sample_event(f10), cfg, "ppe", frozenset()))
+
+        async def _driver() -> None:
+            await asyncio.wait_for(checked_10.wait(), timeout=2.0)
+            # Raw skips seq=11 and jumps straight to seq=12.
+            queue.put(f12)
+            await until(lambda: raw.encodes_completed >= 2)
+            await asyncio.wait_for(raw12_polled.wait(), timeout=2.0)
+            # Late TRACKED_ANALYSIS(11) arrives after media-frame(12) was already sent.
+            analysis.offer(AnalysisFrame(f11, _sample_event(f11), cfg, "ppe", frozenset()))
+            await asyncio.wait_for(checked_11.wait(), timeout=2.0)
+            await asyncio.sleep(0.02)
+            queue.put(f13)
+            await until(lambda: raw.encodes_completed >= 3)
+            analysis.offer(AnalysisFrame(f13, _sample_event(f13), cfg, "ppe", frozenset()))
+            await asyncio.wait_for(checked_13.wait(), timeout=2.0)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            driver_task = asyncio.create_task(_driver())
+            res = await client.get(
+                "/v1/realtime/video-stream?cameraExternalId=CAM-GATE-01&metadataVersion=2",
+                headers=headers,
+            )
+            await driver_task
+            assert res.status_code == 200
+            packets = [json.loads(line) for line in res.text.splitlines()]
+
+        _assert_v2_overlays_pair_with_prior_exact_raw(packets)
+        summary = [(p["type"], p["sequenceNumber"], p.get("overlayStage")) for p in packets]
+        assert ("overlay-metadata", "10", "TRACKED_ANALYSIS") in summary
+        assert ("media-frame", "12", None) in summary
+        assert ("overlay-metadata", "11", "TRACKED_ANALYSIS") not in summary
+        idx_m13 = summary.index(("media-frame", "13", None))
+        idx_t13 = summary.index(("overlay-metadata", "13", "TRACKED_ANALYSIS"))
+        assert idx_t13 > idx_m13
+    finally:
+        await raw.stop()
+        await raw.wait_for_release()

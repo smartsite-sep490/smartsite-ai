@@ -348,7 +348,12 @@ The observer-only routes use the server Bearer token and accept exactly one came
   metadata and no detections, Worker identity or business conclusion. The API reserves at most2
   viewers per camera/4per runtime; response lifetime includes stalled ASGI sends and is bounded by
   600seconds plus at most50ms for a final empty body. Browser disconnect releases a viewer slot,
-  not the capture owner.
+  not the capture owner. When opt-in `metadataVersion=2` is active on a stream, any fresh pending
+  `TRACKED_ANALYSIS` or `PRELIMINARY_OBJECT_PREVIEW` slot whose matching raw frame is still
+  retained in the bounded recent-encoded ring is flushed as `[media-frame(T), overlay-metadata(T)]`
+  before jumping to a newer raw frame; if raw `T` was never emitted on that viewer stream (or was
+  evicted), unpaired tracked metadata is suppressed for that viewer without invalidating the shared
+  observer slot while known-raw `capturedAt` mismatches still fail closed.
 - `/v1/realtime/configuration-image`: the same capture observer provides a fresh image with purpose
   REGION_CONFIGURATION, explicit LIVE/REPLAY source kind and SHA256 of the exact JPEG bytes. It
   does not start the separate capture-only configuration runtime. Manager/Site authorization and

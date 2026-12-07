@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ssl
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+import httpx
 import pytest
 import websockets
 from fastapi import FastAPI
@@ -29,11 +31,21 @@ from smartsite_ai.ingestion.browser_uplink import (
     encode_browser_push_binary_frame,
 )
 from smartsite_ai.ingestion.config import StreamConfig
-from smartsite_ai.ingestion.source import SourceConnectionError
+from smartsite_ai.ingestion.source import (
+    SourceConnectionError,
+    SourceReadError,
+    SourceTransientTransportError,
+)
 from smartsite_ai.ingestion.status import StreamState
 from smartsite_ai.ingestion.testing import FakeSleeper
 from smartsite_ai.ingestion.worker import StreamWorker
+from smartsite_ai.integrations.backend_client import (
+    BackendClient,
+    TransientBrowserFrameReadError,
+)
 from smartsite_ai.integrations.worker_generation import GenerationBoundSource
+from smartsite_ai.runtime.browser_reader_assignment import BrowserReaderAssignment
+from smartsite_ai.tools.run_camera_runtime import _read_browser_frame_packet
 
 
 async def _wait_for(predicate: Callable[[], bool], *, timeout: float = 3.0) -> None:
@@ -121,7 +133,7 @@ async def test_live_ws_short_gap_avoids_reconnect_and_http_fallback_until_recove
         nonlocal http_calls
         http_calls += 1
         await asyncio.sleep(0.1)
-        raise ValueError("Browser frame transport failed")
+        raise SourceTransientTransportError("Browser frame transport failed")
 
     push = BrowserPushFrameSource(
         stream_id="stream-ws-gap",
@@ -455,20 +467,32 @@ async def test_actual_ws_disconnect_idle_hung_and_generation_expiry_stay_bounded
 
 @pytest.mark.anyio
 async def test_http_503_temporary_failure_recovers_and_persistent_503_is_bounded() -> None:
-    # 1. Counter-driven transient 503 outage (>3 HTTP errors) recovers without failing StreamWorker.
-    lease_a, external_a = uuid4(), "cam-503-recover"
-    attempts_a = 0
+    site_id, camera_id = uuid4(), uuid4()
+    generation_id = str(uuid4())
+    secret = SecretStr("s" * 43)
 
-    async def transient_503(after_sequence: int) -> dict[str, object] | None:
-        nonlocal attempts_a
+    # 1. Counter-driven transient 503 outage via real BackendClient -> _read_browser_frame_packet.
+    lease_a, external_a = uuid4(), "cam-503-recover"
+    attempts_a, sent_seq_a = 0, 0
+    assignment_a = BrowserReaderAssignment(
+        siteId=site_id, cameraId=camera_id, leaseId=lease_a, readerSecret=secret
+    )
+
+    def handle_transient_503(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts_a, sent_seq_a
         attempts_a += 1
         if attempts_a <= 4:
-            raise ValueError("Browser frame transport failed")
-        if after_sequence < 2:
-            return _http_packet(
-                camera_external_id=external_a, lease_id=lease_a, sequence=after_sequence + 1
+            return httpx.Response(503, request=request)
+        if sent_seq_a < 2:
+            sent_seq_a += 1
+            return httpx.Response(
+                200,
+                json=_http_packet(
+                    camera_external_id=external_a, lease_id=lease_a, sequence=sent_seq_a
+                ),
+                request=request,
             )
-        return None
+        return httpx.Response(204, request=request)
 
     push_a = BrowserPushFrameSource(
         stream_id="s-503-a",
@@ -476,40 +500,51 @@ async def test_http_503_temporary_failure_recovers_and_persistent_503_is_bounded
         session_id=lease_a,
         read_timeout_seconds=0.08,
     )
-    fallback_a = BrowserUplinkFrameSource.from_frame_reader(
-        transient_503, stream_id="s-503-a", camera_external_id=external_a, session_id=lease_a
-    )
-    stream_a = StreamWorker(
-        StreamConfig(
+    async with BackendClient(
+        "https://backend.test",
+        "test-service-token",
+        transport=httpx.MockTransport(handle_transient_503),
+    ) as client_a:
+        fallback_a = BrowserUplinkFrameSource.from_frame_reader(
+            lambda after: _read_browser_frame_packet(client_a, assignment_a, after),
             stream_id="s-503-a",
             camera_external_id=external_a,
-            source_url=f"browser://{external_a}",
-            is_live=True,
-            max_queue_size=5,
-            max_consecutive_failures=3,
-        ),
-        source=HybridBrowserFrameSource(push_source=push_a, fallback_source=fallback_a),
-        sleeper=FakeSleeper(),
-        browser_uplink_session_id=lease_a,
-    )
-    await stream_a.start()
-    try:
-        f1 = await asyncio.wait_for(stream_a.get_frame(), timeout=2.0)
-        f2 = await asyncio.wait_for(stream_a.get_frame(), timeout=2.0)
-        assert (f1.sequence_number, f2.sequence_number) == (1, 2)
-        assert attempts_a > 4 and stream_a.state == StreamState.STREAMING
-    finally:
-        await stream_a.stop()
+            session_id=lease_a,
+        )
+        stream_a = StreamWorker(
+            StreamConfig(
+                stream_id="s-503-a",
+                camera_external_id=external_a,
+                source_url=f"browser://{external_a}",
+                is_live=True,
+                max_queue_size=5,
+                max_consecutive_failures=3,
+            ),
+            source=HybridBrowserFrameSource(push_source=push_a, fallback_source=fallback_a),
+            sleeper=FakeSleeper(),
+            browser_uplink_session_id=lease_a,
+        )
+        await stream_a.start()
+        try:
+            f1 = await asyncio.wait_for(stream_a.get_frame(), timeout=2.0)
+            f2 = await asyncio.wait_for(stream_a.get_frame(), timeout=2.0)
+            assert (f1.sequence_number, f2.sequence_number) == (1, 2)
+            assert attempts_a > 4 and stream_a.state == StreamState.STREAMING
+        finally:
+            await stream_a.stop()
 
     # 2. Persistent 503 leaves WS attachable during backoff & terminates cleanly at limit=3.
-    camera_id, generation_id, lease_b = str(uuid4()), str(uuid4()), uuid4()
+    lease_b = uuid4()
     external_b = "cam-503-ws-attach"
+    assignment_b = BrowserReaderAssignment(
+        siteId=site_id, cameraId=camera_id, leaseId=lease_b, readerSecret=secret
+    )
     http_calls_b = 0
 
-    async def always_503(_after_sequence: int) -> dict[str, object] | None:
+    def handle_always_503(request: httpx.Request) -> httpx.Response:
         nonlocal http_calls_b
         http_calls_b += 1
-        raise ValueError("Browser frame transport failed")
+        return httpx.Response(503, request=request)
 
     push_b = BrowserPushFrameSource(
         stream_id="s-503-b",
@@ -517,29 +552,12 @@ async def test_http_503_temporary_failure_recovers_and_persistent_503_is_bounded
         session_id=lease_b,
         read_timeout_seconds=0.05,
     )
-    fallback_b = BrowserUplinkFrameSource.from_frame_reader(
-        always_503, stream_id="s-503-b", camera_external_id=external_b, session_id=lease_b
-    )
-    stream_b = StreamWorker(
-        StreamConfig(
-            stream_id="s-503-b",
-            camera_external_id=external_b,
-            source_url=f"browser://{external_b}",
-            is_live=True,
-            max_queue_size=5,
-            max_consecutive_failures=3,
-            reconnect_initial_delay=1.0,
-            reconnect_jitter=0.0,
-        ),
-        source=HybridBrowserFrameSource(push_source=push_b, fallback_source=fallback_b),
-        browser_uplink_session_id=lease_b,
-    )
     app_b = FastAPI()
     app_b.include_router(
         browser_push_ingest_router(
             {
                 external_b: BrowserPushIngestBinding(
-                    camera_id=camera_id,
+                    camera_id=str(camera_id),
                     camera_external_id=external_b,
                     generation_id=generation_id,
                     lease_id=str(lease_b),
@@ -550,67 +568,283 @@ async def test_http_503_temporary_failure_recovers_and_persistent_503_is_bounded
         )
     )
     jpeg = _make_jpeg(32, 24)
-    async with _serve_asgi(app_b) as port:
-        await stream_b.start()
-        try:
-            await _wait_for(lambda: stream_b.read_errors >= 1)
-            ws_url = f"ws://127.0.0.1:{port}/v1/realtime/browser-ingest"
-            headers = _ingest_headers(
-                camera_id=camera_id,
-                generation_id=generation_id,
-                lease_id=lease_b,
+    async with BackendClient(
+        "https://backend.test",
+        "test-service-token",
+        transport=httpx.MockTransport(handle_always_503),
+    ) as client_b:
+        fallback_b = BrowserUplinkFrameSource.from_frame_reader(
+            lambda after: _read_browser_frame_packet(client_b, assignment_b, after),
+            stream_id="s-503-b",
+            camera_external_id=external_b,
+            session_id=lease_b,
+        )
+        stream_b = StreamWorker(
+            StreamConfig(
+                stream_id="s-503-b",
                 camera_external_id=external_b,
-            )
-            async with websockets.connect(ws_url, additional_headers=headers, proxy=None) as ws:
-                assert push_b.has_active_ws_client is True
-                calls_at_ws = http_calls_b
-                await ws.send(
-                    encode_browser_push_binary_frame(
-                        lease_id=lease_b,
-                        sequence=1,
-                        captured_at=_utc_iso(),
-                        width=32,
-                        height=24,
-                        jpeg_bytes=jpeg,
-                    )
+                source_url=f"browser://{external_b}",
+                is_live=True,
+                max_queue_size=5,
+                max_consecutive_failures=3,
+                reconnect_initial_delay=1.0,
+                reconnect_jitter=0.0,
+            ),
+            source=HybridBrowserFrameSource(push_source=push_b, fallback_source=fallback_b),
+            browser_uplink_session_id=lease_b,
+        )
+        async with _serve_asgi(app_b) as port:
+            await stream_b.start()
+            try:
+                await _wait_for(lambda: stream_b.read_errors >= 1)
+                ws_url = f"ws://127.0.0.1:{port}/v1/realtime/browser-ingest"
+                headers = _ingest_headers(
+                    camera_id=str(camera_id),
+                    generation_id=generation_id,
+                    lease_id=lease_b,
+                    camera_external_id=external_b,
                 )
-                ack = json.loads(await asyncio.wait_for(ws.recv(), timeout=1.0))
-                assert ack["type"] == "ack" and ack["sequence"] == 1
-                assert (
-                    await asyncio.wait_for(stream_b.get_frame(), timeout=0.6)
-                ).sequence_number == 1
-                assert http_calls_b == calls_at_ws
-        finally:
-            await stream_b.stop()
+                async with websockets.connect(ws_url, additional_headers=headers, proxy=None) as ws:
+                    assert push_b.has_active_ws_client is True
+                    calls_at_ws = http_calls_b
+                    await ws.send(
+                        encode_browser_push_binary_frame(
+                            lease_id=lease_b,
+                            sequence=1,
+                            captured_at=_utc_iso(),
+                            width=32,
+                            height=24,
+                            jpeg_bytes=jpeg,
+                        )
+                    )
+                    ack = json.loads(await asyncio.wait_for(ws.recv(), timeout=1.0))
+                    assert ack["type"] == "ack" and ack["sequence"] == 1
+                    assert (
+                        await asyncio.wait_for(stream_b.get_frame(), timeout=0.6)
+                    ).sequence_number == 1
+                    assert http_calls_b == calls_at_ws
+            finally:
+                await stream_b.stop()
 
     lease_c, external_c = uuid4(), "cam-503-bound"
+    assignment_c = BrowserReaderAssignment(
+        siteId=site_id, cameraId=camera_id, leaseId=lease_c, readerSecret=secret
+    )
     push_c = BrowserPushFrameSource(
         stream_id="s-503-c",
         camera_external_id=external_c,
         session_id=lease_c,
         read_timeout_seconds=0.05,
     )
-    fallback_c = BrowserUplinkFrameSource.from_frame_reader(
-        always_503, stream_id="s-503-c", camera_external_id=external_c, session_id=lease_c
-    )
-    hybrid_c = HybridBrowserFrameSource(push_source=push_c, fallback_source=fallback_c)
-    stream_c = StreamWorker(
-        StreamConfig(
+    async with BackendClient(
+        "https://backend.test",
+        "test-service-token",
+        transport=httpx.MockTransport(handle_always_503),
+    ) as client_c:
+        fallback_c = BrowserUplinkFrameSource.from_frame_reader(
+            lambda after: _read_browser_frame_packet(client_c, assignment_c, after),
             stream_id="s-503-c",
             camera_external_id=external_c,
-            source_url=f"browser://{external_c}",
-            is_live=True,
-            max_queue_size=1,
-            max_consecutive_failures=3,
+            session_id=lease_c,
+        )
+        hybrid_c = HybridBrowserFrameSource(push_source=push_c, fallback_source=fallback_c)
+        stream_c = StreamWorker(
+            StreamConfig(
+                stream_id="s-503-c",
+                camera_external_id=external_c,
+                source_url=f"browser://{external_c}",
+                is_live=True,
+                max_queue_size=1,
+                max_consecutive_failures=3,
+            ),
+            source=hybrid_c,
+            sleeper=FakeSleeper(),
+            browser_uplink_session_id=lease_c,
+        )
+        await stream_c.start()
+        try:
+            await _wait_for(lambda: stream_c.state == StreamState.ERROR)
+            assert stream_c.read_errors == 3
+            assert (
+                not hybrid_c.is_connected
+                and not push_c.is_connected
+                and not fallback_c.is_connected
+            )
+        finally:
+            await stream_c.stop()
+
+
+@pytest.mark.anyio
+async def test_backend_browser_frame_retry_classification_and_tls_exclusion() -> None:
+    site_id, camera_id, lease_id = uuid4(), uuid4(), uuid4()
+    secret = SecretStr("z" * 43)
+
+    def _run_case(responder: Callable[[httpx.Request], httpx.Response]):
+        async def _call():
+            async with BackendClient(
+                "https://backend.test",
+                "test-service-token",
+                transport=httpx.MockTransport(responder),
+            ) as client:
+                with pytest.raises(ValueError) as exc_info:
+                    await client.read_browser_frame(site_id, camera_id, lease_id, 0, secret)
+                assert secret.get_secret_value() not in str(exc_info.value)
+                return exc_info.value
+
+        return _call()
+
+    for transient_status in (408, 429, 500, 502, 503, 504):
+        exc = await _run_case(lambda req, code=transient_status: httpx.Response(code, request=req))
+        assert isinstance(exc, TransientBrowserFrameReadError)
+
+    for net_exc_factory in (
+        lambda req: httpx.ReadTimeout("timed out", request=req),
+        lambda req: httpx.ConnectError("connection reset", request=req),
+    ):
+
+        def _raise_net(req: httpx.Request, factory=net_exc_factory) -> httpx.Response:
+            raise factory(req)
+
+        exc = await _run_case(_raise_net)
+        assert isinstance(exc, TransientBrowserFrameReadError)
+
+    def _raise_tls(req: httpx.Request) -> httpx.Response:
+        try:
+            raise ssl.SSLCertVerificationError(1, "certificate verify failed")
+        except ssl.SSLCertVerificationError as tls_err:
+            raise httpx.ConnectError("tls verification failed", request=req) from tls_err
+
+    non_transient_cases: list[Callable[[httpx.Request], httpx.Response]] = [
+        lambda req: httpx.Response(401, request=req),
+        lambda req: httpx.Response(403, request=req),
+        lambda req: httpx.Response(404, request=req),
+        lambda req: httpx.Response(307, headers={"Location": "https://other.test"}, request=req),
+        lambda req: httpx.Response(
+            200, headers={"Content-Type": "text/plain"}, content=b"{}", request=req
         ),
-        source=hybrid_c,
-        sleeper=FakeSleeper(),
-        browser_uplink_session_id=lease_c,
+        lambda req: httpx.Response(
+            200, headers={"Content-Type": "application/json"}, content=b"{bad-json", request=req
+        ),
+        lambda req: httpx.Response(
+            200,
+            headers={"Content-Type": "application/json"},
+            content=b'{"a":1,"a":2}',
+            request=req,
+        ),
+        lambda req: httpx.Response(
+            200, headers={"Content-Type": "application/json"}, content=b"[]", request=req
+        ),
+        lambda req: httpx.Response(
+            200,
+            headers={"Content-Type": "application/json"},
+            content=b"x" * 182_001,
+            request=req,
+        ),
+        _raise_tls,
+    ]
+    for responder in non_transient_cases:
+        exc = await _run_case(responder)
+        assert not isinstance(exc, TransientBrowserFrameReadError)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure_kind", ["http_401", "http_403", "invalid_json", "tls_cert"])
+async def test_non_transient_auth_invalid_json_and_tls_skip_keep_connected_branch(
+    failure_kind: str,
+) -> None:
+    site_id, camera_id, lease_id = uuid4(), uuid4(), uuid4()
+    secret = SecretStr("k" * 43)
+    assignment = BrowserReaderAssignment(
+        siteId=site_id, cameraId=camera_id, leaseId=lease_id, readerSecret=secret
     )
-    await stream_c.start()
-    try:
-        await _wait_for(lambda: stream_c.state == StreamState.ERROR)
-        assert stream_c.read_errors == 3
-        assert not hybrid_c.is_connected and not push_c.is_connected and not fallback_c.is_connected
-    finally:
-        await stream_c.stop()
+    calls = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if failure_kind == "http_401":
+            return httpx.Response(401, request=request)
+        if failure_kind == "http_403":
+            return httpx.Response(403, request=request)
+        if failure_kind == "invalid_json":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "application/json"},
+                content=b"{invalid",
+                request=request,
+            )
+        try:
+            raise ssl.SSLCertVerificationError(1, "verify failed")
+        except ssl.SSLCertVerificationError as tls_err:
+            raise httpx.ConnectError("tls verify failed", request=request) from tls_err
+
+    async with BackendClient(
+        "https://backend.test", "test-service-token", transport=httpx.MockTransport(handle)
+    ) as client:
+        # 1. HybridBrowserFrameSource does zero internal retries and emits ordinary SourceReadError.
+        push_1 = BrowserPushFrameSource(
+            stream_id="s-non-trans-1",
+            camera_external_id="cam-non-trans",
+            session_id=lease_id,
+            read_timeout_seconds=0.2,
+        )
+        hybrid_1 = HybridBrowserFrameSource(
+            push_source=push_1,
+            fallback_source=BrowserUplinkFrameSource.from_frame_reader(
+                lambda after: _read_browser_frame_packet(client, assignment, after),
+                stream_id="s-non-trans-1",
+                camera_external_id="cam-non-trans",
+                session_id=lease_id,
+            ),
+        )
+        await hybrid_1.connect()
+        try:
+            with pytest.raises(SourceReadError) as exc_info:
+                await hybrid_1.read_frame()
+            assert not isinstance(exc_info.value, SourceTransientTransportError)
+            assert calls == 1
+        finally:
+            await hybrid_1.close()
+
+        # 2. StreamWorker closes source immediately (does not take keep_connected=True branch).
+        calls = 0
+        push_connected_at_backoff: list[bool] = []
+        push_2 = BrowserPushFrameSource(
+            stream_id="s-non-trans-2",
+            camera_external_id="cam-non-trans",
+            session_id=lease_id,
+            read_timeout_seconds=0.2,
+        )
+
+        async def record_sleep(_delay: float) -> None:
+            push_connected_at_backoff.append(push_2.is_connected)
+
+        stream = StreamWorker(
+            StreamConfig(
+                stream_id="s-non-trans-2",
+                camera_external_id="cam-non-trans",
+                source_url="browser://cam-non-trans",
+                is_live=True,
+                max_queue_size=1,
+                max_consecutive_failures=2,
+            ),
+            source=HybridBrowserFrameSource(
+                push_source=push_2,
+                fallback_source=BrowserUplinkFrameSource.from_frame_reader(
+                    lambda after: _read_browser_frame_packet(client, assignment, after),
+                    stream_id="s-non-trans-2",
+                    camera_external_id="cam-non-trans",
+                    session_id=lease_id,
+                ),
+            ),
+            sleeper=record_sleep,
+            browser_uplink_session_id=lease_id,
+        )
+        await stream.start()
+        try:
+            await _wait_for(lambda: stream.state == StreamState.ERROR)
+            assert calls == 2 and stream.read_errors == 2
+            assert push_connected_at_backoff == [False]
+            assert push_2.is_connected is False
+        finally:
+            await stream.stop()

@@ -78,7 +78,7 @@ class BrowserUplinkFrameSource:
                 try:
                     packet = await read_packet(source._last_sequence)
                 except ValueError:
-                    raise SourceTransientTransportError("Browser frame transport failed") from None
+                    raise SourceReadError("Browser frame transport failed") from None
                 if packet is not None:
                     yield packet
                 else:

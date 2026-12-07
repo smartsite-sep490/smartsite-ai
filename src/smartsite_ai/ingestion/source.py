@@ -1,6 +1,7 @@
 """Source protocol, credential-safe URL sanitization, and fail-closed error classification."""
 
 import re
+from collections.abc import Awaitable, Callable
 from typing import Protocol, runtime_checkable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -125,12 +126,42 @@ class SourceReadError(IngestionError):
     """Raised when reading a frame from connected camera fails."""
 
 
+class SourceTransientTransportError(SourceReadError):
+    """Raised when a connected live source hits a transient upstream transport failure."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        keep_connected: bool = False,
+        wait_ready: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        self.keep_connected = keep_connected
+        self.wait_ready = wait_ready
+        super().__init__(message)
+
+
 class SourceAuthenticationError(SourceConnectionError):
     """Raised when stream authentication fails (401 / 403 / auth timeout)."""
 
 
 class SourceTimeoutError(IngestionError):
     """Raised when a camera stream operation times out."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        keep_connected: bool = False,
+        wait_ready: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        self.keep_connected = keep_connected
+        self.wait_ready = wait_ready
+        super().__init__(message)
+
+
+class SourceIdleTimeoutError(SourceTimeoutError):
+    """Raised when a connected live source is idle before an upstream timeout."""
 
 
 class FrameIntegrityError(IngestionError):

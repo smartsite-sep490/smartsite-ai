@@ -44,7 +44,11 @@ from smartsite_ai.ingestion.browser_uplink import (
 from smartsite_ai.ingestion.config import StreamConfig
 from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.ingestion.opencv_source import OpenCvFrameSource
-from smartsite_ai.integrations.backend_client import BackendClient
+from smartsite_ai.ingestion.source import SourceTransientTransportError
+from smartsite_ai.integrations.backend_client import (
+    BackendClient,
+    TransientBrowserFrameReadError,
+)
 from smartsite_ai.integrations.backend_configuration_client import BackendConfigurationClient
 from smartsite_ai.integrations.worker_generation import load_worker_generation
 from smartsite_ai.runtime.assembly import (
@@ -53,7 +57,10 @@ from smartsite_ai.runtime.assembly import (
     close_configuration_clients,
     preflight_manifest,
 )
-from smartsite_ai.runtime.browser_reader_assignment import load_browser_reader_assignment
+from smartsite_ai.runtime.browser_reader_assignment import (
+    BrowserReaderAssignment,
+    load_browser_reader_assignment,
+)
 from smartsite_ai.runtime.generation_manifest import bind_generation_manifest
 from smartsite_ai.runtime.inference_lane import (
     PriorityDetectorLane,
@@ -113,6 +120,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="verify Backend camera configuration and warm up the model without opening cameras",
     )
     return parser
+
+
+async def _read_browser_frame_packet(
+    backend: BackendClient,
+    assignment: BrowserReaderAssignment,
+    after_sequence: int,
+) -> dict[str, object] | None:
+    try:
+        return await backend.read_browser_frame(
+            assignment.site_id,
+            assignment.camera_id,
+            assignment.lease_id,
+            after_sequence,
+            assignment.reader_secret,
+        )
+    except TransientBrowserFrameReadError:
+        raise SourceTransientTransportError("Browser frame transport failed") from None
 
 
 def _synthetic_warmup_frame(camera_external_id: str, stream_id: str) -> FrameEnvelope:
@@ -569,13 +593,7 @@ async def _run_manifest_report(
             backend = backend_client_factory()
 
             async def read_packet(after_sequence: int) -> dict[str, object] | None:
-                return await backend.read_browser_frame(
-                    assignment.site_id,
-                    assignment.camera_id,
-                    assignment.lease_id,
-                    after_sequence,
-                    assignment.reader_secret,
-                )
+                return await _read_browser_frame_packet(backend, assignment, after_sequence)
 
             http_source = BrowserUplinkFrameSource.from_frame_reader(
                 read_packet,

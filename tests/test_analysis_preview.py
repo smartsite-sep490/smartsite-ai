@@ -224,3 +224,48 @@ async def test_completed_analysis_encoder_cannot_publish_after_configuration_or_
     finally:
         release.set()
         await observer.stop()
+
+
+@pytest.mark.anyio
+async def test_pending_tracked_identity_tracks_running_fresh_slot_only():
+    t0 = datetime.now(UTC)
+    clock_now = t0 + timedelta(milliseconds=1248)
+
+    async def always_current(_):
+        return True
+
+    observer = AnalysisPreviewObserver(
+        "CAM-GATE-01", current=always_current, clock=lambda: clock_now
+    )
+    f258 = make_test_frame("analysis", 258, camera_external_id="CAM-GATE-01", captured_at=t0)
+    f260 = make_test_frame(
+        "analysis",
+        260,
+        camera_external_id="CAM-GATE-01",
+        captured_at=t0 + timedelta(milliseconds=1200),
+        session_id=f258.session_id,
+    )
+    assert observer.pending_tracked_identity() is None
+    await observer.start()
+    try:
+        assert observer.pending_tracked_identity() is None
+        observer.offer(AnalysisFrame(f258, None, _configuration(), "ppe", frozenset()))
+        assert observer.pending_tracked_identity() == (str(f258.session_id), 258)
+
+        # Stale (>= 2s) and future (< -1s) slots are not eligible for paired flush.
+        clock_now = t0 + timedelta(seconds=2)
+        assert observer.pending_tracked_identity() is None
+        clock_now = t0 - timedelta(milliseconds=1001)
+        assert observer.pending_tracked_identity() is None
+
+        # Returning to fresh restores visibility until explicit invalidation.
+        clock_now = t0 + timedelta(milliseconds=1248)
+        assert observer.pending_tracked_identity() == (str(f258.session_id), 258)
+        observer.invalidate_tracked_stage()
+        assert observer.pending_tracked_identity() is None
+
+        observer.offer(AnalysisFrame(f260, None, _configuration(), "ppe", frozenset()))
+        assert observer.pending_tracked_identity() == (str(f260.session_id), 260)
+    finally:
+        assert await observer.stop()
+    assert observer.pending_tracked_identity() is None

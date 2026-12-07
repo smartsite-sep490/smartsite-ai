@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Literal
@@ -41,10 +42,11 @@ class PreliminaryObjectPreviewWorker:
         person_min_confidence: float | None = None,
         person_nms_iou_threshold: float | None = 0.5,
         zone_anchor: Literal["BOTTOM_CENTER", "BOX_CENTER"] = "BOTTOM_CENTER",
-        max_pre_detect_age_seconds: float = _DEFAULT_DETECT_AHEAD_MAX_AGE_SECONDS,
+        max_queue_wait_seconds: float = _DEFAULT_DETECT_AHEAD_MAX_AGE_SECONDS,
         max_post_detect_age_seconds: float = 2.0,
         stop_timeout: float = 2.0,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        monotonic_clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if not camera_external_id or len(camera_external_id) > 128:
             raise ValueError("Preliminary preview camera identity is invalid")
@@ -66,9 +68,19 @@ class PreliminaryObjectPreviewWorker:
             raise ValueError("person_nms_iou_threshold must be in (0, 1]")
         if zone_anchor not in ("BOTTOM_CENTER", "BOX_CENTER"):
             raise ValueError("Invalid Zone preview anchor")
-        if max_pre_detect_age_seconds <= 0:
-            raise ValueError("max_pre_detect_age_seconds must be positive")
-        if max_post_detect_age_seconds <= 0:
+        if (
+            isinstance(max_queue_wait_seconds, bool)
+            or not isinstance(max_queue_wait_seconds, (int, float))
+            or not math.isfinite(max_queue_wait_seconds)
+            or max_queue_wait_seconds <= 0
+        ):
+            raise ValueError("max_queue_wait_seconds must be positive")
+        if (
+            isinstance(max_post_detect_age_seconds, bool)
+            or not isinstance(max_post_detect_age_seconds, (int, float))
+            or not math.isfinite(max_post_detect_age_seconds)
+            or max_post_detect_age_seconds <= 0
+        ):
             raise ValueError("max_post_detect_age_seconds must be positive")
         self.camera_external_id = camera_external_id
         self._ppe_region_id = ppe_region_id.casefold()
@@ -85,12 +97,13 @@ class PreliminaryObjectPreviewWorker:
             float(person_nms_iou_threshold) if person_nms_iou_threshold is not None else None
         )
         self._zone_anchor: Literal["BOTTOM_CENTER", "BOX_CENTER"] = zone_anchor
-        self._max_pre_detect_age_seconds = max_pre_detect_age_seconds
-        self._max_post_detect_age_seconds = max_post_detect_age_seconds
+        self._max_queue_wait_seconds = float(max_queue_wait_seconds)
+        self._max_post_detect_age_seconds = float(max_post_detect_age_seconds)
         self._stop_timeout = stop_timeout
         self._clock = clock
+        self._monotonic_clock = monotonic_clock
 
-        self._pending: FrameEnvelope | None = None
+        self._pending: tuple[FrameEnvelope, float] | None = None
         self._in_flight: tuple[str, int] | None = None
         self._ready = asyncio.Event()
         self._stopping = False
@@ -113,7 +126,8 @@ class PreliminaryObjectPreviewWorker:
         if self._in_flight is not None:
             return self._in_flight
         if self._pending is not None:
-            return (str(self._pending.session_id), self._pending.sequence_number)
+            pending_frame, _ = self._pending
+            return (str(pending_frame.session_id), pending_frame.sequence_number)
         return None
 
     def offer(self, frame: FrameEnvelope) -> None:
@@ -124,11 +138,19 @@ class PreliminaryObjectPreviewWorker:
             or frame.camera_external_id != self.camera_external_id
         ):
             return
-        self._pending = frame
+        self._pending = (frame, self._monotonic_clock())
         self._ready.set()
 
     def _age_seconds(self, frame: FrameEnvelope) -> float:
         return (self._clock() - frame.captured_at).total_seconds()
+
+    def _capture_age_within_bounds(self, frame: FrameEnvelope) -> bool:
+        age = self._age_seconds(frame)
+        return math.isfinite(age) and -1.0 <= age < self._max_post_detect_age_seconds
+
+    def _queue_wait_within_bounds(self, offered_at: float) -> bool:
+        wait = self._monotonic_clock() - offered_at
+        return math.isfinite(wait) and 0.0 <= wait <= self._max_queue_wait_seconds
 
     def _sequence_superseded(self, frame: FrameEnvelope) -> bool:
         durable_seq = (
@@ -156,26 +178,36 @@ class PreliminaryObjectPreviewWorker:
         self.state = "RUNNING"
         self._task = asyncio.create_task(self._run(), name="camera-preliminary-preview")
 
-    async def _process_one(self, frame: FrameEnvelope) -> None:
-        pre_age = self._age_seconds(frame)
-        if pre_age < -1.0 or pre_age > self._max_pre_detect_age_seconds:
+    def _pre_detect_guards_ok(self, frame: FrameEnvelope, *, offered_at: float) -> bool:
+        if not self._queue_wait_within_bounds(offered_at) or not self._capture_age_within_bounds(
+            frame
+        ):
             self.skipped_stale += 1
-            return
+            return False
         if not self._owns_frame(frame):
             self.skipped_ownership += 1
-            return
+            return False
         if self._sequence_superseded(frame):
             self.skipped_sequence += 1
-            return
+            return False
         if self._lane.has_durable_demand():
             self.skipped_durable_priority += 1
-            return
+            return False
         if not self._config_guard_ok():
             self.skipped_config += 1
+            return False
+        return True
+
+    async def _process_one(self, frame: FrameEnvelope, *, offered_at: float) -> None:
+        if not self._pre_detect_guards_ok(frame, offered_at=offered_at):
             return
         pinned_config = await self._configuration_provider(frame.camera_external_id)
+        if self._stopping:
+            return
         if pinned_config is None:
             self.skipped_config += 1
+            return
+        if not self._pre_detect_guards_ok(frame, offered_at=offered_at):
             return
 
         self._in_flight = (str(frame.session_id), frame.sequence_number)
@@ -192,18 +224,16 @@ class PreliminaryObjectPreviewWorker:
             self.skipped_durable_priority += 1
             return
 
-        post_age = self._age_seconds(frame)
-        if post_age < -1.0 or post_age >= self._max_post_detect_age_seconds:
+        current_config = await self._configuration_provider(frame.camera_external_id)
+        if self._stopping:
+            return
+        if not self._capture_age_within_bounds(frame):
             self.skipped_stale += 1
             return
         if not self._owns_frame(frame):
             self.skipped_ownership += 1
             return
-        if not self._config_guard_ok():
-            self.skipped_config += 1
-            return
-        current_config = await self._configuration_provider(frame.camera_external_id)
-        if current_config is not pinned_config:
+        if not self._config_guard_ok() or current_config is not pinned_config:
             self.skipped_config += 1
             return
         if self._sequence_superseded(frame):
@@ -234,10 +264,11 @@ class PreliminaryObjectPreviewWorker:
             while not self._stopping:
                 await self._ready.wait()
                 self._ready.clear()
-                frame, self._pending = self._pending, None
-                if frame is None or self._stopping:
+                pending, self._pending = self._pending, None
+                if pending is None or self._stopping:
                     continue
-                await self._process_one(frame)
+                frame, offered_at = pending
+                await self._process_one(frame, offered_at=offered_at)
         except asyncio.CancelledError:
             if not self._stopping:
                 raise

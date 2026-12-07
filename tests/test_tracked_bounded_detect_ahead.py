@@ -905,8 +905,33 @@ async def test_policy_scope_change_during_deliver_stops_detect_ahead_before_ack_
 @pytest.mark.anyio
 async def test_true_multipart_frame_and_transient_503_retry_preserve_predecessor_and_idempotency(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ):
-    fix = await _make_fixture(tmp_path)
+    # Model delivery latency independently of CI disk and scheduler pauses while
+    # keeping real asyncio scheduling/timeouts and the strict 0.25s max-age budget.
+    modeled_seconds = 0.0
+    wall_origin = datetime.now(UTC)
+
+    def clock() -> datetime:
+        return wall_origin + timedelta(seconds=modeled_seconds)
+
+    async def modeled_sleep(seconds: float) -> None:
+        nonlocal modeled_seconds
+        deadline = modeled_seconds + seconds
+        await asyncio.sleep(seconds)
+        modeled_seconds = max(modeled_seconds, deadline)
+
+    monkeypatch.setattr(
+        processing_worker_module,
+        "asyncio",
+        SimpleNamespace(
+            **(
+                vars(asyncio)
+                | {"get_running_loop": lambda: SimpleNamespace(time=lambda: modeled_seconds)}
+            )
+        ),
+    )
+    fix = await _make_fixture(tmp_path, clock=clock)
     parts_by_frame: dict[str, list[dict]] = {}
     retry_503_done = False
     frame2_wire_bodies: list[bytes] = []
@@ -950,7 +975,7 @@ async def test_true_multipart_frame_and_transient_503_retry_preserve_predecessor
     class MultipartAndRetryTransport(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
             nonlocal retry_503_done, max_part_count
-            await asyncio.sleep(0.015)
+            await modeled_sleep(0.015)
             original = json.loads(request.content)["event"]
             partition = original["framePartition"]
             seq = partition["sequenceNumber"]

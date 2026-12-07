@@ -552,12 +552,12 @@ async def test_preliminary_worker_bounded_latest_slot_skips_stale_and_stops() ->
         assert latest is not None and latest["sequenceNumber"] == "4"
         assert latest["overlayStage"] == "PRELIMINARY_OBJECT_PREVIEW"
 
-        # 2. Pre-GPU stale (> 0.25s) skips without touching GPU.
+        # 2. Pre-GPU stale (total capture age >= 2.0s) skips without touching GPU.
         stale_f = make_test_frame(
             "live",
             5,
             camera_external_id="CAM-GATE-01",
-            captured_at=now - timedelta(seconds=0.3),
+            captured_at=now - timedelta(seconds=2.0),
             session_id=SESSION_A,
         )
         worker.offer(stale_f)
@@ -2452,3 +2452,898 @@ async def test_v2_midstream_skipped_raw_suppresses_unpaired_tracked_and_resumes(
     finally:
         await raw.stop()
         await raw.wait_for_release()
+
+
+@pytest.mark.anyio
+async def test_preliminary_worker_wan_delayed_source_emits_within_global_two_second_bound() -> None:
+    """700ms WAN transit emits preliminary objects while >=2s and future bounds stay closed."""
+    wall_now = datetime(2026, 12, 7, 15, 0, 10, tzinfo=UTC)
+    cfg = _configuration(version=1)
+    detect_seqs: list[int] = []
+    durable_hold = asyncio.Event()
+    durable_entered = asyncio.Event()
+
+    class _ClockAdvancingDetector:
+        async def detect(self, frame: FrameEnvelope) -> DetectionBatch:
+            nonlocal wall_now
+            detect_seqs.append(frame.sequence_number)
+            if frame.sequence_number == 99:
+                durable_entered.set()
+                await durable_hold.wait()
+            elif frame.sequence_number == 4:
+                # 1.90s pre-detect + 0.15s inference = 2.05s >= 2.0s post-detect bound.
+                wall_now += timedelta(milliseconds=150)
+            else:
+                # Realistic 60ms GPU inference time.
+                wall_now += timedelta(milliseconds=60)
+            return DetectionBatch.from_frame(
+                frame,
+                model_artifact_id="yolo11s-ppe-8fam-candidate-v1",
+                model_version="v1",
+                model_sha256="c" * 64,
+                detections=(
+                    _positive_person(0.93),
+                    NormalizedDetection(
+                        class_id=1,
+                        class_name="Hardhat",
+                        confidence=0.89,
+                        bounding_box={"x1": 0.25, "y1": 0.12, "x2": 0.35, "y2": 0.22},
+                    ),
+                    NormalizedDetection(
+                        class_id=2,
+                        class_name="NO-Hardhat",
+                        confidence=0.95,
+                        bounding_box={"x1": 0.25, "y1": 0.12, "x2": 0.35, "y2": 0.22},
+                    ),
+                ),
+            )
+
+    lane = PriorityDetectorLane(_ClockAdvancingDetector())
+
+    async def current_analysis(item: Any) -> bool:
+        return item.configuration is cfg
+
+    analysis = AnalysisPreviewObserver(
+        "CAM-GATE-01", current=current_analysis, clock=lambda: wall_now
+    )
+
+    async def get_cfg(_ext: str):
+        return cfg
+
+    worker = PreliminaryObjectPreviewWorker(
+        camera_external_id="CAM-GATE-01",
+        ppe_region_id="ppe",
+        lane=lane,
+        analysis=analysis,
+        configuration_provider=get_cfg,
+        owns_frame=lambda f: f.camera_external_id == "CAM-GATE-01",
+        clock=lambda: wall_now,
+    )
+    await analysis.start()
+    await worker.start()
+    try:
+        # 1. 700ms WAN transit + short local queue + 60ms GPU => 760ms total (<2s) MUST emit.
+        captured_wan = wall_now - timedelta(milliseconds=700)
+        f1 = make_test_frame(
+            "live",
+            1,
+            camera_external_id="CAM-GATE-01",
+            captured_at=captured_wan,
+            session_id=SESSION_A,
+        )
+        worker.offer(f1)
+        await until(lambda: worker.completed_previews == 1 or worker.skipped_stale == 1)
+        assert worker.completed_previews == 1, (
+            f"expected 700ms WAN-delayed frame to emit preliminary preview, "
+            f"got completed={worker.completed_previews}, skipped_stale={worker.skipped_stale}"
+        )
+        assert worker.skipped_stale == 0
+        assert detect_seqs == [1]
+
+        meta1 = await analysis.latest_preliminary_metadata_v2(
+            expected_session_id=str(SESSION_A), after_sequence=-1, max_sequence=10
+        )
+        assert meta1 is not None
+        assert meta1["overlayVersion"] == 2
+        assert meta1["overlayStage"] == "PRELIMINARY_OBJECT_PREVIEW"
+        assert meta1["sessionId"] == str(SESSION_A)
+        assert meta1["sequenceNumber"] == "1"
+        assert meta1["capturedAt"] == f1.captured_at_iso
+        assert "detections" not in meta1
+        assert "ppe" not in meta1
+        assert "zones" not in meta1
+        assert "alerts" not in meta1
+        assert [(d["classId"], d["className"]) for d in meta1["modelObjects"]["detections"]] == [
+            (0, "Person"),
+            (1, "Hardhat"),
+        ]
+        assert not (_FORBIDDEN_IMAGE_KEYS & set(meta1))
+
+        # 2. Total capture age >= 2.0s before GPU MUST drop pre-detect without touching GPU.
+        f2 = make_test_frame(
+            "live",
+            2,
+            camera_external_id="CAM-GATE-01",
+            captured_at=wall_now - timedelta(seconds=2.0),
+            session_id=SESSION_A,
+        )
+        worker.offer(f2)
+        await until(lambda: worker.skipped_stale == 1)
+        assert detect_seqs == [1]
+
+        # 3. Future capture timestamp (> 1.0s ahead) MUST drop pre-detect without touching GPU.
+        f3 = make_test_frame(
+            "live",
+            3,
+            camera_external_id="CAM-GATE-01",
+            captured_at=wall_now + timedelta(milliseconds=1050),
+            session_id=SESSION_A,
+        )
+        worker.offer(f3)
+        await until(lambda: worker.skipped_stale == 2)
+        assert detect_seqs == [1]
+
+        # 4. Pre-detect <2s (1.90s), crosses >=2.0s during GPU (2.05s) MUST drop post-GPU.
+        f4 = make_test_frame(
+            "live",
+            4,
+            camera_external_id="CAM-GATE-01",
+            captured_at=wall_now - timedelta(milliseconds=1900),
+            session_id=SESSION_A,
+        )
+        worker.offer(f4)
+        await until(lambda: worker.skipped_stale == 3)
+        assert detect_seqs == [1, 4]
+        assert worker.completed_previews == 1
+        assert analysis.latest_known_sequence(SESSION_A) == 1
+
+        # 5. Durable priority contention drops WAN-delayed preliminary without delaying durable.
+        f_durable = make_test_frame(
+            "live",
+            99,
+            camera_external_id="CAM-GATE-01",
+            captured_at=wall_now,
+            session_id=SESSION_A,
+        )
+        durable_task = asyncio.create_task(lane.detect_durable(f_durable))
+        await asyncio.wait_for(durable_entered.wait(), timeout=1.0)
+        f5 = make_test_frame(
+            "live",
+            5,
+            camera_external_id="CAM-GATE-01",
+            captured_at=wall_now - timedelta(milliseconds=700),
+            session_id=SESSION_A,
+        )
+        worker.offer(f5)
+        await until(lambda: worker.skipped_durable_priority == 1)
+        assert 5 not in detect_seqs
+        durable_hold.set()
+        assert (await durable_task).sequence_number == 99
+
+        # 6. Session change cleanly binds WAN-delayed frame to the new session.
+        fb1 = make_test_frame(
+            "live",
+            1,
+            camera_external_id="CAM-GATE-01",
+            captured_at=wall_now - timedelta(milliseconds=700),
+            session_id=SESSION_B,
+        )
+        worker.offer(fb1)
+        await until(lambda: worker.completed_previews == 2)
+        meta_b = await analysis.latest_preliminary_metadata_v2(
+            expected_session_id=str(SESSION_B), after_sequence=-1, max_sequence=10
+        )
+        assert meta_b is not None
+        assert meta_b["sessionId"] == str(SESSION_B)
+        assert meta_b["sequenceNumber"] == "1"
+        assert meta_b["capturedAt"] == fb1.captured_at_iso
+    finally:
+        durable_hold.set()
+        if worker.state == "RUNNING":
+            await worker.stop()
+            await worker.wait_for_release()
+        await analysis.stop()
+        await analysis.wait_for_release()
+
+
+@pytest.mark.anyio
+async def test_preliminary_worker_enforces_local_monotonic_queue_wait_vs_wan_transit() -> None:
+    """Local monotonic queue wait <=250ms stays separate from WAN transit and fails closed."""
+    wall_now = datetime(2026, 12, 7, 15, 5, 0, tzinfo=UTC)
+    mono_now = 100.0
+    cfg = _configuration(version=1)
+    detect_seqs: list[int] = []
+    hold_entered: dict[int, asyncio.Event] = {
+        1: asyncio.Event(),
+        3: asyncio.Event(),
+        5: asyncio.Event(),
+        7: asyncio.Event(),
+    }
+    hold_release: dict[int, asyncio.Event] = {
+        1: asyncio.Event(),
+        3: asyncio.Event(),
+        5: asyncio.Event(),
+        7: asyncio.Event(),
+    }
+
+    class _GatedDetector:
+        async def detect(self, frame: FrameEnvelope) -> DetectionBatch:
+            nonlocal wall_now
+            detect_seqs.append(frame.sequence_number)
+            if frame.sequence_number in hold_entered:
+                hold_entered[frame.sequence_number].set()
+                await hold_release[frame.sequence_number].wait()
+            wall_now += timedelta(milliseconds=60)
+            return DetectionBatch.from_frame(
+                frame,
+                model_artifact_id="yolo11s-ppe-8fam-candidate-v1",
+                model_version="v1",
+                model_sha256="c" * 64,
+                detections=(_positive_person(0.92),),
+            )
+
+    lane = PriorityDetectorLane(_GatedDetector())
+
+    async def current_analysis(item: Any) -> bool:
+        return item.configuration is cfg
+
+    async def get_cfg(_ext: str):
+        return cfg
+
+    analysis = AnalysisPreviewObserver(
+        "CAM-GATE-01", current=current_analysis, clock=lambda: wall_now
+    )
+
+    # Reject non-positive, boolean, or non-finite bounds fail-closed.
+    for bad_bound in (0, -0.1, True, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="max_queue_wait_seconds"):
+            PreliminaryObjectPreviewWorker(
+                camera_external_id="CAM-GATE-01",
+                ppe_region_id="ppe",
+                lane=lane,
+                analysis=analysis,
+                configuration_provider=get_cfg,
+                owns_frame=lambda _f: True,
+                max_queue_wait_seconds=bad_bound,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="max_post_detect_age_seconds"):
+            PreliminaryObjectPreviewWorker(
+                camera_external_id="CAM-GATE-01",
+                ppe_region_id="ppe",
+                lane=lane,
+                analysis=analysis,
+                configuration_provider=get_cfg,
+                owns_frame=lambda _f: True,
+                max_post_detect_age_seconds=bad_bound,  # type: ignore[arg-type]
+            )
+
+    worker = PreliminaryObjectPreviewWorker(
+        camera_external_id="CAM-GATE-01",
+        ppe_region_id="ppe",
+        lane=lane,
+        analysis=analysis,
+        configuration_provider=get_cfg,
+        owns_frame=lambda f: f.camera_external_id == "CAM-GATE-01",
+        clock=lambda: wall_now,
+        monotonic_clock=lambda: mono_now,
+    )
+    await analysis.start()
+    await worker.start()
+    try:
+        # 1. Exact 250ms local queue wait + 700ms WAN transit stays inside <=250ms & <2s total.
+        worker.offer(
+            make_test_frame(
+                "live",
+                1,
+                camera_external_id="CAM-GATE-01",
+                captured_at=wall_now - timedelta(milliseconds=750),
+                session_id=SESSION_A,
+            )
+        )
+        await asyncio.wait_for(hold_entered[1].wait(), timeout=1.0)
+        f2 = make_test_frame(
+            "live",
+            2,
+            camera_external_id="CAM-GATE-01",
+            captured_at=wall_now - timedelta(milliseconds=700),
+            session_id=SESSION_A,
+        )
+        worker.offer(f2)  # offered_at = 100.0
+        mono_now = 100.25  # exact 250ms local queue wait
+        wall_now += timedelta(milliseconds=250)
+        hold_release[1].set()
+        await until(lambda: worker.completed_previews == 2)
+        assert detect_seqs == [1, 2]
+        meta2 = await analysis.latest_preliminary_metadata_v2(
+            expected_session_id=str(SESSION_A), after_sequence=1, max_sequence=20
+        )
+        assert meta2 is not None
+        assert meta2["sequenceNumber"] == "2"
+        assert meta2["capturedAt"] == f2.captured_at_iso
+
+        # 2. Local queue wait > 250ms (251ms) drops pre-GPU EVEN WITH 0ms WAN transit.
+        worker.offer(
+            make_test_frame(
+                "live",
+                3,
+                camera_external_id="CAM-GATE-01",
+                captured_at=wall_now - timedelta(milliseconds=700),
+                session_id=SESSION_A,
+            )
+        )
+        await asyncio.wait_for(hold_entered[3].wait(), timeout=1.0)
+        f4 = make_test_frame(
+            "live",
+            4,
+            camera_external_id="CAM-GATE-01",
+            captured_at=wall_now,
+            session_id=SESSION_A,
+        )
+        worker.offer(f4)  # offered_at = 100.25
+        mono_now = 100.501  # 251ms queue wait > 250ms
+        wall_now += timedelta(milliseconds=251)
+        hold_release[3].set()
+        await until(lambda: worker.skipped_stale == 1)
+        assert detect_seqs == [1, 2, 3]
+        assert worker.completed_previews == 3
+
+        # 3. Latest-frame replacement resets local queue wait for a fresh WAN-delayed frame.
+        worker.offer(
+            make_test_frame(
+                "live",
+                5,
+                camera_external_id="CAM-GATE-01",
+                captured_at=wall_now - timedelta(milliseconds=750),
+                session_id=SESSION_A,
+            )
+        )
+        await asyncio.wait_for(hold_entered[5].wait(), timeout=1.0)
+        f6_old = make_test_frame(
+            "live",
+            6,
+            camera_external_id="CAM-GATE-01",
+            captured_at=wall_now - timedelta(milliseconds=700),
+            session_id=SESSION_A,
+        )
+        worker.offer(f6_old)  # offered_at = 100.501
+        mono_now = 100.801  # f6_old waited 300ms (>250ms)
+        wall_now += timedelta(milliseconds=300)
+        f6_newer = make_test_frame(
+            "live",
+            70,
+            camera_external_id="CAM-GATE-01",
+            captured_at=wall_now - timedelta(milliseconds=700),
+            session_id=SESSION_A,
+        )
+        worker.offer(f6_newer)  # replaces f6_old with offered_at = 100.801
+        mono_now = 100.821  # only 20ms local queue wait for f6_newer
+        wall_now += timedelta(milliseconds=20)
+        hold_release[5].set()
+        await until(lambda: worker.completed_previews == 5)
+        assert detect_seqs == [1, 2, 3, 5, 70]
+        assert 6 not in detect_seqs
+        meta70 = await analysis.latest_preliminary_metadata_v2(
+            expected_session_id=str(SESSION_A), after_sequence=5, max_sequence=100
+        )
+        assert meta70 is not None
+        assert meta70["sequenceNumber"] == "70"
+        assert meta70["capturedAt"] == f6_newer.captured_at_iso
+
+        # 4. Backwards monotonic clock jump (wait < 0) fails closed without touching GPU.
+        worker.offer(
+            make_test_frame(
+                "live",
+                7,
+                camera_external_id="CAM-GATE-01",
+                captured_at=wall_now,
+                session_id=SESSION_B,
+            )
+        )
+        await asyncio.wait_for(hold_entered[7].wait(), timeout=1.0)
+        f8 = make_test_frame(
+            "live",
+            8,
+            camera_external_id="CAM-GATE-01",
+            captured_at=wall_now - timedelta(milliseconds=700),
+            session_id=SESSION_B,
+        )
+        worker.offer(f8)  # offered_at = 100.821
+        mono_now = 100.810  # negative wait (-0.011s)
+        hold_release[7].set()
+        await until(lambda: worker.skipped_stale == 2)
+        assert 8 not in detect_seqs
+    finally:
+        for ev in hold_release.values():
+            ev.set()
+        if worker.state == "RUNNING":
+            await worker.stop()
+            await worker.wait_for_release()
+        await analysis.stop()
+        await analysis.wait_for_release()
+
+
+@pytest.mark.anyio
+async def test_preliminary_worker_wan_delayed_frame_pairs_with_media_observer_raw_stream() -> None:
+    """Prove a 700ms WAN-delayed frame pairs raw media-frame + PRELIMINARY_OBJECT_PREVIEW on v2."""
+    wall_now = datetime(2026, 12, 7, 15, 10, 0, tzinfo=UTC)
+    mono_now = 50.0
+    cfg = _configuration(version=1)
+
+    class _FastDetector:
+        async def detect(self, frame: FrameEnvelope) -> DetectionBatch:
+            nonlocal wall_now, mono_now
+            wall_now += timedelta(milliseconds=60)
+            mono_now += 0.06
+            return DetectionBatch.from_frame(
+                frame,
+                model_artifact_id="yolo11s-ppe-8fam-candidate-v1",
+                model_version="v1",
+                model_sha256="c" * 64,
+                detections=(_positive_person(0.94),),
+            )
+
+    async def always_current(_item: Any) -> bool:
+        return True
+
+    async def get_cfg(_ext: str):
+        return cfg
+
+    analysis = AnalysisPreviewObserver(
+        "CAM-GATE-01", current=always_current, clock=lambda: wall_now
+    )
+    lane = PriorityDetectorLane(_FastDetector())
+    prelim_worker = PreliminaryObjectPreviewWorker(
+        camera_external_id="CAM-GATE-01",
+        ppe_region_id="ppe",
+        lane=lane,
+        analysis=analysis,
+        configuration_provider=get_cfg,
+        owns_frame=lambda f: f.camera_external_id == "CAM-GATE-01",
+        clock=lambda: wall_now,
+        monotonic_clock=lambda: mono_now,
+    )
+    queue = PreviewFrameQueue()
+    raw = CameraPreviewObserver(
+        "CAM-GATE-01",
+        queue,
+        source_kind="LIVE",
+        is_streaming=lambda: True,
+        clock=lambda: wall_now,
+        encoder=encoded,
+        analysis=analysis,
+        preliminary=prelim_worker,
+        min_encode_interval_seconds=0.033,
+    )
+    token = SecretStr("x" * 32)
+    headers = {"Authorization": "Bearer " + "x" * 32}
+    app = FastAPI()
+    app.include_router(
+        camera_media_router(
+            {"CAM-GATE-01": raw},
+            token,
+            max_stream_seconds=0.2,
+            allow_overlay_v2=True,
+        )
+    )
+
+    await raw.start()
+    try:
+        wan_frame = make_test_frame(
+            "live",
+            1,
+            camera_external_id="CAM-GATE-01",
+            captured_at=wall_now - timedelta(milliseconds=700),
+            session_id=SESSION_A,
+        )
+        queue.put(wan_frame)
+        await until(lambda: raw.encodes_completed >= 1 and prelim_worker.completed_previews == 1)
+        assert prelim_worker.skipped_stale == 0
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            res = await client.get(
+                "/v1/realtime/video-stream?cameraExternalId=CAM-GATE-01&metadataVersion=2",
+                headers=headers,
+            )
+            assert res.status_code == 200
+            packets = [json.loads(line) for line in res.text.splitlines()]
+
+        _assert_v2_overlays_pair_with_prior_exact_raw(packets)
+        assert len(packets) == 2
+        assert packets[0]["type"] == "media-frame"
+        assert packets[0]["sequenceNumber"] == "1"
+        assert packets[0]["capturedAt"] == wan_frame.captured_at_iso
+        assert packets[1]["type"] == "overlay-metadata"
+        assert packets[1]["overlayStage"] == "PRELIMINARY_OBJECT_PREVIEW"
+        assert packets[1]["sessionId"] == str(SESSION_A)
+        assert packets[1]["sequenceNumber"] == "1"
+        assert packets[1]["capturedAt"] == wan_frame.captured_at_iso
+        assert "detections" not in packets[1]
+        assert not (_FORBIDDEN_IMAGE_KEYS & set(packets[1]))
+    finally:
+        await raw.stop()
+        await raw.wait_for_release()
+
+
+@pytest.mark.anyio
+async def test_preliminary_worker_pre_gpu_config_await_rechecks_all_guards() -> None:
+    """State changes across pre-GPU config_provider await must fail closed before GPU."""
+    wall_now = datetime(2026, 12, 7, 15, 20, 0, tzinfo=UTC)
+    mono_now = 200.0
+    cfg = _configuration(version=1)
+    active_session = SESSION_A
+    guard_ok = True
+    mode = "stale_both"
+    detect_seqs: list[int] = []
+    durable_entered = asyncio.Event()
+    durable_release = asyncio.Event()
+    durable_task: asyncio.Task[DetectionBatch] | None = None
+
+    class _RecordingDetector:
+        async def detect(self, frame: FrameEnvelope) -> DetectionBatch:
+            detect_seqs.append(frame.sequence_number)
+            if frame.sequence_number == 999:
+                durable_entered.set()
+                await durable_release.wait()
+            return DetectionBatch.from_frame(
+                frame,
+                model_artifact_id="yolo11s-ppe-8fam-candidate-v1",
+                model_version="v1",
+                model_sha256="c" * 64,
+                detections=(_positive_person(0.95),),
+            )
+
+    lane = PriorityDetectorLane(_RecordingDetector())
+
+    async def get_cfg(_ext: str):
+        nonlocal wall_now, mono_now, active_session, guard_ok, durable_task
+        await asyncio.sleep(0)
+        if mode == "stale_both":
+            wall_now += timedelta(milliseconds=200)
+            mono_now += 0.30
+        elif mode == "queue_only":
+            mono_now += 0.26
+        elif mode == "ownership":
+            active_session = SESSION_B
+        elif mode == "config_guard":
+            guard_ok = False
+        elif mode == "durable_demand":
+            f_dur = make_test_frame(
+                "live",
+                999,
+                camera_external_id="CAM-GATE-01",
+                captured_at=wall_now,
+                session_id=active_session,
+            )
+            durable_task = asyncio.create_task(lane.detect_durable(f_dur))
+            await asyncio.wait_for(durable_entered.wait(), timeout=1.0)
+        return cfg
+
+    def config_guard() -> None:
+        if not guard_ok:
+            raise RuntimeError("Configuration poller snapshot expired")
+
+    analysis = AnalysisPreviewObserver(
+        "CAM-GATE-01",
+        current=lambda _item: asyncio.sleep(0, result=True),
+        clock=lambda: wall_now,
+    )
+    worker = PreliminaryObjectPreviewWorker(
+        camera_external_id="CAM-GATE-01",
+        ppe_region_id="ppe",
+        lane=lane,
+        analysis=analysis,
+        configuration_provider=get_cfg,
+        configuration_guard=config_guard,
+        owns_frame=lambda f: f.session_id == active_session,
+        clock=lambda: wall_now,
+        monotonic_clock=lambda: mono_now,
+    )
+    await analysis.start()
+    await worker.start()
+    try:
+        # 1. Capture age crosses >=2.0s AND queue wait crosses >250ms during pre-GPU await.
+        mode = "stale_both"
+        worker.offer(
+            make_test_frame(
+                "live",
+                1,
+                camera_external_id="CAM-GATE-01",
+                captured_at=wall_now - timedelta(milliseconds=1850),
+                session_id=SESSION_A,
+            )
+        )
+        await until(lambda: worker.skipped_stale == 1)
+        assert detect_seqs == []
+
+        # 2. Only local queue wait crosses >250ms during pre-GPU await (capture age still <2s).
+        mode = "queue_only"
+        worker.offer(
+            make_test_frame(
+                "live",
+                2,
+                camera_external_id="CAM-GATE-01",
+                captured_at=wall_now - timedelta(milliseconds=700),
+                session_id=SESSION_A,
+            )
+        )
+        await until(lambda: worker.skipped_stale == 2)
+        assert detect_seqs == []
+
+        # 3. Session ownership flips during pre-GPU await.
+        mode = "ownership"
+        worker.offer(
+            make_test_frame(
+                "live",
+                3,
+                camera_external_id="CAM-GATE-01",
+                captured_at=wall_now - timedelta(milliseconds=700),
+                session_id=SESSION_A,
+            )
+        )
+        await until(lambda: worker.skipped_ownership == 1)
+        assert detect_seqs == []
+
+        # 4. Configuration guard expires during pre-GPU await.
+        mode = "config_guard"
+        worker.offer(
+            make_test_frame(
+                "live",
+                4,
+                camera_external_id="CAM-GATE-01",
+                captured_at=wall_now - timedelta(milliseconds=700),
+                session_id=SESSION_B,
+            )
+        )
+        await until(lambda: worker.skipped_config == 1)
+        assert detect_seqs == []
+
+        # 5. Durable demand arrives during pre-GPU await -> skips prelim without blocking durable.
+        guard_ok = True
+        mode = "durable_demand"
+        worker.offer(
+            make_test_frame(
+                "live",
+                5,
+                camera_external_id="CAM-GATE-01",
+                captured_at=wall_now - timedelta(milliseconds=700),
+                session_id=SESSION_B,
+            )
+        )
+        await until(lambda: worker.skipped_durable_priority == 1)
+        assert detect_seqs == [999]
+        assert worker.completed_previews == 0
+        durable_release.set()
+        assert durable_task is not None
+        assert (await durable_task).sequence_number == 999
+    finally:
+        durable_release.set()
+        if durable_task is not None and not durable_task.done():
+            await durable_task
+        if worker.state == "RUNNING":
+            await worker.stop()
+            await worker.wait_for_release()
+        await analysis.stop()
+        await analysis.wait_for_release()
+
+
+@pytest.mark.anyio
+async def test_preliminary_worker_post_gpu_config_await_rechecks_all_guards() -> None:
+    """State changes across post-GPU config_provider await must fail closed before publish."""
+    cfg = _configuration(version=1)
+
+    class _SimpleDetector:
+        async def detect(self, frame: FrameEnvelope) -> DetectionBatch:
+            return DetectionBatch.from_frame(
+                frame,
+                model_artifact_id="yolo11s-ppe-8fam-candidate-v1",
+                model_version="v1",
+                model_sha256="c" * 64,
+                detections=(_positive_person(0.95),),
+            )
+
+    # 1. Ownership flips during post-GPU config await -> must NOT wipe SESSION_B tracked slot.
+    wall_now = datetime(2026, 12, 7, 15, 21, 0, tzinfo=UTC)
+    active_session = SESSION_A
+    cfg_calls = 0
+    post_cfg_entered = asyncio.Event()
+    post_cfg_release = asyncio.Event()
+
+    async def get_cfg_ownership(_ext: str):
+        nonlocal cfg_calls
+        cfg_calls += 1
+        if cfg_calls == 2:
+            post_cfg_entered.set()
+            await post_cfg_release.wait()
+        return cfg
+
+    async def current_item(item: Any) -> bool:
+        return item.configuration is cfg and item.frame.session_id == active_session
+
+    analysis = AnalysisPreviewObserver("CAM-GATE-01", current=current_item, clock=lambda: wall_now)
+    worker = PreliminaryObjectPreviewWorker(
+        camera_external_id="CAM-GATE-01",
+        ppe_region_id="ppe",
+        lane=PriorityDetectorLane(_SimpleDetector()),
+        analysis=analysis,
+        configuration_provider=get_cfg_ownership,
+        owns_frame=lambda f: f.session_id == active_session,
+        clock=lambda: wall_now,
+    )
+    await analysis.start()
+    await worker.start()
+    try:
+        worker.offer(
+            make_test_frame(
+                "live",
+                10,
+                camera_external_id="CAM-GATE-01",
+                captured_at=wall_now - timedelta(milliseconds=700),
+                session_id=SESSION_A,
+            )
+        )
+        await asyncio.wait_for(post_cfg_entered.wait(), timeout=1.0)
+        active_session = SESSION_B
+        f_b = make_test_frame(
+            "live",
+            1,
+            camera_external_id="CAM-GATE-01",
+            captured_at=wall_now - timedelta(milliseconds=100),
+            session_id=SESSION_B,
+        )
+        analysis.offer(AnalysisFrame(f_b, None, cfg, "ppe", frozenset()))
+        assert analysis.pending_tracked_identity() == (str(SESSION_B), 1)
+        post_cfg_release.set()
+        await until(lambda: worker.skipped_ownership + worker.completed_previews >= 1)
+        assert worker.skipped_ownership == 1
+        assert worker.completed_previews == 0
+        assert analysis.pending_tracked_identity() == (str(SESSION_B), 1)
+        assert analysis.pending_preliminary_identity() is None
+    finally:
+        post_cfg_release.set()
+        await worker.stop()
+        await worker.wait_for_release()
+        await analysis.stop()
+        await analysis.wait_for_release()
+
+    # 2. Age crosses >=2.0s, custom 1.5s bound, or config guard expires during post-GPU await.
+    async def _run_post_await_case(
+        case_name: str,
+        max_post_age: float,
+        initial_age_ms: int,
+        advance_ms: int,
+        drop_guard: bool,
+    ) -> None:
+        case_wall = datetime(2026, 12, 7, 15, 22, 0, tzinfo=UTC)
+        case_calls = 0
+        case_guard_ok = True
+
+        def _guard() -> None:
+            if not case_guard_ok:
+                raise RuntimeError("poller expired")
+
+        async def _case_cfg(_ext: str) -> Any:
+            nonlocal case_wall, case_calls, case_guard_ok
+            case_calls += 1
+            if case_calls == 2:
+                await asyncio.sleep(0)
+                if advance_ms:
+                    case_wall += timedelta(milliseconds=advance_ms)
+                if drop_guard:
+                    case_guard_ok = False
+            return cfg
+
+        case_analysis = AnalysisPreviewObserver(
+            "CAM-GATE-01",
+            current=lambda _i: asyncio.sleep(0, result=True),
+            clock=lambda: case_wall,
+        )
+        case_worker = PreliminaryObjectPreviewWorker(
+            camera_external_id="CAM-GATE-01",
+            ppe_region_id="ppe",
+            lane=PriorityDetectorLane(_SimpleDetector()),
+            analysis=case_analysis,
+            configuration_provider=_case_cfg,
+            configuration_guard=_guard,
+            owns_frame=lambda _f: True,
+            max_post_detect_age_seconds=max_post_age,
+            clock=lambda: case_wall,
+        )
+        await case_analysis.start()
+        await case_worker.start()
+        try:
+            case_worker.offer(
+                make_test_frame(
+                    "live",
+                    1,
+                    camera_external_id="CAM-GATE-01",
+                    captured_at=case_wall - timedelta(milliseconds=initial_age_ms),
+                    session_id=SESSION_A,
+                )
+            )
+            await until(
+                lambda: (
+                    case_worker.skipped_stale
+                    + case_worker.skipped_config
+                    + case_worker.completed_previews
+                    >= 1
+                )
+            )
+            assert case_worker.completed_previews == 0, case_name
+            if drop_guard:
+                assert case_worker.skipped_config == 1, case_name
+            else:
+                assert case_worker.skipped_stale == 1, case_name
+            meta = await case_analysis.latest_preliminary_metadata_v2(
+                expected_session_id=str(SESSION_A), after_sequence=-1, max_sequence=10
+            )
+            assert meta is None, case_name
+        finally:
+            await case_worker.stop()
+            await case_worker.wait_for_release()
+            await case_analysis.stop()
+            await case_analysis.wait_for_release()
+
+    for case_args in (
+        ("global_2s", 2.0, 1900, 150, False),
+        ("custom_1_5s", 1.5, 1400, 150, False),
+        ("config_guard", 2.0, 700, 0, True),
+    ):
+        await _run_post_await_case(*case_args)
+
+    # 3. stop() arriving during post-GPU config await never publishes into analysis.
+    stop_wall = datetime(2026, 12, 7, 15, 25, 0, tzinfo=UTC)
+    stop_calls = 0
+    stop_entered = asyncio.Event()
+    stop_release = asyncio.Event()
+
+    async def _stop_cfg(_ext: str) -> Any:
+        nonlocal stop_calls
+        stop_calls += 1
+        if stop_calls == 2:
+            stop_entered.set()
+            try:
+                await stop_release.wait()
+            except asyncio.CancelledError:
+                return cfg
+        return cfg
+
+    stop_analysis = AnalysisPreviewObserver(
+        "CAM-GATE-01",
+        current=lambda _i: asyncio.sleep(0, result=True),
+        clock=lambda: stop_wall,
+    )
+    stop_worker = PreliminaryObjectPreviewWorker(
+        camera_external_id="CAM-GATE-01",
+        ppe_region_id="ppe",
+        lane=PriorityDetectorLane(_SimpleDetector()),
+        analysis=stop_analysis,
+        configuration_provider=_stop_cfg,
+        owns_frame=lambda _f: True,
+        clock=lambda: stop_wall,
+    )
+    await stop_analysis.start()
+    await stop_worker.start()
+    try:
+        stop_worker.offer(
+            make_test_frame(
+                "live",
+                1,
+                camera_external_id="CAM-GATE-01",
+                captured_at=stop_wall - timedelta(milliseconds=700),
+                session_id=SESSION_A,
+            )
+        )
+        await asyncio.wait_for(stop_entered.wait(), timeout=1.0)
+        assert await stop_worker.stop() is True
+        await stop_worker.wait_for_release()
+        assert stop_worker.completed_previews == 0
+        assert stop_analysis.pending_preliminary_identity() is None
+    finally:
+        stop_release.set()
+        if stop_worker.state == "RUNNING":
+            await stop_worker.stop()
+            await stop_worker.wait_for_release()
+        await stop_analysis.stop()
+        await stop_analysis.wait_for_release()

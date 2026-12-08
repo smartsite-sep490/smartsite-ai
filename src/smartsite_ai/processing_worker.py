@@ -109,7 +109,7 @@ class _DetectedFrame:
     frame: FrameEnvelope
     configuration: CameraRegionConfiguration | CameraBundle
     batch: DetectionBatch
-    enqueued_monotonic: float
+    enqueued_monotonic: float | None
     captured_monotonic: float
     detect_seconds: float
 
@@ -405,15 +405,15 @@ class HeadlessCameraProcessingWorker:
     def _is_browser_uplink_stream(self) -> bool:
         return getattr(self._stream, "is_browser_uplink", False) is True
 
-    async def _get_stream_frame_with_enqueued_monotonic(self) -> tuple[FrameEnvelope, float]:
+    async def _get_stream_frame_with_enqueued_monotonic(
+        self,
+    ) -> tuple[FrameEnvelope, float | None]:
         getter = getattr(self._stream, "get_frame_with_enqueued_monotonic", None)
         if callable(getter):
-            frame, enqueued_monotonic = await getter()
-            if type(enqueued_monotonic) not in (int, float):
-                raise TypeError("stream enqueued_monotonic must be numeric")
-            return frame, float(enqueued_monotonic)
+            frame, raw_ts = await getter()
+            return frame, float(raw_ts) if type(raw_ts) in (int, float) else None
         frame = await self._stream.get_frame()
-        return frame, asyncio.get_running_loop().time()
+        return frame, None
 
     def _is_prefetched_frame_fresh(
         self,
@@ -431,14 +431,15 @@ class HeadlessCameraProcessingWorker:
         if not isfinite(wall_age):
             return False
         if self._is_browser_uplink_stream():
-            if not (
-                isfinite(prefetched.enqueued_monotonic)
+            enqueued = prefetched.enqueued_monotonic
+            if enqueued is None or not (
+                isfinite(enqueued)
                 and isfinite(prefetched.captured_monotonic)
                 and isfinite(now_monotonic)
-                and prefetched.enqueued_monotonic <= prefetched.captured_monotonic <= now_monotonic
+                and enqueued <= prefetched.captured_monotonic <= now_monotonic
             ):
                 return False
-            local_age = now_monotonic - prefetched.enqueued_monotonic
+            local_age = now_monotonic - enqueued
             return (
                 0.0 <= local_age <= self._tracked_detect_ahead_max_age_seconds
                 and -BROWSER_PUSH_MAX_FUTURE_SKEW_SECONDS

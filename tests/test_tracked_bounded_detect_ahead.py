@@ -3732,21 +3732,30 @@ async def test_browser_uplink_wan_config_and_session_guards_block_stale_or_forei
             delivered_sess.append(original["framePartition"]["sequenceNumber"])
             return _combined_response(request, fix_sess.context, fix_sess.scope, parts_sess)
 
+    sess_queue = BoundedFrameQueue(maxsize=1)
     sess_seq = 0
 
-    async def get_frame_only() -> FrameEnvelope:
+    def _enqueue_next_session_frame() -> None:
         nonlocal sess_seq
         sess_seq += 1
         if sess_seq > 3:
-            raise QueueClosedError("done")
+            sess_queue.close()
+            return
         frame = fix_sess.make_frame(
             sess_seq, captured_at=fix_sess.clock() - timedelta(milliseconds=450)
         )
         if sess_seq == 2:
-            return frame.model_copy(update={"session_id": foreign_session})
-        return frame
+            frame = frame.model_copy(update={"session_id": foreign_session})
+        sess_queue.put(frame)
 
-    # Deliberately omit get_frame_with_enqueued_monotonic to verify legacy stream fallback too.
+    async def get_session_frame() -> FrameEnvelope:
+        _enqueue_next_session_frame()
+        return await sess_queue.get()
+
+    async def get_session_frame_with_enqueued_monotonic() -> tuple[FrameEnvelope, float]:
+        _enqueue_next_session_frame()
+        return await sess_queue.get_with_enqueued_monotonic()
+
     duck_browser_stream = SimpleNamespace(
         config=SimpleNamespace(
             is_live=True,
@@ -3756,7 +3765,8 @@ async def test_browser_uplink_wan_config_and_session_guards_block_stale_or_forei
         is_browser_uplink=True,
         start=AsyncMock(),
         stop=AsyncMock(),
-        get_frame=get_frame_only,
+        get_frame=get_session_frame,
+        get_frame_with_enqueued_monotonic=get_session_frame_with_enqueued_monotonic,
         snapshot=lambda: SimpleNamespace(state=StreamState.STOPPED),
     )
 
@@ -3859,3 +3869,180 @@ async def test_bounded_frame_queue_preserves_legacy_api_and_records_enqueue_mono
         await close_waiter
     with pytest.raises(QueueClosedError):
         queue.get_nowait()
+
+
+@pytest.mark.anyio
+async def test_browser_uplink_missing_or_invalid_enqueue_timestamp_discards_without_crash(
+    tmp_path: Path,
+):
+    """Browser-uplink streams with missing, None, non-numeric, or NaN enqueue timestamps
+    must fail closed by discarding the prefetched candidate without crashing the worker,
+    while non-browser get_frame-only streams remain unaffected."""
+
+    async def run_case(
+        *,
+        subdir: str,
+        is_browser_uplink: bool,
+        with_enqueue_getter: bool,
+        raw_enqueued_ts: object = None,
+        wan_offset: timedelta = timedelta(milliseconds=450),
+    ):
+        fix = await _make_fixture(tmp_path / subdir)
+        parts_by_frame: dict[str, list[dict]] = {}
+        delivered_sequences: list[str] = []
+        detected_sequences: list[int] = []
+        preview_sequences: list[int] = []
+
+        class RecordingDetector:
+            async def detect(self, source: FrameEnvelope):
+                detected_sequences.append(source.sequence_number)
+                return fix.template.model_copy(
+                    update={
+                        "camera_external_id": source.camera_external_id,
+                        "sequence_number": source.sequence_number,
+                        "captured_at": source.captured_at,
+                        "detections": (fix.template.detections[0],),
+                    }
+                )
+
+        class Transport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                original = json.loads(request.content)["event"]
+                delivered_sequences.append(original["framePartition"]["sequenceNumber"])
+                return _combined_response(request, fix.context, fix.scope, parts_by_frame)
+
+        next_seq = 0
+
+        async def get_frame_only() -> FrameEnvelope:
+            nonlocal next_seq
+            next_seq += 1
+            if next_seq > 3:
+                raise QueueClosedError("done")
+            return fix.make_frame(next_seq, captured_at=fix.clock() - wan_offset)
+
+        stream_kwargs: dict[str, object] = {
+            "config": SimpleNamespace(
+                is_live=True,
+                camera_external_id=fix.bundle.camera_external_id,
+                stream_id=fix.template.stream_id,
+            ),
+            "start": AsyncMock(),
+            "stop": AsyncMock(),
+            "get_frame": get_frame_only,
+            "snapshot": lambda: SimpleNamespace(state=StreamState.STOPPED),
+        }
+        if is_browser_uplink:
+            stream_kwargs["is_browser_uplink"] = True
+        if with_enqueue_getter:
+
+            async def get_frame_with_bad_ts() -> tuple[FrameEnvelope, object]:
+                frame = await get_frame_only()
+                return frame, raw_enqueued_ts
+
+            stream_kwargs["get_frame_with_enqueued_monotonic"] = get_frame_with_bad_ts
+
+        stream = SimpleNamespace(**stream_kwargs)
+
+        async with BackendClient(
+            "https://backend.example",
+            "synthetic-service",
+            transport=Transport(),
+        ) as client:
+            dispatcher = OutboxDispatcher(
+                fix.outbox,
+                client,
+                generation_credential=fix.credential,
+                tracked_batch_limit=2,
+                request_tracked_frame_progress=True,
+                combined_tracked_delivery=True,
+            )
+            worker = HeadlessCameraProcessingWorker(
+                stream=stream,  # type: ignore[arg-type]
+                detector=RecordingDetector(),
+                pipeline=pipeline(),
+                ppe_region_id=fix.bundle.regions[0].region_id,
+                configurations=fix.store,
+                outbox=fix.outbox,
+                dispatcher=dispatcher,
+                delivery_interval_seconds=0.01,
+                evidence_publisher=fix.publisher,
+                delivery_context_provider=fix.issue_context,
+                tracked_capture=TrackedCapturePolicy(
+                    fix.credential,
+                    SITE,
+                    "b" * 64,
+                    5,
+                    2,
+                    2,
+                    100_000,
+                    continuity_policy=FrameContinuityPolicy(
+                        max_source_sequence_gap=64, max_capture_gap=timedelta(seconds=2)
+                    ),
+                ),
+                confirm_tracked_before_capture=True,
+                tracked_detect_ahead=True,
+                tracked_detect_ahead_max_age_seconds=0.25,
+                analysis_observer=lambda af: preview_sequences.append(af.frame.sequence_number),
+            )
+            result = await asyncio.wait_for(worker.run(), timeout=5.0)
+        return detected_sequences, delivered_sequences, preview_sequences, result
+
+    # Sub-case 1: browser-uplink missing get_frame_with_enqueued_monotonic fails closed.
+    det_1, del_1, prev_1, res_1 = await run_case(
+        subdir="missing-getter",
+        is_browser_uplink=True,
+        with_enqueue_getter=False,
+    )
+    assert det_1 == [1, 2, 3]
+    assert del_1 == ["1", "3"]
+    assert prev_1 == [1, 3]
+    assert res_1.frames_processed == 2
+
+    # Sub-case 2: browser-uplink returning (frame, None) discards cleanly without crash.
+    det_2, del_2, prev_2, res_2 = await run_case(
+        subdir="none-ts",
+        is_browser_uplink=True,
+        with_enqueue_getter=True,
+        raw_enqueued_ts=None,
+    )
+    assert det_2 == [1, 2, 3]
+    assert del_2 == ["1", "3"]
+    assert prev_2 == [1, 3]
+    assert res_2.frames_processed == 2
+
+    # Sub-case 3: browser-uplink returning non-numeric (str or bool) discards cleanly without crash.
+    for sub_label, bad_value in (("str-ts", "invalid"), ("bool-ts", True)):
+        det_3, del_3, prev_3, res_3 = await run_case(
+            subdir=sub_label,
+            is_browser_uplink=True,
+            with_enqueue_getter=True,
+            raw_enqueued_ts=bad_value,
+        )
+        assert det_3 == [1, 2, 3]
+        assert del_3 == ["1", "3"]
+        assert prev_3 == [1, 3]
+        assert res_3.frames_processed == 2
+
+    # Sub-case 4: browser-uplink returning (frame, float("nan")) discards cleanly without crash.
+    det_4, del_4, prev_4, res_4 = await run_case(
+        subdir="nan-ts",
+        is_browser_uplink=True,
+        with_enqueue_getter=True,
+        raw_enqueued_ts=float("nan"),
+    )
+    assert det_4 == [1, 2, 3]
+    assert del_4 == ["1", "3"]
+    assert prev_4 == [1, 3]
+    assert res_4.frames_processed == 2
+
+    # Sub-case 5: legacy non-browser get_frame-only stream with fresh frames stays unaffected.
+    det_5, del_5, prev_5, res_5 = await run_case(
+        subdir="legacy-non-browser",
+        is_browser_uplink=False,
+        with_enqueue_getter=False,
+        wan_offset=timedelta(0),
+    )
+    assert det_5 == [1, 2, 3]
+    assert del_5 == ["1", "2", "3"]
+    assert prev_5 == [1, 2, 3]
+    assert res_5.frames_processed == 3

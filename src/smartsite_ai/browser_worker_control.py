@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -40,6 +41,7 @@ from smartsite_ai.runtime.manifest import load_manifest_bytes, parse_manifest
 from smartsite_ai.tools.run_source_control import GLOBAL_SITE_SCOPE, HostManifest
 from smartsite_ai.training.dataset_integrity import DatasetIntegrityError, is_link_like
 
+_LOGGER = logging.getLogger(__name__)
 BROWSER_RUNTIME_TARGET: tuple[str, ...] = ("-m", "smartsite_ai.tools.run_camera_runtime")
 BROWSER_MEDIA_OPERATIONS = frozenset({"configuration-image", "video-stream", "preview/latest"})
 MAX_BROWSER_WORKER_CAPACITY = 2
@@ -849,6 +851,25 @@ class BrowserWorkerHostManager:
         validated = parse_manifest(doc)
         return (validated.model_dump_json(by_alias=True) + "\n").encode("utf-8")
 
+    def _log_lifecycle(
+        self,
+        event: Literal["browser_worker_reaped_dead", "browser_worker_stop_initiated"],
+        slot: _BrowserWorkerSlot,
+        *,
+        trigger: str,
+    ) -> None:
+        with suppress(Exception):
+            rc = slot.process.returncode
+            payload: dict[str, str | int | None] = {
+                "event": event,
+                "timestamp": _format_utc_ms(self._clock()),
+                "cameraId": slot.camera_id,
+                "generationId": slot.generation_id,
+                "trigger": trigger,
+                "returncode": rc if isinstance(rc, int) and not isinstance(rc, bool) else None,
+            }
+            _LOGGER.warning("%s", json.dumps(payload, separators=(",", ":")), extra=payload)
+
     def _reap_dead_locked(self) -> None:
         dead = [
             cam_id
@@ -857,6 +878,7 @@ class BrowserWorkerHostManager:
         ]
         for cam_id in dead:
             slot = self._slots[cam_id]
+            self._log_lifecycle("browser_worker_reaped_dead", slot, trigger="reap_dead")
             slot.ingest_cancel_event.set()
             if slot.watchdog_task is not None and slot.watchdog_task is not asyncio.current_task():
                 slot.watchdog_task.cancel()
@@ -926,11 +948,12 @@ class BrowserWorkerHostManager:
             return False
 
     async def _begin_stop(
-        self, slot: _BrowserWorkerSlot, *, cancel_watchdog: bool
+        self, slot: _BrowserWorkerSlot, *, cancel_watchdog: bool, trigger: str
     ) -> asyncio.Task[bool]:
         slot.stopping = True
         slot.ingest_cancel_event.set()
         if slot.stop_task is None:
+            self._log_lifecycle("browser_worker_stop_initiated", slot, trigger=trigger)
             slot.stop_task = asyncio.create_task(
                 self._terminate_and_release(slot, cancel_watchdog=cancel_watchdog)
             )
@@ -944,7 +967,8 @@ class BrowserWorkerHostManager:
                 done, _ = await asyncio.wait(
                     {proc_wait}, timeout=delay_seconds, return_when=asyncio.FIRST_COMPLETED
                 )
-                if proc_wait not in done:
+                child_exited = proc_wait in done
+                if not child_exited:
                     proc_wait.cancel()
                     with suppress(asyncio.CancelledError):
                         await proc_wait
@@ -960,7 +984,10 @@ class BrowserWorkerHostManager:
                 if slot.stopping:
                     stop_task = slot.stop_task
                 else:
-                    stop_task = await self._begin_stop(slot, cancel_watchdog=False)
+                    trigger = (
+                        "watchdog_child_exit" if child_exited else "watchdog_generation_expired"
+                    )
+                    stop_task = await self._begin_stop(slot, cancel_watchdog=False, trigger=trigger)
             if stop_task is not None:
                 await stop_task
         except asyncio.CancelledError:
@@ -1053,7 +1080,9 @@ class BrowserWorkerHostManager:
                     if existing.stopping and existing.stop_task is not None:
                         raise BrowserWorkerError(409, "BROWSER_WORKER_CONFLICT")
                 else:
-                    expired_task = await self._begin_stop(existing, cancel_watchdog=True)
+                    expired_task = await self._begin_stop(
+                        existing, cancel_watchdog=True, trigger="start_replace_expired"
+                    )
             if expired_task is None:
                 return await self._start_locked(
                     site_id=site_id,
@@ -1274,7 +1303,7 @@ class BrowserWorkerHostManager:
                 return BrowserWorkerStateReply(state="STOPPED", generationId=generation_id)
             if slot.uncertain:
                 raise BrowserWorkerError(503, "BROWSER_WORKER_UNCONFIRMED")
-            task = await self._begin_stop(slot, cancel_watchdog=True)
+            task = await self._begin_stop(slot, cancel_watchdog=True, trigger="explicit_stop")
         ok = await task
         if not ok:
             raise BrowserWorkerError(503, "BROWSER_WORKER_UNCONFIRMED")
@@ -1312,8 +1341,11 @@ class BrowserWorkerHostManager:
                 raise BrowserWorkerError(503, "BROWSER_WORKER_UNCONFIRMED")
             if slot.stopping:
                 stop_task = slot.stop_task
-            elif slot.process.returncode is not None or self._clock() >= slot.expires_at:
-                stop_task = await self._begin_stop(slot, cancel_watchdog=True)
+            elif (
+                exited := slot.process.returncode is not None
+            ) or self._clock() >= slot.expires_at:
+                trigger = "status_child_exit" if exited else "status_generation_expired"
+                stop_task = await self._begin_stop(slot, cancel_watchdog=True, trigger=trigger)
             else:
                 return BrowserWorkerStateReply(state="RUNNING", generationId=generation_id)
         if stop_task is None or not await stop_task:
@@ -1368,7 +1400,9 @@ class BrowserWorkerHostManager:
                 if slot.uncertain:
                     uncertain_present = True
                     continue
-                tasks.append(await self._begin_stop(slot, cancel_watchdog=True))
+                tasks.append(
+                    await self._begin_stop(slot, cancel_watchdog=True, trigger="manager_close")
+                )
         if tasks:
             results = await asyncio.gather(*tasks, return_exceptions=True)
             for result in results:

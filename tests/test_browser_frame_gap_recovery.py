@@ -190,7 +190,6 @@ async def test_live_ws_short_gap_avoids_reconnect_and_http_fallback_until_recove
             )
             async with websockets.connect(ws_url, additional_headers=headers, proxy=None) as ws:
                 await _wait_for(lambda: push.has_active_ws_client)
-                reconnects_at_ws_open = stream.reconnect_attempts
                 for seq in (1, 2):
                     await ws.send(
                         encode_browser_push_binary_frame(
@@ -208,7 +207,11 @@ async def test_live_ws_short_gap_avoids_reconnect_and_http_fallback_until_recove
                         await asyncio.wait_for(stream.get_frame(), timeout=1.0)
                     ).sequence_number == seq
 
+                # PR #164 keeps HTTP fallback active until the first validated push frame;
+                # pre-first-push startup timeouts/reconnects are not measured by this
+                # post-establishment short-gap check.
                 calls_after_first_push = http_calls
+                reconnects_after_first_push = stream.reconnect_attempts
                 # Pause past max_consecutive_failures=3 while WS remains open below idle_timeout.
                 await _wait_for(
                     lambda: (
@@ -218,7 +221,7 @@ async def test_live_ws_short_gap_avoids_reconnect_and_http_fallback_until_recove
                 )
                 assert push.has_active_ws_client is True
                 assert stream.state == StreamState.STREAMING
-                assert stream.reconnect_attempts == reconnects_at_ws_open
+                assert stream.reconnect_attempts == reconnects_after_first_push
                 assert http_calls == calls_after_first_push
 
                 for seq in (3, 4):
@@ -237,6 +240,7 @@ async def test_live_ws_short_gap_avoids_reconnect_and_http_fallback_until_recove
                     assert (
                         await asyncio.wait_for(stream.get_frame(), timeout=1.0)
                     ).sequence_number == seq
+                assert stream.reconnect_attempts == reconnects_after_first_push
                 assert http_calls == calls_after_first_push
 
                 # Lease/monotonic invariants remain intact after gap recovery.

@@ -17,7 +17,7 @@ from pydantic import SecretStr
 from test_browser_push_ingest import _ingest_headers, _make_jpeg, _serve_asgi, _utc_iso
 from test_browser_worker_control import PREVIEW_TOKEN
 from test_hybrid_heartbeat_multiviewer import _generation_credential, _http_packet
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from smartsite_ai.browser_push_ingest_api import (
     BrowserPushIngestBinding,
@@ -34,6 +34,7 @@ from smartsite_ai.ingestion.config import StreamConfig
 from smartsite_ai.ingestion.source import (
     SourceConnectionError,
     SourceReadError,
+    SourceTimeoutError,
     SourceTransientTransportError,
 )
 from smartsite_ai.ingestion.status import StreamState
@@ -848,3 +849,354 @@ async def test_non_transient_auth_invalid_json_and_tls_skip_keep_connected_branc
             assert push_2.is_connected is False
         finally:
             await stream.stop()
+
+
+class _FastTimeoutBrowserUplinkSource(BrowserUplinkFrameSource):
+    """Mirror production's 2.0s _next_frame timeout at fast deterministic test scale."""
+
+    _fast_timeout_seconds: float = 0.05
+
+    async def _next_frame(self, stream):
+        try:
+            async with asyncio.timeout(self._fast_timeout_seconds):
+                return await super()._next_frame(stream)
+        except TimeoutError:
+            raise SourceTimeoutError("browser uplink did not supply a frame in time") from None
+
+
+@pytest.mark.anyio
+async def test_ws_disconnect_http_204_backoff_recovers_and_stays_bounded() -> None:
+    site_id, camera_id = uuid4(), uuid4()
+    generation_id = str(uuid4())
+    secret = SecretStr("r" * 43)
+    jpeg = _make_jpeg(32, 24)
+
+    # 1. WS disconnects, HTTP fallback returns 204 and hits _next_frame SourceTimeoutError
+    #    before Hybrid's outer deadline (the production 2.0s vs 2.0s race). Scaled 5s WS
+    #    reconnect arrives during backoff #2 and must recover on the same active lease.
+    lease_a = uuid4()
+    external_a = "cam-http204-ws-return"
+    assignment_a = BrowserReaderAssignment(
+        siteId=site_id, cameraId=camera_id, leaseId=lease_a, readerSecret=secret
+    )
+    http_204_calls = 0
+
+    def handle_always_204(request: httpx.Request) -> httpx.Response:
+        nonlocal http_204_calls
+        http_204_calls += 1
+        return httpx.Response(204, request=request)
+
+    push_a = BrowserPushFrameSource(
+        stream_id="s-204-recover",
+        camera_external_id=external_a,
+        session_id=lease_a,
+        read_timeout_seconds=0.15,
+    )
+    gen_a = _generation_credential(
+        camera_id=str(camera_id), generation_id=generation_id, lease_id=lease_a
+    )
+    app_a = FastAPI()
+    app_a.include_router(
+        browser_push_ingest_router(
+            {
+                external_a: BrowserPushIngestBinding(
+                    camera_id=str(camera_id),
+                    camera_external_id=external_a,
+                    generation_id=generation_id,
+                    lease_id=str(lease_a),
+                    source=push_a,
+                )
+            },
+            SecretStr(PREVIEW_TOKEN),
+            idle_timeout_seconds=5.0,
+        )
+    )
+    async with BackendClient(
+        "https://backend.test",
+        "test-service-token",
+        transport=httpx.MockTransport(handle_always_204),
+    ) as client_a:
+        fallback_a = _FastTimeoutBrowserUplinkSource.from_frame_reader(
+            lambda after: _read_browser_frame_packet(client_a, assignment_a, after),
+            stream_id="s-204-recover",
+            camera_external_id=external_a,
+            session_id=lease_a,
+        )
+        hybrid_a = HybridBrowserFrameSource(push_source=push_a, fallback_source=fallback_a)
+        bound_a = GenerationBoundSource(hybrid_a, gen_a, browser_uplink_session_id=lease_a)
+        stream_a = StreamWorker(
+            StreamConfig(
+                stream_id="s-204-recover",
+                camera_external_id=external_a,
+                source_url=f"browser://{external_a}",
+                is_live=True,
+                max_queue_size=4,
+                max_consecutive_failures=3,
+                reconnect_initial_delay=0.12,
+                reconnect_backoff_factor=2.0,
+                reconnect_jitter=0.0,
+            ),
+            source=bound_a,
+            browser_uplink_session_id=lease_a,
+        )
+        async with _serve_asgi(app_a) as port:
+            ws_url = f"ws://127.0.0.1:{port}/v1/realtime/browser-ingest"
+            headers = _ingest_headers(
+                camera_id=str(camera_id),
+                generation_id=generation_id,
+                lease_id=lease_a,
+                camera_external_id=external_a,
+            )
+            await stream_a.start()
+            try:
+                await _wait_for(lambda: push_a.is_connected)
+                async with websockets.connect(
+                    ws_url, additional_headers=headers, proxy=None
+                ) as ws1:
+                    await _wait_for(lambda: push_a.has_active_ws_client)
+                    await ws1.send(
+                        encode_browser_push_binary_frame(
+                            lease_id=lease_a,
+                            sequence=1,
+                            captured_at=_utc_iso(),
+                            width=32,
+                            height=24,
+                            jpeg_bytes=jpeg,
+                        )
+                    )
+                    ack1 = json.loads(await asyncio.wait_for(ws1.recv(), timeout=1.0))
+                    assert ack1["type"] == "ack" and ack1["sequence"] == 1
+                    assert (
+                        await asyncio.wait_for(stream_a.get_frame(), timeout=1.0)
+                    ).sequence_number == 1
+
+                # Wait into backoff #2 (scaled 5s WS reconnect window after two HTTP-204 timeouts).
+                await _wait_for(
+                    lambda: (
+                        (
+                            stream_a.consecutive_failures == 2
+                            and stream_a.state == StreamState.BACKOFF
+                        )
+                        or stream_a.state == StreamState.ERROR
+                    )
+                )
+                assert stream_a.state == StreamState.BACKOFF
+                assert push_a.is_connected is True
+                assert http_204_calls >= 2
+
+                # Reconnect on the same active authorized lease during backoff #2.
+                async with websockets.connect(
+                    ws_url, additional_headers=headers, proxy=None
+                ) as ws2:
+                    await _wait_for(lambda: push_a.has_active_ws_client)
+                    await ws2.send(
+                        encode_browser_push_binary_frame(
+                            lease_id=lease_a,
+                            sequence=2,
+                            captured_at=_utc_iso(),
+                            width=32,
+                            height=24,
+                            jpeg_bytes=jpeg,
+                        )
+                    )
+                    ack2 = json.loads(await asyncio.wait_for(ws2.recv(), timeout=1.0))
+                    assert ack2["type"] == "ack" and ack2["sequence"] == 2
+                    assert (
+                        await asyncio.wait_for(stream_a.get_frame(), timeout=1.0)
+                    ).sequence_number == 2
+                    assert stream_a.state == StreamState.STREAMING
+
+                    # Monotonic sequence invariant remains enforced on the recovered lease.
+                    await ws2.send(
+                        encode_browser_push_binary_frame(
+                            lease_id=lease_a,
+                            sequence=2,
+                            captured_at=_utc_iso(),
+                            width=32,
+                            height=24,
+                            jpeg_bytes=jpeg,
+                        )
+                    )
+                    err = json.loads(await asyncio.wait_for(ws2.recv(), timeout=1.0))
+                    assert err == {"type": "error", "v": 1, "code": "NON_MONOTONIC_SEQUENCE"}
+                    with pytest.raises(ConnectionClosed) as closed:
+                        await asyncio.wait_for(ws2.recv(), timeout=1.0)
+                    assert closed.value.rcvd is not None and closed.value.rcvd.code == 1008
+            finally:
+                await stream_a.stop()
+
+    # 2. If WS never returns while HTTP stays 204, max_consecutive_failures=3 still terminates.
+    lease_b = uuid4()
+    external_b = "cam-http204-bounded-error"
+    assignment_b = BrowserReaderAssignment(
+        siteId=site_id, cameraId=camera_id, leaseId=lease_b, readerSecret=secret
+    )
+    push_b = BrowserPushFrameSource(
+        stream_id="s-204-bound",
+        camera_external_id=external_b,
+        session_id=lease_b,
+        read_timeout_seconds=0.15,
+    )
+    async with BackendClient(
+        "https://backend.test",
+        "test-service-token",
+        transport=httpx.MockTransport(handle_always_204),
+    ) as client_b:
+        fallback_b = _FastTimeoutBrowserUplinkSource.from_frame_reader(
+            lambda after: _read_browser_frame_packet(client_b, assignment_b, after),
+            stream_id="s-204-bound",
+            camera_external_id=external_b,
+            session_id=lease_b,
+        )
+        hybrid_b = HybridBrowserFrameSource(push_source=push_b, fallback_source=fallback_b)
+        stream_b = StreamWorker(
+            StreamConfig(
+                stream_id="s-204-bound",
+                camera_external_id=external_b,
+                source_url=f"browser://{external_b}",
+                is_live=True,
+                max_queue_size=1,
+                max_consecutive_failures=3,
+                reconnect_initial_delay=0.01,
+                reconnect_jitter=0.0,
+            ),
+            source=hybrid_b,
+            sleeper=FakeSleeper(),
+            browser_uplink_session_id=lease_b,
+        )
+        await stream_b.start()
+        try:
+            await _wait_for(lambda: stream_b.state == StreamState.ERROR)
+            assert stream_b.consecutive_failures == 3
+            assert not hybrid_b.is_connected and not push_b.is_connected
+        finally:
+            await stream_b.stop()
+
+    # 3. Generation expiry during HTTP-204 backoff still fails closed and rejects WS reconnect.
+    clock_now = [datetime(2026, 12, 8, 6, 0, 0, tzinfo=UTC)]
+    lease_c = uuid4()
+    external_c = "cam-http204-expired-gen"
+    assignment_c = BrowserReaderAssignment(
+        siteId=site_id, cameraId=camera_id, leaseId=lease_c, readerSecret=secret
+    )
+    gen_c = _generation_credential(
+        camera_id=str(camera_id), generation_id=generation_id, lease_id=lease_c
+    ).model_copy(update={"expires_at": _utc_iso(clock_now[0] + timedelta(seconds=30))})
+    push_c = BrowserPushFrameSource(
+        stream_id="s-204-exp",
+        camera_external_id=external_c,
+        session_id=lease_c,
+        clock=lambda: clock_now[0],
+        read_timeout_seconds=0.15,
+    )
+
+    def gen_c_current() -> bool:
+        try:
+            gen_c.ensure_current(clock_now[0])
+        except RuntimeError:
+            return False
+        return True
+
+    app_c = FastAPI()
+    app_c.include_router(
+        browser_push_ingest_router(
+            {
+                external_c: BrowserPushIngestBinding(
+                    camera_id=str(camera_id),
+                    camera_external_id=external_c,
+                    generation_id=generation_id,
+                    lease_id=str(lease_c),
+                    source=push_c,
+                    is_current=gen_c_current,
+                )
+            },
+            SecretStr(PREVIEW_TOKEN),
+            idle_timeout_seconds=5.0,
+        )
+    )
+    async with BackendClient(
+        "https://backend.test",
+        "test-service-token",
+        transport=httpx.MockTransport(handle_always_204),
+    ) as client_c:
+        fallback_c = _FastTimeoutBrowserUplinkSource.from_frame_reader(
+            lambda after: _read_browser_frame_packet(client_c, assignment_c, after),
+            stream_id="s-204-exp",
+            camera_external_id=external_c,
+            session_id=lease_c,
+        )
+        hybrid_c = HybridBrowserFrameSource(push_source=push_c, fallback_source=fallback_c)
+        bound_c = GenerationBoundSource(
+            hybrid_c, gen_c, clock=lambda: clock_now[0], browser_uplink_session_id=lease_c
+        )
+        stream_c = StreamWorker(
+            StreamConfig(
+                stream_id="s-204-exp",
+                camera_external_id=external_c,
+                source_url=f"browser://{external_c}",
+                is_live=True,
+                max_queue_size=1,
+                max_consecutive_failures=3,
+                reconnect_initial_delay=0.05,
+                reconnect_jitter=0.0,
+            ),
+            source=bound_c,
+            browser_uplink_session_id=lease_c,
+        )
+        async with _serve_asgi(app_c) as port:
+            ws_url = f"ws://127.0.0.1:{port}/v1/realtime/browser-ingest"
+            headers = _ingest_headers(
+                camera_id=str(camera_id),
+                generation_id=generation_id,
+                lease_id=lease_c,
+                camera_external_id=external_c,
+            )
+            await stream_c.start()
+            try:
+                await _wait_for(lambda: stream_c.consecutive_failures >= 1)
+                clock_now[0] += timedelta(seconds=31)
+                with pytest.raises((ConnectionClosed, InvalidStatus)):
+                    async with websockets.connect(
+                        ws_url, additional_headers=headers, proxy=None
+                    ) as ws_late:
+                        await asyncio.wait_for(ws_late.recv(), timeout=1.0)
+                await _wait_for(lambda: stream_c.state == StreamState.ERROR)
+                assert push_c.is_connected is False
+            finally:
+                await stream_c.stop()
+
+    # 4. Direct contract check: fallback HTTP-204 timeout preserves keep_connected + wait_ready.
+    lease_d = uuid4()
+    external_d = "cam-http204-timeout-attrs"
+    assignment_d = BrowserReaderAssignment(
+        siteId=site_id, cameraId=camera_id, leaseId=lease_d, readerSecret=secret
+    )
+    push_d = BrowserPushFrameSource(
+        stream_id="s-204-attrs",
+        camera_external_id=external_d,
+        session_id=lease_d,
+        read_timeout_seconds=0.15,
+    )
+    async with BackendClient(
+        "https://backend.test",
+        "test-service-token",
+        transport=httpx.MockTransport(handle_always_204),
+    ) as client_d:
+        hybrid_d = HybridBrowserFrameSource(
+            push_source=push_d,
+            fallback_source=_FastTimeoutBrowserUplinkSource.from_frame_reader(
+                lambda after: _read_browser_frame_packet(client_d, assignment_d, after),
+                stream_id="s-204-attrs",
+                camera_external_id=external_d,
+                session_id=lease_d,
+            ),
+        )
+        await hybrid_d.connect()
+        try:
+            with pytest.raises(SourceTimeoutError) as exc_info:
+                await hybrid_d.read_frame()
+            assert exc_info.value.keep_connected is True
+            assert exc_info.value.wait_ready == push_d.wait_ws_connected
+            assert push_d.is_connected is True
+        finally:
+            await hybrid_d.close()

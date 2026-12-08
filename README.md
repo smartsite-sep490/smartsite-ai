@@ -1380,7 +1380,12 @@ with 100 ms pauses between empty reads. Recovered frames retain the capture sess
 advance sequence only for actual images. This is not a reconnect or generation renewal;
 persistent read failure still reaches the existing worker failure/recovery path. REPLAY
 EOF and browser-uplink capture are unchanged. Native decoder/socket stalls have their own
-I/O timeout and are not made bounded by these retry pauses.
+I/O timeout and are not made bounded by these retry pauses. For hybrid browser-uplink
+sources, fallback HTTP `204` idle timeouts and push-disconnect timeout races preserve the
+active push receiver across bounded backoff (`keep_connected` / `wait_ready`) so an
+authorized WebSocket reconnect on the same lease is not rejected solely due to idle
+backoff; terminal auth/revocation, malformed payloads, and the `max_consecutive_failures`
+bound remain fail-closed.
 
 ## Offline reconciliation after a database restore
 

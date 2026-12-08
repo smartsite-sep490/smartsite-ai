@@ -843,14 +843,23 @@ class HybridBrowserFrameSource(BrowserUplinkFrameSource):
                         else:
                             fallback_retry_delay = min(fallback_retry_delay * 2.0, 1.0)
                             continue
-                except SourceTimeoutError:
-                    if last_transport_error is not None:
+                except SourceTimeoutError as exc:
+                    if self._closed or self._revoked:
+                        return None
+                    if self._push.has_active_ws_client:
+                        outcome = _SWITCH_TRANSPORT
+                    elif last_transport_error is not None:
                         raise SourceTransientTransportError(
                             str(last_transport_error),
                             keep_connected=True,
                             wait_ready=self._push.wait_ws_connected,
                         ) from None
-                    raise
+                    else:
+                        raise SourceTimeoutError(
+                            str(exc),
+                            keep_connected=True,
+                            wait_ready=self._push.wait_ws_connected,
+                        ) from None
             if outcome is _SWITCH_TRANSPORT:
                 last_transport_error = None
                 fallback_retry_delay = initial_retry_delay
@@ -876,20 +885,34 @@ class HybridBrowserFrameSource(BrowserUplinkFrameSource):
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
             if not done:
+                if self._closed or self._revoked:
+                    return None
                 if self._push.has_active_ws_client:
                     raise SourceIdleTimeoutError(
                         "browser push ingest did not supply a frame in time"
                     )
-                raise SourceTimeoutError("browser push ingest did not supply a frame in time")
+                raise SourceTimeoutError(
+                    "browser push ingest did not supply a frame in time",
+                    keep_connected=True,
+                    wait_ready=self._push.wait_ws_connected,
+                )
             if close_task in done or self._closed or self._revoked:
                 return None
             if push_task in done:
                 try:
                     frame = push_task.result()
-                except SourceTimeoutError:
-                    if disconnect_task in done and not self._closed and not self._revoked:
-                        return _SWITCH_TRANSPORT
+                except SourceIdleTimeoutError:
                     raise
+                except SourceTimeoutError as exc:
+                    if self._closed or self._revoked:
+                        return None
+                    if disconnect_task in done or not self._push.has_active_ws_client:
+                        return _SWITCH_TRANSPORT
+                    raise SourceTimeoutError(
+                        str(exc),
+                        keep_connected=True,
+                        wait_ready=self._push.wait_ws_connected,
+                    ) from None
                 if frame is not None:
                     return frame
             if disconnect_task in done and not self._closed and not self._revoked:

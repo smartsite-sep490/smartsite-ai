@@ -12,6 +12,16 @@ lookup unless they explicitly opt in. This is pacing behavior, not a measured FP
 
 ## Supervised browser webcam capture
 
+During HTTP-to-WebSocket handover, opening the upstream socket does not mean the
+browser can send yet: Backend still checks authorization and renews the capture
+lease before returning READY. The hybrid source continues authenticated HTTP
+reads until the first validated push frame from that socket connection. Once
+push delivery starts, HTTP polling stops for that connection, including during
+short gaps between push frames. A reconnect needs its own first valid push frame.
+Frames decoded across a socket change are rejected; cancellation and revocation
+still release pending reads. Camera/session binding, frame freshness, sequence
+ordering and the reviewed tracking continuity limits are unchanged.
+
 The one-camera tracked LIVE runtime can select `"source": {"kind": "browser"}`.
 The trusted supervisor passes an absolute private file via
 `--browser-reader-assignment-file`. The file contains `siteId`, `cameraId`,

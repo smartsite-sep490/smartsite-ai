@@ -190,7 +190,6 @@ async def test_live_ws_short_gap_avoids_reconnect_and_http_fallback_until_recove
             )
             async with websockets.connect(ws_url, additional_headers=headers, proxy=None) as ws:
                 await _wait_for(lambda: push.has_active_ws_client)
-                calls_at_ws_open = http_calls
                 reconnects_at_ws_open = stream.reconnect_attempts
                 for seq in (1, 2):
                     await ws.send(
@@ -209,6 +208,7 @@ async def test_live_ws_short_gap_avoids_reconnect_and_http_fallback_until_recove
                         await asyncio.wait_for(stream.get_frame(), timeout=1.0)
                     ).sequence_number == seq
 
+                calls_after_first_push = http_calls
                 # Pause past max_consecutive_failures=3 while WS remains open below idle_timeout.
                 await _wait_for(
                     lambda: (
@@ -219,7 +219,7 @@ async def test_live_ws_short_gap_avoids_reconnect_and_http_fallback_until_recove
                 assert push.has_active_ws_client is True
                 assert stream.state == StreamState.STREAMING
                 assert stream.reconnect_attempts == reconnects_at_ws_open
-                assert http_calls == calls_at_ws_open
+                assert http_calls == calls_after_first_push
 
                 for seq in (3, 4):
                     await ws.send(
@@ -237,7 +237,7 @@ async def test_live_ws_short_gap_avoids_reconnect_and_http_fallback_until_recove
                     assert (
                         await asyncio.wait_for(stream.get_frame(), timeout=1.0)
                     ).sequence_number == seq
-                assert http_calls == calls_at_ws_open
+                assert http_calls == calls_after_first_push
 
                 # Lease/monotonic invariants remain intact after gap recovery.
                 await ws.send(
@@ -1196,7 +1196,7 @@ async def test_ws_disconnect_http_204_backoff_recovers_and_stays_bounded() -> No
             with pytest.raises(SourceTimeoutError) as exc_info:
                 await hybrid_d.read_frame()
             assert exc_info.value.keep_connected is True
-            assert exc_info.value.wait_ready == push_d.wait_ws_connected
+            assert exc_info.value.wait_ready == push_d.wait_ws_streaming
             assert push_d.is_connected is True
         finally:
             await hybrid_d.close()

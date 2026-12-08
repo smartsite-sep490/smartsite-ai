@@ -107,6 +107,139 @@ def _build_site_operator(
 
 
 @pytest.mark.anyio
+async def test_hybrid_keeps_http_frames_until_first_valid_ws_frame() -> None:
+    """An upstream socket handshake must not silence still-active HTTP capture."""
+    lease = uuid4()
+    now = datetime.now(UTC)
+    packets: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+    cursors: list[int] = []
+
+    async def read_packet(after_sequence: int) -> dict[str, object]:
+        cursors.append(after_sequence)
+        return await packets.get()
+
+    push = BrowserPushFrameSource(
+        stream_id="handover",
+        camera_external_id="cam-handover",
+        session_id=lease,
+        clock=lambda: now,
+        read_timeout_seconds=1.0,
+    )
+    fallback = BrowserUplinkFrameSource.from_frame_reader(
+        read_packet,
+        stream_id="handover",
+        camera_external_id="cam-handover",
+        session_id=lease,
+    )
+    hybrid = HybridBrowserFrameSource(push_source=push, fallback_source=fallback)
+    await hybrid.connect()
+    try:
+        push.mark_ws_connected()
+        # Backend still has auth/lease checks before the browser receives READY.
+        await packets.put(
+            _http_packet(
+                camera_external_id="cam-handover",
+                lease_id=lease,
+                sequence=1,
+                captured_at=now,
+            )
+        )
+        first = await asyncio.wait_for(hybrid.read_frame(), timeout=0.2)
+        assert first is not None and first.sequence_number == 1
+        with pytest.raises(BrowserPushFrameError):
+            await push.push_payload(b"invalid frame")
+        assert not push.has_streaming_ws_client
+        await packets.put(
+            _http_packet(
+                camera_external_id="cam-handover",
+                lease_id=lease,
+                sequence=2,
+                captured_at=now,
+            )
+        )
+        second = await asyncio.wait_for(hybrid.read_frame(), timeout=0.2)
+        assert second is not None and second.sequence_number == 2
+
+        jpeg = _make_jpeg(32, 24)
+        await push.push_payload(
+            encode_browser_push_binary_frame(
+                lease_id=lease,
+                sequence=3,
+                captured_at=_utc_iso(now),
+                width=32,
+                height=24,
+                jpeg_bytes=jpeg,
+            )
+        )
+        calls_before_push_read = len(cursors)
+        third = await asyncio.wait_for(hybrid.read_frame(), timeout=0.2)
+        assert third is not None and third.sequence_number == 3
+        assert len(cursors) == calls_before_push_read  # No HTTP after actual push starts.
+
+        # A newly attached socket must also wait for its own first frame.
+        push.mark_ws_disconnected()
+        push.mark_ws_connected()
+        await packets.put(
+            _http_packet(
+                camera_external_id="cam-handover",
+                lease_id=lease,
+                sequence=4,
+                captured_at=now,
+            )
+        )
+        fourth = await asyncio.wait_for(hybrid.read_frame(), timeout=0.2)
+        assert fourth is not None and fourth.sequence_number == 4
+    finally:
+        await hybrid.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("termination", ["revoke", "cancel"])
+async def test_hybrid_handshake_http_wait_cancels_and_revokes(termination: str) -> None:
+    lease = uuid4()
+    entered = asyncio.Event()
+    released = asyncio.Event()
+
+    async def read_packet(after_sequence: int) -> dict[str, object] | None:
+        entered.set()
+        await released.wait()
+        return None
+
+    push = BrowserPushFrameSource(
+        stream_id="pending-handover",
+        camera_external_id="cam-pending",
+        session_id=lease,
+    )
+    fallback = BrowserUplinkFrameSource.from_frame_reader(
+        read_packet,
+        stream_id="pending-handover",
+        camera_external_id="cam-pending",
+        session_id=lease,
+    )
+    hybrid = HybridBrowserFrameSource(push_source=push, fallback_source=fallback)
+    await hybrid.connect()
+    push.mark_ws_connected()
+    reading = asyncio.create_task(hybrid.read_frame())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        if termination == "revoke":
+            hybrid.revoke()
+            assert await asyncio.wait_for(reading, timeout=1) is None
+            assert not push.has_active_ws_client
+            assert not push.has_streaming_ws_client
+        else:
+            reading.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await reading
+            assert hybrid.is_connected
+    finally:
+        await hybrid.close()
+        if not reading.done():
+            reading.cancel()
+        await asyncio.gather(reading, return_exceptions=True)
+
+
+@pytest.mark.anyio
 async def test_hybrid_source_ws_active_zero_http_poll_and_fallback_transitions() -> None:
     lease = uuid4()
     now = datetime.now(UTC)
@@ -830,7 +963,7 @@ async def test_run_camera_runtime_wires_hybrid_source_and_push_binding_when_prev
         assert stream.source._source._push is binding.source
         assert stream._browser_uplink_session_id == UUID(assignment["leaseId"])
 
-        # Mark WS connected before starting stream so ZERO HTTP polls occur.
+        # A connected socket may still use HTTP until its first validated push frame.
         binding.source.mark_ws_connected()
         await stream.start()
         try:
@@ -849,6 +982,18 @@ async def test_run_camera_runtime_wires_hybrid_source_and_push_binding_when_prev
             frame = await asyncio.wait_for(stream.get_frame(), timeout=1.0)
             assert frame.sequence_number == 7
             assert str(frame.session_id) == assignment["leaseId"]
+            captured["http_calls_after_first_push"] = len(http_calls)
+            await binding.source.push_payload(
+                encode_browser_push_binary_frame(
+                    lease_id=UUID(assignment["leaseId"]),
+                    sequence=8,
+                    captured_at=_utc_iso(),
+                    width=32,
+                    height=24,
+                    jpeg_bytes=_make_jpeg(32, 24),
+                )
+            )
+            assert (await asyncio.wait_for(stream.get_frame(), timeout=1)).sequence_number == 8
         finally:
             await stream.stop()
         return RuntimeReport(
@@ -874,4 +1019,4 @@ async def test_run_camera_runtime_wires_hybrid_source_and_push_binding_when_prev
     assert not bindings[camera["cameraExternalId"]].source.is_connected
     with pytest.raises(SourceConnectionError):
         await bindings[camera["cameraExternalId"]].source.connect()
-    assert http_calls == []
+    assert len(http_calls) == captured["http_calls_after_first_push"]

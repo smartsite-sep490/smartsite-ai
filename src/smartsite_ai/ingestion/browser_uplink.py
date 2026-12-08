@@ -412,6 +412,9 @@ class BrowserPushFrameSource:
         self._closed_event = asyncio.Event()
         self._ws_client_connected = False
         self._ws_connected_event = asyncio.Event()
+        self._ws_streaming_event = asyncio.Event()
+        self._ws_connection_epoch = 0
+        self._ws_frame_consumed = False
         self._ws_disconnected_event = asyncio.Event()
         self._ws_disconnected_event.set()
         self._push_lock = asyncio.Lock()
@@ -446,6 +449,10 @@ class BrowserPushFrameSource:
         return self._ws_client_connected and self.is_connected
 
     @property
+    def has_streaming_ws_client(self) -> bool:
+        return self.has_active_ws_client and self._ws_streaming_event.is_set()
+
+    @property
     def accepted_count(self) -> int:
         return self._accepted_count
 
@@ -460,17 +467,29 @@ class BrowserPushFrameSource:
     def mark_ws_connected(self) -> None:
         if self._revoked:
             return
+        if not self._ws_client_connected:
+            self._ws_connection_epoch += 1
+            self._ws_frame_consumed = False
+            self.clear()
+            self._ws_streaming_event.clear()
         self._ws_client_connected = True
         self._ws_disconnected_event.clear()
         self._ws_connected_event.set()
 
     def mark_ws_disconnected(self) -> None:
+        self._ws_connection_epoch += 1
+        self._ws_frame_consumed = False
         self._ws_client_connected = False
+        self.clear()
+        self._ws_streaming_event.clear()
         self._ws_connected_event.clear()
         self._ws_disconnected_event.set()
 
     async def wait_ws_connected(self) -> None:
         await self._ws_connected_event.wait()
+
+    async def wait_ws_streaming(self) -> None:
+        await self._ws_streaming_event.wait()
 
     async def wait_ws_disconnected(self) -> None:
         await self._ws_disconnected_event.wait()
@@ -483,6 +502,8 @@ class BrowserPushFrameSource:
         if self._latest is not None and self._latest.sequence_number <= sequence:
             self._latest = None
             self._available.clear()
+            if not self._ws_frame_consumed:
+                self._ws_streaming_event.clear()
 
     async def connect(self) -> None:
         if self._connected or self._pending_read is not None:
@@ -517,6 +538,7 @@ class BrowserPushFrameSource:
         async with self._push_lock:
             if not self._connected or self._closed or self._revoked:
                 raise BrowserPushFrameError("GENERATION_REVOKED", "browser push source is closed")
+            connection_epoch = self._ws_connection_epoch
             frame = await asyncio.to_thread(
                 decode_browser_push_payload,
                 payload,
@@ -528,6 +550,10 @@ class BrowserPushFrameSource:
             if not self._connected or self._closed or self._revoked:
                 raise BrowserPushFrameError(
                     "GENERATION_REVOKED", "browser push source closed during decode"
+                )
+            if connection_epoch != self._ws_connection_epoch:
+                raise BrowserPushFrameError(
+                    "GENERATION_REVOKED", "browser WS connection changed during decode"
                 )
             if not _is_fresh_push_timestamp(frame.captured_at, self._clock()):
                 raise BrowserPushFrameError(
@@ -543,6 +569,8 @@ class BrowserPushFrameSource:
                 self._dropped_count += 1
             self._latest = frame
             self._available.set()
+            if self.has_active_ws_client:
+                self._ws_streaming_event.set()
             return frame
 
     async def read_frame(self) -> FrameEnvelope | None:
@@ -559,6 +587,8 @@ class BrowserPushFrameSource:
             if frame.sequence_number <= self._last_read_sequence:
                 raise SourceReadError("browser push frame sequence did not advance")
             self._last_read_sequence = frame.sequence_number
+            if self.has_active_ws_client:
+                self._ws_frame_consumed = True
             return frame
         except asyncio.CancelledError:
             if not pending.done():
@@ -619,6 +649,10 @@ class BrowserPushFrameSource:
                 raise
 
     async def close(self) -> None:
+        # StreamWorker may transiently reconnect while the transport socket remains open.
+        self._ws_connection_epoch += 1
+        self._ws_frame_consumed = False
+        self._ws_streaming_event.clear()
         self._closed = True
         self._connected = False
         self._latest = None
@@ -756,8 +790,8 @@ class HybridBrowserFrameSource(BrowserUplinkFrameSource):
 
     async def _wait_retry_or_ws(self, delay: float) -> bool:
         if delay <= 0:
-            return self._push.has_active_ws_client
-        ws_task = asyncio.create_task(self._push.wait_ws_connected())
+            return self._push.has_streaming_ws_client
+        ws_task = asyncio.create_task(self._push.wait_ws_streaming())
         close_task = asyncio.create_task(self._closed_event.wait())
         try:
             done, pending = await asyncio.wait(
@@ -768,7 +802,12 @@ class HybridBrowserFrameSource(BrowserUplinkFrameSource):
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
-            return ws_task in done and not self._closed and not self._revoked
+            return (
+                ws_task in done
+                and self._push.has_streaming_ws_client
+                and not self._closed
+                and not self._revoked
+            )
         except BaseException:
             for task in (ws_task, close_task):
                 if not task.done():
@@ -785,7 +824,7 @@ class HybridBrowserFrameSource(BrowserUplinkFrameSource):
         last_transport_error: SourceTransientTransportError | None = None
         switches = 0
         while True:
-            if self._closed or self._revoked:
+            if self._closed or self._revoked or not self._push.is_connected:
                 return None
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -793,18 +832,18 @@ class HybridBrowserFrameSource(BrowserUplinkFrameSource):
                     raise SourceTransientTransportError(
                         str(last_transport_error),
                         keep_connected=True,
-                        wait_ready=self._push.wait_ws_connected,
+                        wait_ready=self._push.wait_ws_streaming,
                     )
-                if self._push.has_active_ws_client:
+                if self._push.has_streaming_ws_client:
                     raise SourceIdleTimeoutError(
                         "hybrid browser source did not supply a frame in time"
                     )
                 raise SourceTimeoutError(
                     "hybrid browser source did not supply a frame in time",
                     keep_connected=True,
-                    wait_ready=self._push.wait_ws_connected,
+                    wait_ready=self._push.wait_ws_streaming,
                 )
-            if self._push.has_active_ws_client:
+            if self._push.has_streaming_ws_client:
                 if self._fallback.is_connected:
                     await self._fallback.close()
                 outcome = await self._read_from_push_until_disconnect(remaining)
@@ -818,7 +857,7 @@ class HybridBrowserFrameSource(BrowserUplinkFrameSource):
                     last_transport_error = exc
                     if self._closed or self._revoked:
                         return None
-                    if self._push.has_active_ws_client:
+                    if self._push.has_streaming_ws_client:
                         outcome = _SWITCH_TRANSPORT
                     else:
                         remaining = deadline - loop.time()
@@ -826,19 +865,19 @@ class HybridBrowserFrameSource(BrowserUplinkFrameSource):
                             raise SourceTransientTransportError(
                                 str(exc),
                                 keep_connected=True,
-                                wait_ready=self._push.wait_ws_connected,
+                                wait_ready=self._push.wait_ws_streaming,
                             ) from None
                         sleep_delay = min(fallback_retry_delay, remaining)
                         waited_for_ws = await self._wait_retry_or_ws(sleep_delay)
                         if self._closed or self._revoked:
                             return None
-                        if waited_for_ws or self._push.has_active_ws_client:
+                        if waited_for_ws or self._push.has_streaming_ws_client:
                             outcome = _SWITCH_TRANSPORT
                         elif sleep_delay >= remaining or deadline - loop.time() <= 0:
                             raise SourceTransientTransportError(
                                 str(exc),
                                 keep_connected=True,
-                                wait_ready=self._push.wait_ws_connected,
+                                wait_ready=self._push.wait_ws_streaming,
                             ) from None
                         else:
                             fallback_retry_delay = min(fallback_retry_delay * 2.0, 1.0)
@@ -846,19 +885,19 @@ class HybridBrowserFrameSource(BrowserUplinkFrameSource):
                 except SourceTimeoutError as exc:
                     if self._closed or self._revoked:
                         return None
-                    if self._push.has_active_ws_client:
+                    if self._push.has_streaming_ws_client:
                         outcome = _SWITCH_TRANSPORT
                     elif last_transport_error is not None:
                         raise SourceTransientTransportError(
                             str(last_transport_error),
                             keep_connected=True,
-                            wait_ready=self._push.wait_ws_connected,
+                            wait_ready=self._push.wait_ws_streaming,
                         ) from None
                     else:
                         raise SourceTimeoutError(
                             str(exc),
                             keep_connected=True,
-                            wait_ready=self._push.wait_ws_connected,
+                            wait_ready=self._push.wait_ws_streaming,
                         ) from None
             if outcome is _SWITCH_TRANSPORT:
                 last_transport_error = None
@@ -887,14 +926,14 @@ class HybridBrowserFrameSource(BrowserUplinkFrameSource):
             if not done:
                 if self._closed or self._revoked:
                     return None
-                if self._push.has_active_ws_client:
+                if self._push.has_streaming_ws_client:
                     raise SourceIdleTimeoutError(
                         "browser push ingest did not supply a frame in time"
                     )
                 raise SourceTimeoutError(
                     "browser push ingest did not supply a frame in time",
                     keep_connected=True,
-                    wait_ready=self._push.wait_ws_connected,
+                    wait_ready=self._push.wait_ws_streaming,
                 )
             if close_task in done or self._closed or self._revoked:
                 return None
@@ -906,13 +945,9 @@ class HybridBrowserFrameSource(BrowserUplinkFrameSource):
                 except SourceTimeoutError as exc:
                     if self._closed or self._revoked:
                         return None
-                    if disconnect_task in done or not self._push.has_active_ws_client:
+                    if disconnect_task in done or not self._push.has_streaming_ws_client:
                         return _SWITCH_TRANSPORT
-                    raise SourceTimeoutError(
-                        str(exc),
-                        keep_connected=True,
-                        wait_ready=self._push.wait_ws_connected,
-                    ) from None
+                    raise SourceIdleTimeoutError(str(exc)) from None
                 if frame is not None:
                     return frame
             if disconnect_task in done and not self._closed and not self._revoked:
@@ -927,15 +962,31 @@ class HybridBrowserFrameSource(BrowserUplinkFrameSource):
             raise
 
     async def _read_from_fallback_until_ws(self, remaining: float) -> FrameEnvelope | None | object:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + remaining
         fallback_task = asyncio.create_task(self._fallback.read_frame())
-        ws_task = asyncio.create_task(self._push.wait_ws_connected())
+        ws_task = asyncio.create_task(self._push.wait_ws_streaming())
         close_task = asyncio.create_task(self._closed_event.wait())
         try:
-            done, pending = await asyncio.wait(
-                (fallback_task, ws_task, close_task),
-                timeout=remaining,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
+            while True:
+                done, pending = await asyncio.wait(
+                    (fallback_task, ws_task, close_task),
+                    timeout=max(0.0, deadline - loop.time()),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if (
+                    ws_task in done
+                    and not self._push.has_streaming_ws_client
+                    and fallback_task not in done
+                    and close_task not in done
+                    and not self._closed
+                    and not self._revoked
+                ):
+                    # A same-tick disconnect can clear readiness after waking the waiter.
+                    # Keep the in-flight HTTP read rather than canceling usable pixels.
+                    ws_task = asyncio.create_task(self._push.wait_ws_streaming())
+                    continue
+                break
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
@@ -945,11 +996,11 @@ class HybridBrowserFrameSource(BrowserUplinkFrameSource):
                 raise SourceTimeoutError(
                     "browser uplink did not supply a frame in time",
                     keep_connected=True,
-                    wait_ready=self._push.wait_ws_connected,
+                    wait_ready=self._push.wait_ws_streaming,
                 )
             if close_task in done or self._closed or self._revoked:
                 return None
-            if ws_task in done:
+            if ws_task in done and self._push.has_streaming_ws_client:
                 if self._fallback.is_connected:
                     await self._fallback.close()
                 return _SWITCH_TRANSPORT
@@ -960,13 +1011,13 @@ class HybridBrowserFrameSource(BrowserUplinkFrameSource):
                     await self._fallback.close()
                 if self._closed or self._revoked:
                     return None
-                if self._push.has_active_ws_client:
+                if self._push.has_streaming_ws_client:
                     return _SWITCH_TRANSPORT
                 raise
             if frame is None:
                 if self._fallback.is_connected:
                     await self._fallback.close()
-                if self._push.has_active_ws_client:
+                if self._push.has_streaming_ws_client:
                     return _SWITCH_TRANSPORT
                 return None
             return frame

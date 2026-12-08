@@ -16,7 +16,10 @@ from smartsite_ai.ingestion.source import (
     FrameSource,
     SessionSequenceError,
     SourceConnectionError,
+    SourceIdleTimeoutError,
     SourceReadError,
+    SourceTimeoutError,
+    SourceTransientTransportError,
     classify_error_reason,
 )
 from smartsite_ai.ingestion.status import (
@@ -25,6 +28,9 @@ from smartsite_ai.ingestion.status import (
     StreamStatus,
     WorkerStatus,
 )
+
+DEFAULT_MAX_IDLE_TIMEOUTS = 5
+_MAX_IDLE_TIMEOUTS_LIMIT = 30
 
 
 class StreamWorker:
@@ -39,6 +45,7 @@ class StreamWorker:
         *,
         preview_frames: PreviewFrameQueue | None = None,
         browser_uplink_session_id: UUID | None = None,
+        max_idle_timeouts: int = DEFAULT_MAX_IDLE_TIMEOUTS,
     ) -> None:
         if preview_frames is not None and (
             not isinstance(preview_frames, PreviewFrameQueue) or preview_frames.is_closed
@@ -48,9 +55,17 @@ class StreamWorker:
             not isinstance(browser_uplink_session_id, UUID) or not config.is_live
         ):
             raise ValueError("Browser uplink requires a trusted LIVE session UUID")
+        if (
+            not isinstance(max_idle_timeouts, int)
+            or isinstance(max_idle_timeouts, bool)
+            or not 0 <= max_idle_timeouts <= _MAX_IDLE_TIMEOUTS_LIMIT
+        ):
+            raise ValueError("Invalid max idle timeouts budget")
         self.config = config
         self.source = source
         self._browser_uplink_session_id = browser_uplink_session_id
+        self._max_idle_timeouts = max_idle_timeouts
+        self._idle_timeouts = 0
         self.queue = BoundedFrameQueue(maxsize=config.max_queue_size)
         # The runtime owns the observer/encoder. Capture only offers immutable
         # validated frames; it never waits for preview or inference consumers.
@@ -136,8 +151,13 @@ class StreamWorker:
         if self.stopped_at is None:
             self.stopped_at = self._clock()
 
-    async def _sleep(self, delay: float) -> None:
-        """Sleep with cancellation support via custom sleeper or asyncio.wait_for."""
+    async def _sleep(
+        self,
+        delay: float,
+        *,
+        wake_on: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        """Sleep with cancellation support and optional early wakeup signal."""
         if self._stop_event.is_set():
             return
 
@@ -145,9 +165,30 @@ class StreamWorker:
             await self._sleeper(delay)
             return
 
-        # Do NOT suppress CancelledError; let cancellation propagate cleanly
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+        if wake_on is None:
+            # Do NOT suppress CancelledError; let cancellation propagate cleanly
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+            return
+
+        stop_task = asyncio.create_task(self._stop_event.wait())
+        wake_task = asyncio.create_task(wake_on())
+        try:
+            _done, pending = await asyncio.wait(
+                (stop_task, wake_task),
+                timeout=delay,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        except BaseException:
+            for task in (stop_task, wake_task):
+                if not task.done():
+                    task.cancel()
+            with contextlib.suppress(Exception):
+                await asyncio.gather(stop_task, wake_task, return_exceptions=True)
+            raise
 
     def _invalidate_preview(self, *, terminal: bool = False) -> None:
         if self._preview_frames is not None:
@@ -216,7 +257,46 @@ class StreamWorker:
 
                     # Ingestion inner loop
                     while not self._stop_event.is_set():
-                        frame = await self.source.read_frame()
+                        try:
+                            frame = await self.source.read_frame()
+                        except SourceIdleTimeoutError as exc:
+                            if self._stop_event.is_set():
+                                return
+                            if self._idle_timeouts < self._max_idle_timeouts:
+                                self._idle_timeouts += 1
+                                self.last_error = classify_error_reason(exc)
+                                continue
+                            raise
+                        except (SourceTimeoutError, SourceTransientTransportError) as exc:
+                            if self._stop_event.is_set():
+                                return
+                            if not exc.keep_connected:
+                                raise
+
+                            self.last_error = classify_error_reason(exc)
+                            self.consecutive_failures += 1
+                            self._consecutive_successful_frames = 0
+                            if isinstance(exc, SourceReadError):
+                                self.read_errors += 1
+                            else:
+                                self.connection_errors += 1
+                            self.reconnect_attempts += 1
+
+                            max_fail = self.config.max_consecutive_failures
+                            if max_fail is not None and self.consecutive_failures >= max_fail:
+                                await self._close_source_safely()
+                                self.state = StreamState.ERROR
+                                return
+
+                            self._invalidate_preview()
+                            self.state = StreamState.BACKOFF
+                            delay = self.backoff.compute_next_delay()
+                            await self._sleep(delay, wake_on=exc.wait_ready)
+                            if self._stop_event.is_set():
+                                return
+                            self.state = StreamState.STREAMING
+                            continue
+
                         # Closing the source during stop can release this read with
                         # EOF or a late frame before the loop task is cancelled.
                         if self._stop_event.is_set():
@@ -294,6 +374,7 @@ class StreamWorker:
                         self._current_session_id = frame.session_id
                         self._first_frame_in_connection = False
                         self._last_sequence_number = frame.sequence_number
+                        self._idle_timeouts = 0
 
                         # 3. Stable Criteria: reset backoff after min_stable_frames
                         self._consecutive_successful_frames += 1
@@ -415,9 +496,18 @@ class StreamWorker:
         if cancellation_seen:
             raise asyncio.CancelledError
 
+    @property
+    def is_browser_uplink(self) -> bool:
+        """Return True when this stream is bound to a browser-uplink session."""
+        return self._browser_uplink_session_id is not None
+
     async def get_frame(self) -> FrameEnvelope:
         """Asynchronously retrieve the next frame envelope from the bounded queue."""
         return await self.queue.get()
+
+    async def get_frame_with_enqueued_monotonic(self) -> tuple[FrameEnvelope, float]:
+        """Retrieve the next frame envelope together with its local enqueue timestamp."""
+        return await self.queue.get_with_enqueued_monotonic()
 
     def latest_ingested_sequence(self, session_id: UUID) -> int | None:
         """Latest validated source sequence ingested for one stream session."""

@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import re
+import ssl
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -34,6 +35,27 @@ _PROCESS_KIND_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 
 class BoundDeliveryCredentialUnavailable(RuntimeError):
     """The original event credential is unavailable; never substitute a newer one."""
+
+
+class TransientBrowserFrameReadError(ValueError):
+    """Raised when reading a browser frame fails due to a retryable transport/HTTP error."""
+
+
+def _has_tls_error(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    stack: list[BaseException | None] = [exc]
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, ssl.SSLError) or any(
+            isinstance(arg, ssl.SSLError) for arg in getattr(current, "args", ())
+        ):
+            return True
+        stack.append(current.__cause__)
+        stack.append(current.__context__)
+    return False
 
 
 class TrackedFrameRecoveryRequired(RuntimeError):
@@ -542,6 +564,19 @@ class BackendClient:
                     return None
                 body = await self._read_tracked_json(response, limit=182_000, label="Browser frame")
             packet = json.loads(body, object_pairs_hook=_reject_duplicate_json_keys)
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if status in (408, 429) or 500 <= status < 600:
+                raise TransientBrowserFrameReadError(
+                    "Backend browser frame read temporarily unavailable"
+                ) from None
+            raise ValueError("Backend browser frame read failed") from None
+        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            if _has_tls_error(exc):
+                raise ValueError("Backend browser frame read failed") from None
+            raise TransientBrowserFrameReadError(
+                "Backend browser frame read temporarily unavailable"
+            ) from None
         except (httpx.HTTPError, ValueError):
             raise ValueError("Backend browser frame read failed") from None
         if not isinstance(packet, dict):

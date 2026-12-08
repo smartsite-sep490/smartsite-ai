@@ -663,6 +663,17 @@ class AnalysisPreviewObserver:
             candidates.append(prelim.frame.sequence_number)
         return max(candidates) if candidates else None
 
+    def pending_tracked_identity(self) -> tuple[str, int] | None:
+        """Return (session_id, sequence_number) of the currently fresh pending tracked slot."""
+        if self.state != "RUNNING" or self._pending_metadata is None:
+            return None
+        if not self._fresh(self._pending_metadata):
+            return None
+        return (
+            str(self._pending_metadata.frame.session_id),
+            self._pending_metadata.frame.sequence_number,
+        )
+
     def pending_preliminary_identity(self) -> tuple[str, int] | None:
         """Return (session_id, sequence_number) of the currently fresh pending preliminary slot."""
         if self.state != "RUNNING" or self._pending_preliminary is None:

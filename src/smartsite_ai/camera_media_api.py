@@ -281,17 +281,22 @@ def camera_media_router(
                 tracked_seq = int(tracked_meta["sequenceNumber"])
                 tracked_cap_raw = tracked_meta.get("capturedAt")
                 tracked_cap = datetime.fromisoformat(str(tracked_cap_raw))
-                if last_media_captured_at is not None and tracked_cap > last_media_captured_at:
-                    return None
                 if (
                     tracked_seq in sent_raw_by_seq
                     and sent_raw_by_seq[tracked_seq] != tracked_cap_raw
                 ):
                     analysis.invalidate_tracked_stage()
                     return None
+                if last_media_captured_at is not None and tracked_cap > last_media_captured_at:
+                    return None
                 if not (last_tracked_seq < tracked_seq <= last_media_seq) or (
                     last_tracked_captured_at is not None and tracked_cap < last_tracked_captured_at
                 ):
+                    return None
+                if sent_raw_by_seq.get(tracked_seq) != tracked_cap_raw:
+                    # Raw never sent on this stream (or evicted) and newer raw already emitted:
+                    # suppress unpaired tracked metadata without invalidating the shared slot.
+                    last_tracked_seq = tracked_seq
                     return None
                 tracked_line = (
                     json.dumps(tracked_meta, separators=(",", ":"), ensure_ascii=False) + "\n"
@@ -365,6 +370,12 @@ def camera_media_router(
                         # paired raw frames AND any ready metadata at that sequence first.
                         eff_last_seq = -1 if media_session != active_session else last_media_seq
                         target_seqs: set[int] = set()
+                        pending_tracked_id = analysis.pending_tracked_identity()
+                        if (
+                            pending_tracked_id is not None
+                            and pending_tracked_id[0] == media_session
+                        ):
+                            target_seqs.add(pending_tracked_id[1])
                         pending_id = analysis.pending_preliminary_identity()
                         if pending_id is not None and pending_id[0] == media_session:
                             target_seqs.add(pending_id[1])
@@ -381,17 +392,17 @@ def camera_media_router(
                                     paired_line = prepare_media_v2(paired_raw)
                                     if paired_line is not None:
                                         yield paired_line
-                                        if (
-                                            pending_id is not None
-                                            and pending_id == (media_session, target_seq)
-                                            and active_session is not None
+                                        if active_session is not None and (
+                                            pending_tracked_id == (media_session, target_seq)
+                                            or pending_id == (media_session, target_seq)
                                         ):
                                             tracked_line = await next_tracked_v2()
                                             if tracked_line is not None:
                                                 yield tracked_line
-                                            prelim_line = await next_prelim_v2()
-                                            if prelim_line is not None:
-                                                yield prelim_line
+                                            if pending_id == (media_session, target_seq):
+                                                prelim_line = await next_prelim_v2()
+                                                if prelim_line is not None:
+                                                    yield prelim_line
                         if identity != previous_media:
                             raw_line = prepare_media_v2(frame)
                             if raw_line is not None:

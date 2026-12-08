@@ -28,6 +28,7 @@ from smartsite_ai.pipelines._geometry import (
     intersection_over_second,
     point_in_polygon,
     to_observation_bounding_box,
+    upper_half_box,
 )
 from smartsite_ai.tracking.models import TrackedFrame, TrackedPerson
 
@@ -416,6 +417,17 @@ class PpePipeline:
             ((coverage, person),) = candidates
             if person.track_id not in eligible_track_ids:
                 continue
+            # Lower-half NO-Goggles boxes (mouth/beard/torso) remain UNKNOWN.
+            # This guards vertical localization only; positive Goggles and extreme
+            # head-only crops with eyes below the box midpoint remain out of scope.
+            if (
+                item == "GOGGLES"
+                and status == "MISSING"
+                and not self._fits_upper_half(
+                    person.bounding_box, detection.bounding_box, detection_center
+                )
+            ):
+                continue
             status_key = (person.track_id, item, status)
             candidate = (coverage, detection.confidence, -detection_index, detection)
             current = best_by_status.get(status_key)
@@ -441,6 +453,19 @@ class PpePipeline:
                 conflicted.add((track_id, item))
 
         return result, conflicted
+
+    def _fits_upper_half(
+        self,
+        person_box: NormalizedBoundingBox,
+        detection_box: NormalizedBoundingBox,
+        detection_center: tuple[float, float],
+    ) -> bool:
+        upper_half = upper_half_box(person_box)
+        return (
+            _contains(upper_half, detection_center)
+            and intersection_over_second(upper_half, detection_box)
+            >= self._minimum_association_coverage
+        )
 
     def _is_observable(self, person: TrackedPerson) -> bool:
         box = person.bounding_box

@@ -957,11 +957,20 @@ async def test_staging_timeout_rollback_and_queued_lease_bounded_by_credential(
     )
 
     # Three predecessor confirmations take longer than one pending lease. Leave room
-    # for Windows timer granularity and SQLite scheduling within each individual lease.
+    # for OS timer granularity and SQLite scheduling within each individual lease.
+    # Explicit 140ms poll interval + initial delay avoids both the default 250ms poll
+    # quantization cliff near the 1.10s predecessor deadline and the 8 QPS rate-window
+    # lockout triggered by aggressive sub-125ms polling; outbox polling defaults are
+    # covered separately and are not under test here.
     seal_delay_seconds = 0.65
     pending_seconds = 1.75
     predecessor_wait_seconds = 1.10
-    outbox2 = SqliteEventOutbox(tmp_path / "lease_ok.sqlite")
+    assert 3 * seal_delay_seconds > pending_seconds
+    outbox2 = SqliteEventOutbox(
+        tmp_path / "lease_ok.sqlite",
+        tracked_result_poll_interval=timedelta(milliseconds=140),
+        tracked_initial_result_delay=timedelta(milliseconds=140),
+    )
     seals2: dict[str, dict] = {}
     first_seen2: dict[str, float] = {}
 

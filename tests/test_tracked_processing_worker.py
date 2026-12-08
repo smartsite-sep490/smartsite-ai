@@ -52,7 +52,7 @@ async def test_staging_failure_cancels_pending_live_capture_and_stops_stream():
         nonlocal first_frame
         if first_frame:
             first_frame = False
-            return object()
+            return SimpleNamespace(captured_at=datetime.now(UTC))
         capture_waiting.set()
         try:
             await asyncio.Future()
@@ -117,7 +117,7 @@ async def test_final_frame_can_finish_after_predecessor_wait_within_its_pending_
         calls += 1
         if calls > 1:
             raise QueueClosedError("finite synthetic source complete")
-        return SimpleNamespace()
+        return SimpleNamespace(captured_at=datetime.now(UTC))
 
     async def process(_frame):
         nonlocal staged_at

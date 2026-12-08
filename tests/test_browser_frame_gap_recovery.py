@@ -478,32 +478,37 @@ async def test_http_503_temporary_failure_recovers_and_persistent_503_is_bounded
 
     # 1. Counter-driven transient 503 outage via real BackendClient -> _read_browser_frame_packet.
     lease_a, external_a = uuid4(), "cam-503-recover"
-    attempts_a, sent_seq_a = 0, 0
+    attempts_a = 0
     assignment_a = BrowserReaderAssignment(
         siteId=site_id, cameraId=camera_id, leaseId=lease_a, readerSecret=secret
     )
 
     def handle_transient_503(request: httpx.Request) -> httpx.Response:
-        nonlocal attempts_a, sent_seq_a
+        nonlocal attempts_a
         attempts_a += 1
         if attempts_a <= 4:
             return httpx.Response(503, request=request)
-        if sent_seq_a < 2:
-            sent_seq_a += 1
+        # Keep mock idempotent by afterSequence so a timed-out HTTP retry cannot skip seq 2.
+        after_sequence = int(request.url.params.get("afterSequence", "0"))
+        if after_sequence < 2:
             return httpx.Response(
                 200,
                 json=_http_packet(
-                    camera_external_id=external_a, lease_id=lease_a, sequence=sent_seq_a
+                    camera_external_id=external_a,
+                    lease_id=lease_a,
+                    sequence=after_sequence + 1,
                 ),
                 request=request,
             )
         return httpx.Response(204, request=request)
 
+    # Use 0.40s so transient 503s still cross both inner backoff and an outer StreamWorker
+    # keep_connected=True window while avoiding JPEG threadpool and 0.15s poll starvation.
     push_a = BrowserPushFrameSource(
         stream_id="s-503-a",
         camera_external_id=external_a,
         session_id=lease_a,
-        read_timeout_seconds=0.08,
+        read_timeout_seconds=0.40,
     )
     async with BackendClient(
         "https://backend.test",

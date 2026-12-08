@@ -554,7 +554,7 @@ class HeadlessCameraProcessingWorker:
                 if prefetched is not None:
                     frame_for_anchor = prefetched.frame
                     frame_captured_monotonic = prefetched.captured_monotonic
-                    frame_captured_clock = self._tracked_clock_now()
+                    frame_captured_clock = prefetched.frame.captured_at
                     await self._process_frame(
                         prefetched.frame,
                         prefetched_detection=(prefetched.configuration, prefetched.batch),
@@ -569,7 +569,10 @@ class HeadlessCameraProcessingWorker:
                         return frames_processed, events_enqueued
                     frame_for_anchor = frame
                     frame_captured_monotonic = loop.time()
-                    frame_captured_clock = self._tracked_clock_now()
+                    # Continuity is measured between source captures. A browser frame can
+                    # already be old on arrival over WAN; do not grant it a fresh local
+                    # bridge interval while its predecessor waits for Backend admission.
+                    frame_captured_clock = frame.captured_at
                     await self._process_frame(frame)
 
                 frame_sequence = getattr(frame_for_anchor, "sequence_number", None)

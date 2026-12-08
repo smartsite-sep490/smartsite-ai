@@ -26,6 +26,10 @@ from smartsite_ai.evidence.models import FrameBatchBindingError
 from smartsite_ai.evidence.protocol import EvidencePublisherProtocol
 from smartsite_ai.inference.models import DetectionBatch
 from smartsite_ai.inference.protocol import DetectorProtocol
+from smartsite_ai.ingestion.browser_uplink import (
+    BROWSER_PUSH_MAX_FUTURE_SKEW_SECONDS,
+    BROWSER_PUSH_MAX_PAST_AGE_SECONDS,
+)
 from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.ingestion.queue import QueueClosedError
 from smartsite_ai.ingestion.status import StreamState
@@ -105,6 +109,7 @@ class _DetectedFrame:
     frame: FrameEnvelope
     configuration: CameraRegionConfiguration | CameraBundle
     batch: DetectionBatch
+    enqueued_monotonic: float
     captured_monotonic: float
     detect_seconds: float
 
@@ -397,6 +402,52 @@ class HeadlessCameraProcessingWorker:
         if previous is None or sequence_number > previous:
             self._latest_durable_seq_by_session[session_id] = sequence_number
 
+    def _is_browser_uplink_stream(self) -> bool:
+        return getattr(self._stream, "is_browser_uplink", False) is True
+
+    async def _get_stream_frame_with_enqueued_monotonic(self) -> tuple[FrameEnvelope, float]:
+        getter = getattr(self._stream, "get_frame_with_enqueued_monotonic", None)
+        if callable(getter):
+            frame, enqueued_monotonic = await getter()
+            if type(enqueued_monotonic) not in (int, float):
+                raise TypeError("stream enqueued_monotonic must be numeric")
+            return frame, float(enqueued_monotonic)
+        frame = await self._stream.get_frame()
+        return frame, asyncio.get_running_loop().time()
+
+    def _is_prefetched_frame_fresh(
+        self,
+        prefetched: _DetectedFrame,
+        *,
+        now_monotonic: float,
+        now_wall: datetime,
+    ) -> bool:
+        if (
+            self._current_session_id is not None
+            and prefetched.frame.session_id != self._current_session_id
+        ):
+            return False
+        wall_age = (now_wall - prefetched.frame.captured_at).total_seconds()
+        if not isfinite(wall_age):
+            return False
+        if self._is_browser_uplink_stream():
+            if not (
+                isfinite(prefetched.enqueued_monotonic)
+                and isfinite(prefetched.captured_monotonic)
+                and isfinite(now_monotonic)
+                and prefetched.enqueued_monotonic <= prefetched.captured_monotonic <= now_monotonic
+            ):
+                return False
+            local_age = now_monotonic - prefetched.enqueued_monotonic
+            return (
+                0.0 <= local_age <= self._tracked_detect_ahead_max_age_seconds
+                and -BROWSER_PUSH_MAX_FUTURE_SKEW_SECONDS
+                <= wall_age
+                < BROWSER_PUSH_MAX_PAST_AGE_SECONDS
+            )
+        prefetch_age = max(now_monotonic - prefetched.captured_monotonic, wall_age)
+        return isfinite(prefetch_age) and prefetch_age <= self._tracked_detect_ahead_max_age_seconds
+
     async def _detect_ahead_one(
         self,
         *,
@@ -415,7 +466,7 @@ class HeadlessCameraProcessingWorker:
         if self._configuration_guard is not None:
             self._configuration_guard()
         try:
-            frame = await self._stream.get_frame()
+            frame, enqueued_monotonic = await self._get_stream_frame_with_enqueued_monotonic()
         except QueueClosedError:
             return None
         captured_monotonic = asyncio.get_running_loop().time()
@@ -436,6 +487,7 @@ class HeadlessCameraProcessingWorker:
             frame=frame,
             configuration=configuration,
             batch=batch,
+            enqueued_monotonic=enqueued_monotonic,
             captured_monotonic=captured_monotonic,
             detect_seconds=detect_seconds,
         )
@@ -488,14 +540,14 @@ class HeadlessCameraProcessingWorker:
                         return frames_processed, events_enqueued
                     now_monotonic = loop.time()
                     now_wall = self._tracked_clock_now()
-                    prefetch_age = max(
-                        now_monotonic - prefetched.captured_monotonic,
-                        (now_wall - prefetched.frame.captured_at).total_seconds(),
-                    )
-                    if prefetch_age > self._tracked_detect_ahead_max_age_seconds:
-                        # Total prefetch age (queue + detect + confirm/scheduling) exceeded the
-                        # advertised freshness budget; discard before tracker/preview/outbox
-                        # mutation and fall back to a fresh serialized frame.
+                    if not self._is_prefetched_frame_fresh(
+                        prefetched,
+                        now_monotonic=now_monotonic,
+                        now_wall=now_wall,
+                    ):
+                        # Total prefetch age (local queue + detect + confirm/scheduling) or
+                        # capture freshness exceeded the advertised budget; discard before
+                        # tracker/preview/outbox mutation and fall back to a fresh serialized frame.
                         prefetched = None
 
                 if prefetched is not None:

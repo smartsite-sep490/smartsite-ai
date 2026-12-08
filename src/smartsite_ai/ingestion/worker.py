@@ -496,9 +496,18 @@ class StreamWorker:
         if cancellation_seen:
             raise asyncio.CancelledError
 
+    @property
+    def is_browser_uplink(self) -> bool:
+        """Return True when this stream is bound to a browser-uplink session."""
+        return self._browser_uplink_session_id is not None
+
     async def get_frame(self) -> FrameEnvelope:
         """Asynchronously retrieve the next frame envelope from the bounded queue."""
         return await self.queue.get()
+
+    async def get_frame_with_enqueued_monotonic(self) -> tuple[FrameEnvelope, float]:
+        """Retrieve the next frame envelope together with its local enqueue timestamp."""
+        return await self.queue.get_with_enqueued_monotonic()
 
     def latest_ingested_sequence(self, session_id: UUID) -> int | None:
         """Latest validated source sequence ingested for one stream session."""

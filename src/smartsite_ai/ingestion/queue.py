@@ -1,9 +1,18 @@
 """Bounded latest-frame queue enforcing drop-stale backpressure and graceful closure."""
 
 import asyncio
+import time
+from collections.abc import Callable
 
 from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.ingestion.source import IngestionError
+
+
+def _default_monotonic_clock() -> float:
+    try:
+        return asyncio.get_running_loop().time()
+    except RuntimeError:
+        return time.monotonic()
 
 
 class QueueClosedError(IngestionError):
@@ -21,11 +30,17 @@ class BoundedFrameQueue:
     When closed, pending and future getters are unblocked and raise QueueClosedError.
     """
 
-    def __init__(self, maxsize: int = 5) -> None:
+    def __init__(
+        self,
+        maxsize: int = 5,
+        *,
+        monotonic_clock: Callable[[], float] | None = None,
+    ) -> None:
         if maxsize < 1:
             raise ValueError(f"maxsize must be at least 1, got {maxsize}")
         self._maxsize = maxsize
-        self._queue: asyncio.Queue[FrameEnvelope] = asyncio.Queue(maxsize=maxsize)
+        self._monotonic_clock = monotonic_clock or _default_monotonic_clock
+        self._queue: asyncio.Queue[tuple[FrameEnvelope, float]] = asyncio.Queue(maxsize=maxsize)
         self._enqueued_count = 0
         self._dequeued_count = 0
         self._dropped_count = 0
@@ -69,29 +84,26 @@ class BoundedFrameQueue:
         if self._closed:
             raise QueueClosedError("Cannot put into a closed queue")
 
+        enqueued_monotonic = self._monotonic_clock()
         dropped: FrameEnvelope | None = None
         if self._queue.full():
             try:
-                dropped = self._queue.get_nowait()
+                dropped, _ = self._queue.get_nowait()
                 self._dropped_count += 1
             except asyncio.QueueEmpty:
                 dropped = None
 
-        self._queue.put_nowait(frame)
+        self._queue.put_nowait((frame, enqueued_monotonic))
         self._enqueued_count += 1
         return dropped
 
-    async def get(self) -> FrameEnvelope:
-        """Asynchronously retrieve the next available frame envelope.
-
-        Raises:
-            QueueClosedError: If queue is closed or closed while waiting.
-        """
+    async def _get_entry(self) -> tuple[FrameEnvelope, float]:
+        """Asynchronously retrieve the next available (frame, enqueued_monotonic) entry."""
         # First drain any already available items
         if not self._queue.empty():
-            frame = self._queue.get_nowait()
+            entry = self._queue.get_nowait()
             self._dequeued_count += 1
-            return frame
+            return entry
 
         if self._closed:
             raise QueueClosedError("Queue is closed")
@@ -105,9 +117,9 @@ class BoundedFrameQueue:
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if queue_task in done:
-                frame = queue_task.result()
+                entry = queue_task.result()
                 self._dequeued_count += 1
-                return frame
+                return entry
 
             raise QueueClosedError("Queue is closed")
         finally:
@@ -116,6 +128,23 @@ class BoundedFrameQueue:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(queue_task, close_task, return_exceptions=True)
+
+    async def get(self) -> FrameEnvelope:
+        """Asynchronously retrieve the next available frame envelope.
+
+        Raises:
+            QueueClosedError: If queue is closed or closed while waiting.
+        """
+        frame, _ = await self._get_entry()
+        return frame
+
+    async def get_with_enqueued_monotonic(self) -> tuple[FrameEnvelope, float]:
+        """Asynchronously retrieve the next frame envelope and its local enqueue timestamp.
+
+        Raises:
+            QueueClosedError: If queue is closed or closed while waiting.
+        """
+        return await self._get_entry()
 
     def get_nowait(self) -> FrameEnvelope:
         """Retrieve the next frame envelope synchronously without waiting.
@@ -128,7 +157,7 @@ class BoundedFrameQueue:
             if self._closed:
                 raise QueueClosedError("Queue is closed")
             raise asyncio.QueueEmpty
-        frame = self._queue.get_nowait()
+        frame, _ = self._queue.get_nowait()
         self._dequeued_count += 1
         return frame
 

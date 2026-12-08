@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import UUID
 
 import httpx
 import pytest
@@ -20,9 +21,11 @@ from smartsite_ai.core.region_configuration_store import RegionConfigurationStor
 from smartsite_ai.domain.policy_configuration_bundle import CameraPolicyConfigurationBundle
 from smartsite_ai.domain.tracked_observations import TrackedScopeTransitionRequired
 from smartsite_ai.evidence.local_publisher import LocalEvidencePublisher
+from smartsite_ai.ingestion.config import StreamConfig
 from smartsite_ai.ingestion.envelope import FrameEnvelope
-from smartsite_ai.ingestion.queue import QueueClosedError
+from smartsite_ai.ingestion.queue import BoundedFrameQueue, QueueClosedError
 from smartsite_ai.ingestion.status import StreamState
+from smartsite_ai.ingestion.worker import StreamWorker
 from smartsite_ai.integrations.backend_client import BackendClient
 from smartsite_ai.integrations.outbox import (
     OutboxDeliveryBlocked,
@@ -2797,3 +2800,1249 @@ async def test_outbox_tracked_cycle_handoff_respects_429_backoff_and_503_or_stor
     assert await fix_stored.outbox.has_pending_tracked_frame(
         fix_stored.credential, stored_only=True
     )
+
+
+class _ScriptedLiveFrameSource:
+    """Deterministic async FrameSource for real StreamWorker WAN detect-ahead tests."""
+
+    def __init__(
+        self,
+        *,
+        stream_id: str,
+        camera_external_id: str,
+        reader,
+    ) -> None:
+        self._stream_id = stream_id
+        self._camera_external_id = camera_external_id
+        self._reader = reader
+        self._connected = False
+        self._closed = asyncio.Event()
+
+    @property
+    def source_id(self) -> str:
+        return self._stream_id
+
+    @property
+    def camera_external_id(self) -> str:
+        return self._camera_external_id
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected
+
+    async def connect(self) -> None:
+        self._connected = True
+
+    async def read_frame(self) -> FrameEnvelope | None:
+        return await self._reader(self._closed)
+
+    async def close(self) -> None:
+        self._connected = False
+        self._closed.set()
+
+
+@pytest.mark.anyio
+async def test_browser_uplink_wan_transit_450ms_with_fresh_local_work_keeps_prefetched_frame(
+    tmp_path: Path,
+):
+    """A browser-uplink WAN frame arriving with 450ms transit age but fresh local
+    queue+detect+confirm work (<= 250ms) must NOT be discarded by detect-ahead."""
+    fix = await _make_fixture(tmp_path)
+    parts_by_frame: dict[str, list[dict]] = {}
+    delivered_sequences: list[str] = []
+    detected_sequences: list[int] = []
+    preview_frames: list[tuple[int, datetime]] = []
+    deliver_1_started = asyncio.Event()
+    deliver_1_returned = asyncio.Event()
+    detect_2_finished = asyncio.Event()
+    stop_tasks: list[asyncio.Task[None]] = []
+    stream_ref: list[StreamWorker] = []
+
+    class FastDetector:
+        async def detect(self, source: FrameEnvelope):
+            detected_sequences.append(source.sequence_number)
+            batch = fix.template.model_copy(
+                update={
+                    "camera_external_id": source.camera_external_id,
+                    "sequence_number": source.sequence_number,
+                    "captured_at": source.captured_at,
+                    "detections": (fix.template.detections[0],),
+                }
+            )
+            if source.sequence_number == 2:
+                detect_2_finished.set()
+            return batch
+
+    class WanConfirmTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            original = json.loads(request.content)["event"]
+            seq = original["framePartition"]["sequenceNumber"]
+            delivered_sequences.append(seq)
+            if seq == "1":
+                deliver_1_started.set()
+                await asyncio.wait_for(detect_2_finished.wait(), timeout=2.0)
+            response = _combined_response(request, fix.context, fix.scope, parts_by_frame)
+            if seq == "1":
+                deliver_1_returned.set()
+            elif seq == "3" and stream_ref:
+                stop_tasks.append(asyncio.create_task(stream_ref[0].stop()))
+            return response
+
+    produced_frames: dict[int, FrameEnvelope] = {}
+    next_seq = 0
+
+    async def read_next(closed: asyncio.Event) -> FrameEnvelope | None:
+        nonlocal next_seq
+        next_seq += 1
+        if next_seq == 1:
+            frame = fix.make_frame(1, captured_at=fix.clock() - timedelta(milliseconds=450))
+            produced_frames[1] = frame
+            return frame
+        if next_seq == 2:
+            await asyncio.wait_for(deliver_1_started.wait(), timeout=2.0)
+            frame = fix.make_frame(2, captured_at=fix.clock() - timedelta(milliseconds=450))
+            produced_frames[2] = frame
+            return frame
+        if next_seq == 3:
+            await asyncio.wait_for(deliver_1_returned.wait(), timeout=2.0)
+            frame = fix.make_frame(3, captured_at=fix.clock() - timedelta(milliseconds=450))
+            produced_frames[3] = frame
+            return frame
+        await closed.wait()
+        return None
+
+    source = _ScriptedLiveFrameSource(
+        stream_id=fix.template.stream_id,
+        camera_external_id=fix.bundle.camera_external_id,
+        reader=read_next,
+    )
+    stream = StreamWorker(
+        config=StreamConfig(
+            stream_id=fix.template.stream_id,
+            camera_external_id=fix.bundle.camera_external_id,
+            source_url="browser://wan-camera-1",
+            is_live=True,
+            max_queue_size=1,
+        ),
+        source=source,
+        browser_uplink_session_id=fix.template.session_id,
+    )
+    stream_ref.append(stream)
+
+    async with BackendClient(
+        "https://backend.example",
+        "synthetic-service",
+        transport=WanConfirmTransport(),
+    ) as client:
+        dispatcher = OutboxDispatcher(
+            fix.outbox,
+            client,
+            generation_credential=fix.credential,
+            tracked_batch_limit=2,
+            request_tracked_frame_progress=True,
+            combined_tracked_delivery=True,
+        )
+        worker = HeadlessCameraProcessingWorker(
+            stream=stream,
+            detector=FastDetector(),
+            pipeline=pipeline(),
+            ppe_region_id=fix.bundle.regions[0].region_id,
+            configurations=fix.store,
+            outbox=fix.outbox,
+            dispatcher=dispatcher,
+            delivery_interval_seconds=0.01,
+            evidence_publisher=fix.publisher,
+            delivery_context_provider=fix.issue_context,
+            tracked_capture=TrackedCapturePolicy(
+                fix.credential,
+                SITE,
+                "b" * 64,
+                5,
+                2,
+                2,
+                100_000,
+                continuity_policy=FrameContinuityPolicy(
+                    max_source_sequence_gap=64, max_capture_gap=timedelta(seconds=2)
+                ),
+            ),
+            confirm_tracked_before_capture=True,
+            tracked_detect_ahead=True,
+            tracked_detect_ahead_max_age_seconds=0.25,
+            analysis_observer=lambda af: preview_frames.append(
+                (af.frame.sequence_number, af.frame.captured_at)
+            ),
+        )
+        result = await asyncio.wait_for(worker.run(), timeout=5.0)
+        if stop_tasks:
+            await asyncio.gather(*stop_tasks)
+
+    assert detected_sequences == [1, 2, 3]
+    assert delivered_sequences == ["1", "2", "3"]
+    assert preview_frames == [(seq, produced_frames[seq].captured_at) for seq in (1, 2, 3)]
+    assert result.frames_processed == 3
+
+
+@pytest.mark.anyio
+async def test_browser_uplink_wan_combined_local_queue_plus_detect_exceeding_max_age_discards(
+    tmp_path: Path,
+):
+    """WAN browser-uplink streams share ONE 250ms total local budget across queue wait +
+    detect + confirm (now_monotonic - enqueued_monotonic <= max_age), NOT two separate
+    250ms windows."""
+    fix = await _make_fixture(tmp_path)
+    parts_by_frame: dict[str, list[dict]] = {}
+    delivered_sequences: list[str] = []
+    detected_sequences: list[int] = []
+    preview_sequences: list[int] = []
+    deliver_1_started = asyncio.Event()
+    deliver_1_returned = asyncio.Event()
+    detect_2_finished = asyncio.Event()
+    stop_tasks: list[asyncio.Task[None]] = []
+    stream_ref: list[StreamWorker] = []
+
+    class SlowSeq2Detector:
+        async def detect(self, source: FrameEnvelope):
+            detected_sequences.append(source.sequence_number)
+            if source.sequence_number == 2:
+                # 130ms detect (< 250ms) combined with 160ms queue wait (< 250ms) = 290ms > 250ms.
+                await asyncio.sleep(0.13)
+            batch = fix.template.model_copy(
+                update={
+                    "camera_external_id": source.camera_external_id,
+                    "sequence_number": source.sequence_number,
+                    "captured_at": source.captured_at,
+                    "detections": (fix.template.detections[0],),
+                }
+            )
+            if source.sequence_number == 2:
+                detect_2_finished.set()
+            return batch
+
+    class FastConfirmTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            original = json.loads(request.content)["event"]
+            seq = original["framePartition"]["sequenceNumber"]
+            delivered_sequences.append(seq)
+            if seq == "1":
+                deliver_1_started.set()
+                await asyncio.wait_for(detect_2_finished.wait(), timeout=2.0)
+            response = _combined_response(request, fix.context, fix.scope, parts_by_frame)
+            if seq == "1":
+                deliver_1_returned.set()
+            elif seq == "3" and stream_ref:
+                stop_tasks.append(asyncio.create_task(stream_ref[0].stop()))
+            return response
+
+    next_seq = 0
+
+    async def read_next(closed: asyncio.Event) -> FrameEnvelope | None:
+        nonlocal next_seq
+        next_seq += 1
+        if next_seq == 1:
+            return fix.make_frame(1, captured_at=fix.clock() - timedelta(milliseconds=450))
+        if next_seq == 2:
+            await asyncio.wait_for(deliver_1_started.wait(), timeout=2.0)
+            return fix.make_frame(2, captured_at=fix.clock() - timedelta(milliseconds=450))
+        if next_seq == 3:
+            await asyncio.wait_for(deliver_1_returned.wait(), timeout=2.0)
+            return fix.make_frame(3, captured_at=fix.clock() - timedelta(milliseconds=450))
+        await closed.wait()
+        return None
+
+    put_count = 0
+
+    def queue_clock() -> float:
+        nonlocal put_count
+        put_count += 1
+        now = asyncio.get_running_loop().time()
+        # Simulate seq 2 already waiting 160ms in the local queue before dequeue.
+        return now - 0.16 if put_count == 2 else now
+
+    source = _ScriptedLiveFrameSource(
+        stream_id=fix.template.stream_id,
+        camera_external_id=fix.bundle.camera_external_id,
+        reader=read_next,
+    )
+    stream = StreamWorker(
+        config=StreamConfig(
+            stream_id=fix.template.stream_id,
+            camera_external_id=fix.bundle.camera_external_id,
+            source_url="browser://wan-camera-1",
+            is_live=True,
+            max_queue_size=1,
+        ),
+        source=source,
+        browser_uplink_session_id=fix.template.session_id,
+    )
+    stream.queue = BoundedFrameQueue(maxsize=1, monotonic_clock=queue_clock)
+    stream_ref.append(stream)
+
+    async with BackendClient(
+        "https://backend.example",
+        "synthetic-service",
+        transport=FastConfirmTransport(),
+    ) as client:
+        dispatcher = OutboxDispatcher(
+            fix.outbox,
+            client,
+            generation_credential=fix.credential,
+            tracked_batch_limit=2,
+            request_tracked_frame_progress=True,
+            combined_tracked_delivery=True,
+        )
+        worker = HeadlessCameraProcessingWorker(
+            stream=stream,
+            detector=SlowSeq2Detector(),
+            pipeline=pipeline(),
+            ppe_region_id=fix.bundle.regions[0].region_id,
+            configurations=fix.store,
+            outbox=fix.outbox,
+            dispatcher=dispatcher,
+            delivery_interval_seconds=0.01,
+            evidence_publisher=fix.publisher,
+            delivery_context_provider=fix.issue_context,
+            tracked_capture=TrackedCapturePolicy(
+                fix.credential,
+                SITE,
+                "b" * 64,
+                5,
+                2,
+                2,
+                100_000,
+                continuity_policy=FrameContinuityPolicy(
+                    max_source_sequence_gap=64, max_capture_gap=timedelta(seconds=2)
+                ),
+            ),
+            confirm_tracked_before_capture=True,
+            tracked_detect_ahead=True,
+            tracked_detect_ahead_max_age_seconds=0.25,
+            analysis_observer=lambda af: preview_sequences.append(af.frame.sequence_number),
+        )
+        result = await asyncio.wait_for(worker.run(), timeout=5.0)
+        if stop_tasks:
+            await asyncio.gather(*stop_tasks)
+
+    assert detected_sequences == [1, 2, 3]
+    assert delivered_sequences == ["1", "3"]
+    assert preview_sequences == [1, 3]
+    assert result.frames_processed == 2
+
+
+@pytest.mark.anyio
+async def test_browser_uplink_wan_confirm_spike_past_local_max_age_discards_before_mutation(
+    tmp_path: Path,
+):
+    """A post-detect confirm spike pushing total local age past 250ms discards the
+    prefetched WAN frame before tracker, preview, or outbox mutation."""
+    fix = await _make_fixture(tmp_path)
+    parts_by_frame: dict[str, list[dict]] = {}
+    delivered_sequences: list[str] = []
+    detected_sequences: list[int] = []
+    preview_sequences: list[int] = []
+    deliver_1_started = asyncio.Event()
+    deliver_1_returned = asyncio.Event()
+    detect_2_finished = asyncio.Event()
+    stop_tasks: list[asyncio.Task[None]] = []
+    stream_ref: list[StreamWorker] = []
+
+    class FastDetector:
+        async def detect(self, source: FrameEnvelope):
+            detected_sequences.append(source.sequence_number)
+            batch = fix.template.model_copy(
+                update={
+                    "camera_external_id": source.camera_external_id,
+                    "sequence_number": source.sequence_number,
+                    "captured_at": source.captured_at,
+                    "detections": (fix.template.detections[0],),
+                }
+            )
+            if source.sequence_number == 2:
+                detect_2_finished.set()
+            return batch
+
+    class ConfirmSpikeTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            original = json.loads(request.content)["event"]
+            seq = original["framePartition"]["sequenceNumber"]
+            delivered_sequences.append(seq)
+            if seq == "1":
+                deliver_1_started.set()
+                await asyncio.wait_for(detect_2_finished.wait(), timeout=2.0)
+                await asyncio.sleep(0.29)
+            response = _combined_response(request, fix.context, fix.scope, parts_by_frame)
+            if seq == "1":
+                deliver_1_returned.set()
+            elif seq == "3" and stream_ref:
+                stop_tasks.append(asyncio.create_task(stream_ref[0].stop()))
+            return response
+
+    next_seq = 0
+
+    async def read_next(closed: asyncio.Event) -> FrameEnvelope | None:
+        nonlocal next_seq
+        next_seq += 1
+        if next_seq == 1:
+            return fix.make_frame(1, captured_at=fix.clock() - timedelta(milliseconds=450))
+        if next_seq == 2:
+            await asyncio.wait_for(deliver_1_started.wait(), timeout=2.0)
+            return fix.make_frame(2, captured_at=fix.clock() - timedelta(milliseconds=450))
+        if next_seq == 3:
+            await asyncio.wait_for(deliver_1_returned.wait(), timeout=2.0)
+            return fix.make_frame(3, captured_at=fix.clock() - timedelta(milliseconds=450))
+        await closed.wait()
+        return None
+
+    source = _ScriptedLiveFrameSource(
+        stream_id=fix.template.stream_id,
+        camera_external_id=fix.bundle.camera_external_id,
+        reader=read_next,
+    )
+    stream = StreamWorker(
+        config=StreamConfig(
+            stream_id=fix.template.stream_id,
+            camera_external_id=fix.bundle.camera_external_id,
+            source_url="browser://wan-camera-1",
+            is_live=True,
+            max_queue_size=1,
+        ),
+        source=source,
+        browser_uplink_session_id=fix.template.session_id,
+    )
+    stream_ref.append(stream)
+
+    async with BackendClient(
+        "https://backend.example",
+        "synthetic-service",
+        transport=ConfirmSpikeTransport(),
+    ) as client:
+        dispatcher = OutboxDispatcher(
+            fix.outbox,
+            client,
+            generation_credential=fix.credential,
+            tracked_batch_limit=2,
+            request_tracked_frame_progress=True,
+            combined_tracked_delivery=True,
+        )
+        worker = HeadlessCameraProcessingWorker(
+            stream=stream,
+            detector=FastDetector(),
+            pipeline=pipeline(),
+            ppe_region_id=fix.bundle.regions[0].region_id,
+            configurations=fix.store,
+            outbox=fix.outbox,
+            dispatcher=dispatcher,
+            delivery_interval_seconds=0.01,
+            evidence_publisher=fix.publisher,
+            delivery_context_provider=fix.issue_context,
+            tracked_capture=TrackedCapturePolicy(
+                fix.credential,
+                SITE,
+                "b" * 64,
+                5,
+                2,
+                2,
+                100_000,
+                continuity_policy=FrameContinuityPolicy(
+                    max_source_sequence_gap=64, max_capture_gap=timedelta(seconds=2)
+                ),
+            ),
+            confirm_tracked_before_capture=True,
+            tracked_detect_ahead=True,
+            tracked_detect_ahead_max_age_seconds=0.25,
+            analysis_observer=lambda af: preview_sequences.append(af.frame.sequence_number),
+        )
+        result = await asyncio.wait_for(worker.run(), timeout=5.0)
+        if stop_tasks:
+            await asyncio.gather(*stop_tasks)
+
+    assert detected_sequences == [1, 2, 3]
+    assert delivered_sequences == ["1", "3"]
+    assert preview_sequences == [1, 3]
+    assert result.frames_processed == 2
+
+
+@pytest.mark.anyio
+async def test_browser_uplink_wan_wall_age_two_seconds_and_future_skew_discard(tmp_path: Path):
+    """Browser-uplink detect-ahead preserves the shared browser-push wall freshness
+    bounds: wall_age >= 2.0s and future skew < -1.0s are always discarded."""
+
+    async def run_seq2_offset(*, subdir: str, seq2_offset: timedelta):
+        fix = await _make_fixture(tmp_path / subdir)
+        parts_by_frame: dict[str, list[dict]] = {}
+        delivered_sequences: list[str] = []
+        detected_sequences: list[int] = []
+        preview_sequences: list[int] = []
+        deliver_1_started = asyncio.Event()
+        deliver_1_returned = asyncio.Event()
+        detect_2_finished = asyncio.Event()
+        stop_tasks: list[asyncio.Task[None]] = []
+        stream_ref: list[StreamWorker] = []
+
+        class FastDetector:
+            async def detect(self, source: FrameEnvelope):
+                detected_sequences.append(source.sequence_number)
+                batch = fix.template.model_copy(
+                    update={
+                        "camera_external_id": source.camera_external_id,
+                        "sequence_number": source.sequence_number,
+                        "captured_at": source.captured_at,
+                        "detections": (fix.template.detections[0],),
+                    }
+                )
+                if source.sequence_number == 2:
+                    detect_2_finished.set()
+                return batch
+
+        class Transport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                original = json.loads(request.content)["event"]
+                seq = original["framePartition"]["sequenceNumber"]
+                delivered_sequences.append(seq)
+                if seq == "1":
+                    deliver_1_started.set()
+                    await asyncio.wait_for(detect_2_finished.wait(), timeout=2.0)
+                response = _combined_response(request, fix.context, fix.scope, parts_by_frame)
+                if seq == "1":
+                    deliver_1_returned.set()
+                elif seq == "3" and stream_ref:
+                    stop_tasks.append(asyncio.create_task(stream_ref[0].stop()))
+                return response
+
+        next_seq = 0
+
+        async def read_next(closed: asyncio.Event) -> FrameEnvelope | None:
+            nonlocal next_seq
+            next_seq += 1
+            if next_seq == 1:
+                return fix.make_frame(1, captured_at=fix.clock() - timedelta(milliseconds=450))
+            if next_seq == 2:
+                await asyncio.wait_for(deliver_1_started.wait(), timeout=2.0)
+                return fix.make_frame(2, captured_at=fix.clock() + seq2_offset)
+            if next_seq == 3:
+                await asyncio.wait_for(deliver_1_returned.wait(), timeout=2.0)
+                return fix.make_frame(3, captured_at=fix.clock() - timedelta(milliseconds=450))
+            await closed.wait()
+            return None
+
+        source = _ScriptedLiveFrameSource(
+            stream_id=fix.template.stream_id,
+            camera_external_id=fix.bundle.camera_external_id,
+            reader=read_next,
+        )
+        stream = StreamWorker(
+            config=StreamConfig(
+                stream_id=fix.template.stream_id,
+                camera_external_id=fix.bundle.camera_external_id,
+                source_url="browser://wan-camera-1",
+                is_live=True,
+                max_queue_size=1,
+            ),
+            source=source,
+            browser_uplink_session_id=fix.template.session_id,
+        )
+        stream_ref.append(stream)
+
+        async with BackendClient(
+            "https://backend.example",
+            "synthetic-service",
+            transport=Transport(),
+        ) as client:
+            dispatcher = OutboxDispatcher(
+                fix.outbox,
+                client,
+                generation_credential=fix.credential,
+                tracked_batch_limit=2,
+                request_tracked_frame_progress=True,
+                combined_tracked_delivery=True,
+            )
+            worker = HeadlessCameraProcessingWorker(
+                stream=stream,
+                detector=FastDetector(),
+                pipeline=pipeline(),
+                ppe_region_id=fix.bundle.regions[0].region_id,
+                configurations=fix.store,
+                outbox=fix.outbox,
+                dispatcher=dispatcher,
+                delivery_interval_seconds=0.01,
+                evidence_publisher=fix.publisher,
+                delivery_context_provider=fix.issue_context,
+                tracked_capture=TrackedCapturePolicy(
+                    fix.credential,
+                    SITE,
+                    "b" * 64,
+                    5,
+                    2,
+                    2,
+                    100_000,
+                    continuity_policy=FrameContinuityPolicy(
+                        max_source_sequence_gap=64, max_capture_gap=timedelta(seconds=2)
+                    ),
+                ),
+                confirm_tracked_before_capture=True,
+                tracked_detect_ahead=True,
+                tracked_detect_ahead_max_age_seconds=0.25,
+                analysis_observer=lambda af: preview_sequences.append(af.frame.sequence_number),
+            )
+            result = await asyncio.wait_for(worker.run(), timeout=5.0)
+            if stop_tasks:
+                await asyncio.gather(*stop_tasks)
+
+        return fix, worker, detected_sequences, delivered_sequences, preview_sequences, result
+
+    # Sub-case A: past wall age >= 2.0s discarded even with fast local work.
+    fix_a, worker_a, det_a, del_a, prev_a, res_a = await run_seq2_offset(
+        subdir="past-2s",
+        seq2_offset=-timedelta(seconds=2, milliseconds=10),
+    )
+    assert det_a == [1, 2, 3]
+    assert del_a == ["1", "3"]
+    assert prev_a == [1, 3]
+    assert res_a.frames_processed == 2
+
+    # Sub-case B: future skew < -1.0s discarded even with fast local work.
+    _fix_b, _worker_b, det_b, del_b, prev_b, res_b = await run_seq2_offset(
+        subdir="future-skew",
+        seq2_offset=timedelta(seconds=1, milliseconds=200),
+    )
+    assert det_b == [1, 2, 3]
+    assert del_b == ["1", "3"]
+    assert prev_b == [1, 3]
+    assert res_b.frames_processed == 2
+
+    # Exact boundary verification on the shared browser-push freshness predicate.
+    now_wall = datetime(2026, 12, 8, 12, 0, 0, tzinfo=UTC)
+    frame_ok = fix_a.make_frame(9, captured_at=now_wall - timedelta(seconds=1.99))
+    frame_exact_2s = fix_a.make_frame(10, captured_at=now_wall - timedelta(seconds=2.0))
+    frame_exact_future = fix_a.make_frame(11, captured_at=now_wall + timedelta(seconds=1.0))
+    frame_over_future = fix_a.make_frame(12, captured_at=now_wall + timedelta(seconds=1.01))
+
+    def mk_prefetched(
+        frame: FrameEnvelope, *, enqueued: float = 10.0, captured: float = 10.05
+    ) -> processing_worker_module._DetectedFrame:
+        return processing_worker_module._DetectedFrame(
+            frame=frame,
+            configuration=fix_a.bundle,
+            batch=fix_a.template,
+            enqueued_monotonic=enqueued,
+            captured_monotonic=captured,
+            detect_seconds=0.02,
+        )
+
+    assert worker_a._is_prefetched_frame_fresh(
+        mk_prefetched(frame_ok), now_monotonic=10.25, now_wall=now_wall
+    )
+    assert not worker_a._is_prefetched_frame_fresh(
+        mk_prefetched(frame_ok), now_monotonic=10.251, now_wall=now_wall
+    )
+    assert not worker_a._is_prefetched_frame_fresh(
+        mk_prefetched(frame_exact_2s), now_monotonic=10.10, now_wall=now_wall
+    )
+    assert worker_a._is_prefetched_frame_fresh(
+        mk_prefetched(frame_exact_future), now_monotonic=10.10, now_wall=now_wall
+    )
+    assert not worker_a._is_prefetched_frame_fresh(
+        mk_prefetched(frame_over_future), now_monotonic=10.10, now_wall=now_wall
+    )
+    assert not worker_a._is_prefetched_frame_fresh(
+        mk_prefetched(frame_ok, enqueued=10.2, captured=10.1),
+        now_monotonic=10.25,
+        now_wall=now_wall,
+    )
+    assert not worker_a._is_prefetched_frame_fresh(
+        mk_prefetched(frame_ok, enqueued=float("nan"), captured=10.1),
+        now_monotonic=10.2,
+        now_wall=now_wall,
+    )
+
+
+@pytest.mark.anyio
+async def test_non_browser_stream_worker_450ms_wall_age_still_discards_prefetched_frame(
+    tmp_path: Path,
+):
+    """Non-browser StreamWorker preserves exact existing wall+monotonic max_age semantics:
+    a 450ms wall-aged prefetched frame is still discarded."""
+    fix = await _make_fixture(tmp_path)
+    parts_by_frame: dict[str, list[dict]] = {}
+    delivered_sequences: list[str] = []
+    detected_sequences: list[int] = []
+    preview_sequences: list[int] = []
+    deliver_0_started = asyncio.Event()
+    deliver_0_returned = asyncio.Event()
+    detect_1_finished = asyncio.Event()
+    stop_tasks: list[asyncio.Task[None]] = []
+    stream_ref: list[StreamWorker] = []
+
+    class FastDetector:
+        async def detect(self, source: FrameEnvelope):
+            detected_sequences.append(source.sequence_number)
+            batch = fix.template.model_copy(
+                update={
+                    "camera_external_id": source.camera_external_id,
+                    "sequence_number": source.sequence_number,
+                    "captured_at": source.captured_at,
+                    "detections": (fix.template.detections[0],),
+                }
+            )
+            if source.sequence_number == 1:
+                detect_1_finished.set()
+            return batch
+
+    class Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            original = json.loads(request.content)["event"]
+            seq = original["framePartition"]["sequenceNumber"]
+            delivered_sequences.append(seq)
+            if seq == "0":
+                deliver_0_started.set()
+                await asyncio.wait_for(detect_1_finished.wait(), timeout=2.0)
+            response = _combined_response(request, fix.context, fix.scope, parts_by_frame)
+            if seq == "0":
+                deliver_0_returned.set()
+            elif seq == "2" and stream_ref:
+                stop_tasks.append(asyncio.create_task(stream_ref[0].stop()))
+            return response
+
+    next_seq = -1
+
+    async def read_next(closed: asyncio.Event) -> FrameEnvelope | None:
+        nonlocal next_seq
+        next_seq += 1
+        if next_seq == 0:
+            return fix.make_frame(0)
+        if next_seq == 1:
+            await asyncio.wait_for(deliver_0_started.wait(), timeout=2.0)
+            return fix.make_frame(1, captured_at=fix.clock() - timedelta(milliseconds=450))
+        if next_seq == 2:
+            await asyncio.wait_for(deliver_0_returned.wait(), timeout=2.0)
+            return fix.make_frame(2)
+        await closed.wait()
+        return None
+
+    source = _ScriptedLiveFrameSource(
+        stream_id=fix.template.stream_id,
+        camera_external_id=fix.bundle.camera_external_id,
+        reader=read_next,
+    )
+    stream = StreamWorker(
+        config=StreamConfig(
+            stream_id=fix.template.stream_id,
+            camera_external_id=fix.bundle.camera_external_id,
+            source_url="rtsp://camera.example/live",
+            is_live=True,
+            max_queue_size=1,
+        ),
+        source=source,
+    )
+    assert stream.is_browser_uplink is False
+    stream_ref.append(stream)
+
+    async with BackendClient(
+        "https://backend.example",
+        "synthetic-service",
+        transport=Transport(),
+    ) as client:
+        dispatcher = OutboxDispatcher(
+            fix.outbox,
+            client,
+            generation_credential=fix.credential,
+            tracked_batch_limit=2,
+            request_tracked_frame_progress=True,
+            combined_tracked_delivery=True,
+        )
+        worker = HeadlessCameraProcessingWorker(
+            stream=stream,
+            detector=FastDetector(),
+            pipeline=pipeline(),
+            ppe_region_id=fix.bundle.regions[0].region_id,
+            configurations=fix.store,
+            outbox=fix.outbox,
+            dispatcher=dispatcher,
+            delivery_interval_seconds=0.01,
+            evidence_publisher=fix.publisher,
+            delivery_context_provider=fix.issue_context,
+            tracked_capture=TrackedCapturePolicy(
+                fix.credential,
+                SITE,
+                "b" * 64,
+                5,
+                2,
+                2,
+                100_000,
+                continuity_policy=FrameContinuityPolicy(
+                    max_source_sequence_gap=64, max_capture_gap=timedelta(seconds=2)
+                ),
+            ),
+            confirm_tracked_before_capture=True,
+            tracked_detect_ahead=True,
+            tracked_detect_ahead_max_age_seconds=0.25,
+            analysis_observer=lambda af: preview_sequences.append(af.frame.sequence_number),
+        )
+        result = await asyncio.wait_for(worker.run(), timeout=5.0)
+        if stop_tasks:
+            await asyncio.gather(*stop_tasks)
+
+    assert detected_sequences == [0, 1, 2]
+    assert delivered_sequences == ["0", "2"]
+    assert preview_sequences == [0, 2]
+    assert result.frames_processed == 2
+
+
+@pytest.mark.anyio
+async def test_browser_uplink_wan_config_and_session_guards_block_stale_or_foreign_prefetch(
+    tmp_path: Path,
+):
+    """WAN browser-uplink detect-ahead still enforces scope transitions and rejects
+    cross-session prefetched frames without tracker, preview, or outbox mutation."""
+    # Sub-case A: policy scope bump after seq 2 detect-ahead raises TrackedScopeTransitionRequired.
+    fix_cfg = await _make_fixture(tmp_path / "config-bump")
+    parts_cfg: dict[str, list[dict]] = {}
+    delivered_cfg: list[str] = []
+    preview_cfg: list[int] = []
+    deliver_1_started = asyncio.Event()
+    detect_2_finished = asyncio.Event()
+
+    class CfgDetector:
+        async def detect(self, source: FrameEnvelope):
+            batch = fix_cfg.template.model_copy(
+                update={
+                    "camera_external_id": source.camera_external_id,
+                    "sequence_number": source.sequence_number,
+                    "captured_at": source.captured_at,
+                    "detections": (fix_cfg.template.detections[0],),
+                }
+            )
+            if source.sequence_number == 2:
+                detect_2_finished.set()
+            return batch
+
+    class CfgBumpTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            original = json.loads(request.content)["event"]
+            seq = original["framePartition"]["sequenceNumber"]
+            delivered_cfg.append(seq)
+            if seq == "1":
+                deliver_1_started.set()
+                await asyncio.wait_for(detect_2_finished.wait(), timeout=2.0)
+                raw = fix_cfg.bundle.model_dump(mode="json", by_alias=True)
+                raw.pop("bundleSha256")
+                raw["configurationVersion"] += 1
+                newer = CameraPolicyConfigurationBundle.from_wire_bytes(bundle_packet(raw))
+                await fix_cfg.store.apply_bundle(newer)
+            return _combined_response(request, fix_cfg.context, fix_cfg.scope, parts_cfg)
+
+    cfg_seq = 0
+
+    async def read_cfg(closed: asyncio.Event) -> FrameEnvelope | None:
+        nonlocal cfg_seq
+        cfg_seq += 1
+        if cfg_seq == 1:
+            return fix_cfg.make_frame(1, captured_at=fix_cfg.clock() - timedelta(milliseconds=450))
+        if cfg_seq == 2:
+            await asyncio.wait_for(deliver_1_started.wait(), timeout=2.0)
+            return fix_cfg.make_frame(2, captured_at=fix_cfg.clock() - timedelta(milliseconds=450))
+        await closed.wait()
+        return None
+
+    cfg_stream = StreamWorker(
+        config=StreamConfig(
+            stream_id=fix_cfg.template.stream_id,
+            camera_external_id=fix_cfg.bundle.camera_external_id,
+            source_url="browser://wan-camera-1",
+            is_live=True,
+            max_queue_size=1,
+        ),
+        source=_ScriptedLiveFrameSource(
+            stream_id=fix_cfg.template.stream_id,
+            camera_external_id=fix_cfg.bundle.camera_external_id,
+            reader=read_cfg,
+        ),
+        browser_uplink_session_id=fix_cfg.template.session_id,
+    )
+
+    async with BackendClient(
+        "https://backend.example",
+        "synthetic-service",
+        transport=CfgBumpTransport(),
+    ) as client_cfg:
+        dispatcher_cfg = OutboxDispatcher(
+            fix_cfg.outbox,
+            client_cfg,
+            generation_credential=fix_cfg.credential,
+            tracked_batch_limit=2,
+            request_tracked_frame_progress=True,
+            combined_tracked_delivery=True,
+        )
+        worker_cfg = HeadlessCameraProcessingWorker(
+            stream=cfg_stream,
+            detector=CfgDetector(),
+            pipeline=pipeline(),
+            ppe_region_id=fix_cfg.bundle.regions[0].region_id,
+            configurations=fix_cfg.store,
+            outbox=fix_cfg.outbox,
+            dispatcher=dispatcher_cfg,
+            delivery_interval_seconds=0.01,
+            evidence_publisher=fix_cfg.publisher,
+            delivery_context_provider=fix_cfg.issue_context,
+            tracked_capture=TrackedCapturePolicy(
+                fix_cfg.credential,
+                SITE,
+                "b" * 64,
+                5,
+                2,
+                2,
+                100_000,
+                continuity_policy=FrameContinuityPolicy(
+                    max_source_sequence_gap=64, max_capture_gap=timedelta(seconds=2)
+                ),
+            ),
+            confirm_tracked_before_capture=True,
+            tracked_detect_ahead=True,
+            tracked_detect_ahead_max_age_seconds=0.25,
+            analysis_observer=lambda af: preview_cfg.append(af.frame.sequence_number),
+        )
+        with pytest.raises(TrackedScopeTransitionRequired):
+            await asyncio.wait_for(worker_cfg.run(), timeout=5.0)
+
+    assert delivered_cfg == ["1"]
+    assert preview_cfg == [1]
+
+    # Sub-case B: foreign session_id on a duck-typed browser stream is discarded before commit.
+    fix_sess = await _make_fixture(tmp_path / "session-mismatch")
+    parts_sess: dict[str, list[dict]] = {}
+    delivered_sess: list[str] = []
+    preview_sess: list[int] = []
+    foreign_session = UUID("99999999-9999-4999-8999-999999999999")
+    assert foreign_session != fix_sess.template.session_id
+
+    class SessionDetector:
+        async def detect(self, source: FrameEnvelope):
+            return fix_sess.template.model_copy(
+                update={
+                    "camera_external_id": source.camera_external_id,
+                    "session_id": source.session_id,
+                    "sequence_number": source.sequence_number,
+                    "captured_at": source.captured_at,
+                    "detections": (fix_sess.template.detections[0],),
+                }
+            )
+
+    class SessionTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            original = json.loads(request.content)["event"]
+            delivered_sess.append(original["framePartition"]["sequenceNumber"])
+            return _combined_response(request, fix_sess.context, fix_sess.scope, parts_sess)
+
+    sess_queue = BoundedFrameQueue(maxsize=1)
+    sess_seq = 0
+
+    def _enqueue_next_session_frame() -> None:
+        nonlocal sess_seq
+        sess_seq += 1
+        if sess_seq > 3:
+            sess_queue.close()
+            return
+        frame = fix_sess.make_frame(
+            sess_seq, captured_at=fix_sess.clock() - timedelta(milliseconds=450)
+        )
+        if sess_seq == 2:
+            frame = frame.model_copy(update={"session_id": foreign_session})
+        sess_queue.put(frame)
+
+    async def get_session_frame() -> FrameEnvelope:
+        _enqueue_next_session_frame()
+        return await sess_queue.get()
+
+    async def get_session_frame_with_enqueued_monotonic() -> tuple[FrameEnvelope, float]:
+        _enqueue_next_session_frame()
+        return await sess_queue.get_with_enqueued_monotonic()
+
+    duck_browser_stream = SimpleNamespace(
+        config=SimpleNamespace(
+            is_live=True,
+            camera_external_id=fix_sess.bundle.camera_external_id,
+            stream_id=fix_sess.template.stream_id,
+        ),
+        is_browser_uplink=True,
+        start=AsyncMock(),
+        stop=AsyncMock(),
+        get_frame=get_session_frame,
+        get_frame_with_enqueued_monotonic=get_session_frame_with_enqueued_monotonic,
+        snapshot=lambda: SimpleNamespace(state=StreamState.STOPPED),
+    )
+
+    async with BackendClient(
+        "https://backend.example",
+        "synthetic-service",
+        transport=SessionTransport(),
+    ) as client_sess:
+        dispatcher_sess = OutboxDispatcher(
+            fix_sess.outbox,
+            client_sess,
+            generation_credential=fix_sess.credential,
+            tracked_batch_limit=2,
+            request_tracked_frame_progress=True,
+            combined_tracked_delivery=True,
+        )
+        worker_sess = HeadlessCameraProcessingWorker(
+            stream=duck_browser_stream,  # type: ignore[arg-type]
+            detector=SessionDetector(),
+            pipeline=pipeline(),
+            ppe_region_id=fix_sess.bundle.regions[0].region_id,
+            configurations=fix_sess.store,
+            outbox=fix_sess.outbox,
+            dispatcher=dispatcher_sess,
+            delivery_interval_seconds=0.01,
+            evidence_publisher=fix_sess.publisher,
+            delivery_context_provider=fix_sess.issue_context,
+            tracked_capture=TrackedCapturePolicy(
+                fix_sess.credential,
+                SITE,
+                "b" * 64,
+                5,
+                2,
+                2,
+                100_000,
+                continuity_policy=FrameContinuityPolicy(
+                    max_source_sequence_gap=64, max_capture_gap=timedelta(seconds=2)
+                ),
+            ),
+            confirm_tracked_before_capture=True,
+            tracked_detect_ahead=True,
+            tracked_detect_ahead_max_age_seconds=0.25,
+            analysis_observer=lambda af: preview_sess.append(af.frame.sequence_number),
+        )
+        result_sess = await asyncio.wait_for(worker_sess.run(), timeout=5.0)
+
+    assert delivered_sess == ["1", "3"]
+    assert preview_sess == [1, 3]
+    assert result_sess.frames_processed == 2
+
+
+@pytest.mark.anyio
+async def test_bounded_frame_queue_preserves_legacy_api_and_records_enqueue_monotonic(
+    tmp_path: Path,
+):
+    """BoundedFrameQueue keeps put/get/get_nowait returning FrameEnvelope while exposing
+    accurate local enqueue monotonic timestamps via get_with_enqueued_monotonic."""
+    fix = await _make_fixture(tmp_path)
+    ticks = iter([100.0, 100.25, 100.5, 100.75])
+    queue = BoundedFrameQueue(maxsize=2, monotonic_clock=lambda: next(ticks))
+
+    f1 = fix.make_frame(1)
+    f2 = fix.make_frame(2)
+    f3 = fix.make_frame(3)
+    f4 = fix.make_frame(4)
+
+    assert queue.put(f1) is None
+    assert queue.put(f2) is None
+    dropped = queue.put(f3)
+    assert isinstance(dropped, FrameEnvelope)
+    assert dropped.sequence_number == 1
+    assert queue.dropped_count == 1
+
+    got_nowait = queue.get_nowait()
+    assert isinstance(got_nowait, FrameEnvelope)
+    assert got_nowait.sequence_number == 2
+
+    got_pair = await queue.get_with_enqueued_monotonic()
+    assert got_pair == (f3, 100.5)
+
+    with pytest.raises(asyncio.QueueEmpty):
+        queue.get_nowait()
+
+    assert queue.put(f4) is None
+    got_legacy = await queue.get()
+    assert isinstance(got_legacy, FrameEnvelope)
+    assert got_legacy.sequence_number == 4
+
+    # Waiting get_with_enqueued_monotonic unblocks cleanly on cancellation and close.
+    waiter = asyncio.create_task(queue.get_with_enqueued_monotonic())
+    await asyncio.sleep(0)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+
+    close_waiter = asyncio.create_task(queue.get_with_enqueued_monotonic())
+    await asyncio.sleep(0)
+    queue.close()
+    with pytest.raises(QueueClosedError):
+        await close_waiter
+    with pytest.raises(QueueClosedError):
+        queue.get_nowait()
+
+
+@pytest.mark.anyio
+async def test_browser_uplink_missing_or_invalid_enqueue_timestamp_discards_without_crash(
+    tmp_path: Path,
+):
+    """Browser-uplink streams with missing, None, non-numeric, or NaN enqueue timestamps
+    must fail closed by discarding the prefetched candidate without crashing the worker,
+    while non-browser get_frame-only streams remain unaffected."""
+
+    async def run_case(
+        *,
+        subdir: str,
+        is_browser_uplink: bool,
+        with_enqueue_getter: bool,
+        raw_enqueued_ts: object = None,
+        wan_offset: timedelta = timedelta(milliseconds=450),
+    ):
+        fix = await _make_fixture(tmp_path / subdir)
+        parts_by_frame: dict[str, list[dict]] = {}
+        delivered_sequences: list[str] = []
+        detected_sequences: list[int] = []
+        preview_sequences: list[int] = []
+
+        class RecordingDetector:
+            async def detect(self, source: FrameEnvelope):
+                detected_sequences.append(source.sequence_number)
+                return fix.template.model_copy(
+                    update={
+                        "camera_external_id": source.camera_external_id,
+                        "sequence_number": source.sequence_number,
+                        "captured_at": source.captured_at,
+                        "detections": (fix.template.detections[0],),
+                    }
+                )
+
+        class Transport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                original = json.loads(request.content)["event"]
+                delivered_sequences.append(original["framePartition"]["sequenceNumber"])
+                return _combined_response(request, fix.context, fix.scope, parts_by_frame)
+
+        next_seq = 0
+
+        async def get_frame_only() -> FrameEnvelope:
+            nonlocal next_seq
+            next_seq += 1
+            if next_seq > 3:
+                raise QueueClosedError("done")
+            return fix.make_frame(next_seq, captured_at=fix.clock() - wan_offset)
+
+        stream_kwargs: dict[str, object] = {
+            "config": SimpleNamespace(
+                is_live=True,
+                camera_external_id=fix.bundle.camera_external_id,
+                stream_id=fix.template.stream_id,
+            ),
+            "start": AsyncMock(),
+            "stop": AsyncMock(),
+            "get_frame": get_frame_only,
+            "snapshot": lambda: SimpleNamespace(state=StreamState.STOPPED),
+        }
+        if is_browser_uplink:
+            stream_kwargs["is_browser_uplink"] = True
+        if with_enqueue_getter:
+
+            async def get_frame_with_bad_ts() -> tuple[FrameEnvelope, object]:
+                frame = await get_frame_only()
+                return frame, raw_enqueued_ts
+
+            stream_kwargs["get_frame_with_enqueued_monotonic"] = get_frame_with_bad_ts
+
+        stream = SimpleNamespace(**stream_kwargs)
+
+        async with BackendClient(
+            "https://backend.example",
+            "synthetic-service",
+            transport=Transport(),
+        ) as client:
+            dispatcher = OutboxDispatcher(
+                fix.outbox,
+                client,
+                generation_credential=fix.credential,
+                tracked_batch_limit=2,
+                request_tracked_frame_progress=True,
+                combined_tracked_delivery=True,
+            )
+            worker = HeadlessCameraProcessingWorker(
+                stream=stream,  # type: ignore[arg-type]
+                detector=RecordingDetector(),
+                pipeline=pipeline(),
+                ppe_region_id=fix.bundle.regions[0].region_id,
+                configurations=fix.store,
+                outbox=fix.outbox,
+                dispatcher=dispatcher,
+                delivery_interval_seconds=0.01,
+                evidence_publisher=fix.publisher,
+                delivery_context_provider=fix.issue_context,
+                tracked_capture=TrackedCapturePolicy(
+                    fix.credential,
+                    SITE,
+                    "b" * 64,
+                    5,
+                    2,
+                    2,
+                    100_000,
+                    continuity_policy=FrameContinuityPolicy(
+                        max_source_sequence_gap=64, max_capture_gap=timedelta(seconds=2)
+                    ),
+                ),
+                confirm_tracked_before_capture=True,
+                tracked_detect_ahead=True,
+                tracked_detect_ahead_max_age_seconds=0.25,
+                analysis_observer=lambda af: preview_sequences.append(af.frame.sequence_number),
+            )
+            result = await asyncio.wait_for(worker.run(), timeout=5.0)
+        return detected_sequences, delivered_sequences, preview_sequences, result
+
+    # Sub-case 1: browser-uplink missing get_frame_with_enqueued_monotonic fails closed.
+    det_1, del_1, prev_1, res_1 = await run_case(
+        subdir="missing-getter",
+        is_browser_uplink=True,
+        with_enqueue_getter=False,
+    )
+    assert det_1 == [1, 2, 3]
+    assert del_1 == ["1", "3"]
+    assert prev_1 == [1, 3]
+    assert res_1.frames_processed == 2
+
+    # Sub-case 2: browser-uplink returning (frame, None) discards cleanly without crash.
+    det_2, del_2, prev_2, res_2 = await run_case(
+        subdir="none-ts",
+        is_browser_uplink=True,
+        with_enqueue_getter=True,
+        raw_enqueued_ts=None,
+    )
+    assert det_2 == [1, 2, 3]
+    assert del_2 == ["1", "3"]
+    assert prev_2 == [1, 3]
+    assert res_2.frames_processed == 2
+
+    # Sub-case 3: browser-uplink returning non-numeric (str or bool) discards cleanly without crash.
+    for sub_label, bad_value in (("str-ts", "invalid"), ("bool-ts", True)):
+        det_3, del_3, prev_3, res_3 = await run_case(
+            subdir=sub_label,
+            is_browser_uplink=True,
+            with_enqueue_getter=True,
+            raw_enqueued_ts=bad_value,
+        )
+        assert det_3 == [1, 2, 3]
+        assert del_3 == ["1", "3"]
+        assert prev_3 == [1, 3]
+        assert res_3.frames_processed == 2
+
+    # Sub-case 4: browser-uplink returning (frame, float("nan")) discards cleanly without crash.
+    det_4, del_4, prev_4, res_4 = await run_case(
+        subdir="nan-ts",
+        is_browser_uplink=True,
+        with_enqueue_getter=True,
+        raw_enqueued_ts=float("nan"),
+    )
+    assert det_4 == [1, 2, 3]
+    assert del_4 == ["1", "3"]
+    assert prev_4 == [1, 3]
+    assert res_4.frames_processed == 2
+
+    # Sub-case 5: legacy non-browser get_frame-only stream with fresh frames stays unaffected.
+    det_5, del_5, prev_5, res_5 = await run_case(
+        subdir="legacy-non-browser",
+        is_browser_uplink=False,
+        with_enqueue_getter=False,
+        wan_offset=timedelta(0),
+    )
+    assert det_5 == [1, 2, 3]
+    assert del_5 == ["1", "2", "3"]
+    assert prev_5 == [1, 2, 3]
+    assert res_5.frames_processed == 3

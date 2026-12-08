@@ -697,7 +697,7 @@ async def test_media_host_mounts_browser_push_router_and_streams_hybrid_ws_to_ht
         async with websockets.connect(ws_url, additional_headers=headers, proxy=None) as ws:
             assert ws.response.headers.get("x-smartsite-worker-generation") == generation_id
             assert push.has_active_ws_client is True
-            http_calls_at_ws_open = http_calls
+            http_calls_after_first_push: int | None = None
             jpeg = _make_jpeg(64, 48)
             for seq in (1, 2):
                 await ws.send(
@@ -715,8 +715,14 @@ async def test_media_host_mounts_browser_push_router_and_streams_hybrid_ws_to_ht
                 assert ack["v"] == 1
                 assert ack["sequence"] == seq
                 assert ack["recommendedIntervalMs"] == BROWSER_PUSH_RECOMMENDED_INTERVAL_MS
-            await until(lambda: 2 in seen_seqs)
-            assert http_calls == http_calls_at_ws_open
+                # BrowserPushFrameSource is a 1-slot latest-only buffer; synchronize on consumer
+                # receipt before pushing the next frame so seq=2 cannot overwrite seq=1.
+                await until(lambda s=seq: s in seen_seqs)
+                if seq == 1:
+                    # Hybrid handover suppresses HTTP fallback upon the first validated WS frame.
+                    http_calls_after_first_push = http_calls
+            assert http_calls_after_first_push is not None
+            assert http_calls == http_calls_after_first_push
 
             # Verify live /v1/realtime/video-stream serves the pushed frame.
             await until(lambda: observer.latest() is not None)
@@ -733,6 +739,7 @@ async def test_media_host_mounts_browser_push_router_and_streams_hybrid_ws_to_ht
                 assert resp.status_code == 200
                 line = json.loads(await resp.aiter_lines().__anext__())
                 assert int(line["sequenceNumber"]) in (1, 2)
+            assert http_calls == http_calls_after_first_push
 
         # After WS closes, push.has_active_ws_client flips False and HTTP fallback delivers seq 3.
         await until(lambda: not push.has_active_ws_client)

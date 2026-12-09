@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -201,3 +202,284 @@ def test_cipher_rejects_template_swaps_corruption_and_incompatible_dimensions(
         asyncio.run(InsightFaceDemoRecognizer(tmp_path, cipher, 0.45).verify(frame)).status
         == "AI_UNAVAILABLE"
     )
+
+
+class _FakeOnnxRuntimeException(Exception):
+    """Simulates onnxruntime.capi.onnxruntime_pybind11_state.RuntimeException (not RuntimeError)."""
+
+
+def _create_fake_buffalo_dir(model_root: Path) -> Path:
+    model_dir = model_root / "models" / "buffalo_l"
+    model_dir.mkdir(parents=True)
+    for name in (
+        "1k3d68.onnx",
+        "2d106det.onnx",
+        "det_10g.onnx",
+        "genderage.onnx",
+        "w600k_r50.onnx",
+    ):
+        (model_dir / name).write_bytes(b"synthetic-onnx")
+    return model_dir
+
+
+def test_load_analysis_configures_low_memory_onnx_session_options_and_skips_unused_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import types
+
+    from smartsite_ai.inference import insightface_recognizer as mod
+
+    model_dir = _create_fake_buffalo_dir(tmp_path)
+
+    class _FakeExecutionMode:
+        ORT_SEQUENTIAL = "ORT_SEQUENTIAL"
+
+    class _FakeGraphOptimizationLevel:
+        ORT_DISABLE_ALL = "ORT_DISABLE_ALL"
+        ORT_ENABLE_BASIC = "ORT_ENABLE_BASIC"
+        ORT_ENABLE_ALL = "ORT_ENABLE_ALL"
+
+    class _FakeSessionOptions:
+        def __init__(self) -> None:
+            self.intra_op_num_threads = 0
+            self.inter_op_num_threads = 0
+            self.execution_mode = None
+            self.enable_cpu_mem_arena = True
+            self.enable_mem_pattern = True
+            self.graph_optimization_level = _FakeGraphOptimizationLevel.ORT_ENABLE_ALL
+
+    created_sessions: list[tuple[str, Any, list[str]]] = []
+    severity_calls: list[int] = []
+
+    class _FakeInferenceSession:
+        def __init__(
+            self,
+            path: str,
+            sess_options: Any = None,
+            providers: list[str] | None = None,
+        ) -> None:
+            self.path = path
+            self.sess_options = sess_options
+            self.providers = list(providers or [])
+            created_sessions.append((path, sess_options, self.providers))
+
+    fake_ort = types.ModuleType("onnxruntime")
+    fake_ort.ExecutionMode = _FakeExecutionMode  # type: ignore[attr-defined]
+    fake_ort.GraphOptimizationLevel = _FakeGraphOptimizationLevel  # type: ignore[attr-defined]
+    fake_ort.SessionOptions = _FakeSessionOptions  # type: ignore[attr-defined]
+    fake_ort.InferenceSession = _FakeInferenceSession  # type: ignore[attr-defined]
+    fake_ort.set_default_logger_severity = lambda level: severity_calls.append(level)  # type: ignore[attr-defined]
+
+    det_prepare_calls: list[tuple[int, dict[str, Any]]] = []
+    rec_init_calls: list[tuple[str, Any]] = []
+
+    class _FakeFace(dict):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.__dict__.update(kwargs)
+
+    class _FakeRetinaFace:
+        def __init__(self, model_file: str, session: Any) -> None:
+            self.model_file = model_file
+            self.session = session
+
+        def prepare(self, ctx_id: int, **kwargs: Any) -> None:
+            det_prepare_calls.append((ctx_id, kwargs))
+
+        def detect(self, _img: Any, max_num: int = 0, metric: str = "default") -> Any:
+            assert max_num == 0
+            assert metric == "default"
+
+            class _FakeBoxes:
+                shape = (1, 5)
+
+                def __getitem__(self, key: Any) -> Any:
+                    row, col = key
+                    assert row == 0
+                    if col == slice(0, 4):
+                        return [10.0, 20.0, 210.0, 220.0]
+                    return 0.95
+
+            return _FakeBoxes(), [[[1.0, 2.0]] * 5]
+
+    class _FakeArcFaceONNX:
+        def __init__(self, model_file: str, session: Any) -> None:
+            self.model_file = model_file
+            self.session = session
+            rec_init_calls.append((model_file, session))
+
+        def get(self, _img: Any, face: Any) -> list[float]:
+            face.embedding = [0.6, 0.8]
+            face.normed_embedding = [0.6, 0.8]
+            return face.embedding
+
+    fake_insightface = types.ModuleType("insightface")
+    fake_app = types.ModuleType("insightface.app")
+    fake_common = types.ModuleType("insightface.app.common")
+    fake_common.Face = _FakeFace  # type: ignore[attr-defined]
+    fake_mz = types.ModuleType("insightface.model_zoo")
+    fake_retina = types.ModuleType("insightface.model_zoo.retinaface")
+    fake_retina.RetinaFace = _FakeRetinaFace  # type: ignore[attr-defined]
+    fake_arc = types.ModuleType("insightface.model_zoo.arcface_onnx")
+    fake_arc.ArcFaceONNX = _FakeArcFaceONNX  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setitem(sys.modules, "insightface", fake_insightface)
+    monkeypatch.setitem(sys.modules, "insightface.app", fake_app)
+    monkeypatch.setitem(sys.modules, "insightface.app.common", fake_common)
+    monkeypatch.setitem(sys.modules, "insightface.model_zoo", fake_mz)
+    monkeypatch.setitem(sys.modules, "insightface.model_zoo.retinaface", fake_retina)
+    monkeypatch.setitem(sys.modules, "insightface.model_zoo.arcface_onnx", fake_arc)
+
+    analysis = mod._load_analysis(tmp_path)
+
+    assert severity_calls == [3]
+    # Only det_10g.onnx and w600k_r50.onnx are opened — never unused buffalo_l models
+    assert [Path(path).name for path, _, _ in created_sessions] == [
+        "det_10g.onnx",
+        "w600k_r50.onnx",
+    ]
+    assert [Path(path) for path, _, _ in created_sessions] == [
+        model_dir / "det_10g.onnx",
+        model_dir / "w600k_r50.onnx",
+    ]
+    for _path, opts, providers in created_sessions:
+        assert providers == ["CPUExecutionProvider"]
+        assert opts is not None
+        assert opts.intra_op_num_threads == 1
+        assert opts.inter_op_num_threads == 1
+        assert opts.execution_mode == _FakeExecutionMode.ORT_SEQUENTIAL
+        assert opts.enable_cpu_mem_arena is False
+        assert opts.enable_mem_pattern is False
+        assert opts.graph_optimization_level == _FakeGraphOptimizationLevel.ORT_DISABLE_ALL
+
+    # Keeps det_size=(640, 640) and det_thresh=0.5 without triggering set_providers re-init
+    assert det_prepare_calls == [(0, {"input_size": (640, 640), "det_thresh": 0.5})]
+    assert len(rec_init_calls) == 1
+
+    faces = analysis.get(object())
+    assert len(faces) == 1
+    assert faces[0].det_score == 0.95
+    assert faces[0].normed_embedding == [0.6, 0.8]
+
+
+def test_non_runtime_error_from_onnx_loader_returns_ai_unavailable_without_http_500(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+    from pydantic import SecretStr
+
+    from smartsite_ai.app import create_app
+    from smartsite_ai.inference import insightface_recognizer as mod
+    from smartsite_ai.inference.identity import FaceVerificationFrame
+
+    _create_fake_buffalo_dir(tmp_path)
+    load_calls = 0
+
+    def _failing_loader(_model_root: Path) -> Any:
+        nonlocal load_calls
+        load_calls += 1
+        raise _FakeOnnxRuntimeException("bad allocation while loading recognition model")
+
+    monkeypatch.setattr(mod, "_load_analysis", _failing_loader)
+
+    key = Fernet.generate_key().decode("ascii")
+    token = "demo-identity-boundary-token-123456"
+    app = create_app(
+        Settings(
+            identity_service_token=SecretStr(token),
+            identity_demo_mode=True,
+            identity_model_root=tmp_path,
+            identity_template_encryption_key=SecretStr(key),
+            _env_file=None,
+        )
+    )
+    enrollment_id = uuid4()
+    headers = {"authorization": f"Bearer {token}", "content-type": "image/jpeg"}
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        for index in (1, 2, 3):
+            res = client.post(
+                f"/v1/identity/enrollments/{enrollment_id}/samples/{index}",
+                content=b"\xff\xd8\xff\xd9",
+                headers=headers,
+            )
+            assert res.status_code == 200
+
+        complete = client.post(
+            f"/v1/identity/enrollments/{enrollment_id}/complete",
+            headers={"authorization": f"Bearer {token}"},
+        )
+        assert complete.status_code == 200
+        assert complete.json() == {
+            "status": "AI_UNAVAILABLE",
+            "modelVersion": None,
+            "profileReference": None,
+            "encryptedTemplate": None,
+            "reasonCode": "FACE_MODEL_UNAVAILABLE",
+        }
+
+        verify = client.post(
+            f"/v1/identity/verifications/{uuid4()}",
+            json={"jpegBase64": "/9j/2Q==", "templates": []},
+            headers={"authorization": f"Bearer {token}"},
+        )
+        assert verify.status_code == 200
+        assert verify.json()["status"] == "AI_UNAVAILABLE"
+        assert verify.json()["reasonCode"] == "FACE_MODEL_OR_TEMPLATE_UNAVAILABLE"
+
+        verify_target = client.post(
+            f"/v1/identity/verifications/{uuid4()}",
+            json={"jpegBase64": "/9j/2Q==", "templates": [], "enrollmentTarget": "front"},
+            headers={"authorization": f"Bearer {token}"},
+        )
+        assert verify_target.status_code == 200
+        assert verify_target.json()["status"] == "AI_UNAVAILABLE"
+        assert verify_target.json()["reasonCode"] == "FACE_MODEL_UNAVAILABLE"
+
+        verify_presence = client.post(
+            f"/v1/identity/verifications/{uuid4()}",
+            json={
+                "jpegBase64": "/9j/2Q==",
+                "templates": [],
+                "gatePresenceSession": "a" * 64,
+            },
+            headers={"authorization": f"Bearer {token}"},
+        )
+        assert verify_presence.status_code == 200
+        assert verify_presence.json()["status"] == "AI_UNAVAILABLE"
+        assert verify_presence.json()["reasonCode"] == "FACE_MODEL_UNAVAILABLE"
+
+    assert load_calls == 4
+    recognizer = app.state.face_recognizer
+    assert isinstance(recognizer, InsightFaceDemoRecognizer)
+    assert recognizer._analysis is None
+
+    # Inference-time non-RuntimeError (after load succeeded) also maps cleanly to AI_UNAVAILABLE
+    recognizer._analysis = object()
+
+    def _failing_embedding(_analysis: Any, _jpeg: bytes) -> list[float] | None:
+        raise _FakeOnnxRuntimeException("bad allocation during inference")
+
+    monkeypatch.setattr(mod, "_embedding_from_jpeg", _failing_embedding)
+    frame = FaceVerificationFrame(
+        verification_id=uuid4(),
+        captured_at=datetime.now(UTC),
+        mime_type="image/jpeg",
+        content=b"\xff\xd8\xff\xd9",
+        templates=(),
+    )
+    inf_result = asyncio.run(recognizer.verify(frame))
+    assert inf_result.status == "AI_UNAVAILABLE"
+    assert inf_result.reason_code == "FACE_MODEL_OR_TEMPLATE_UNAVAILABLE"
+
+    # Cancellation MUST propagate (never swallowed as AI_UNAVAILABLE)
+    recognizer._analysis = None
+
+    def _cancelled_loader(_model_root: Path) -> Any:
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(mod, "_load_analysis", _cancelled_loader)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(recognizer._analysis_instance())

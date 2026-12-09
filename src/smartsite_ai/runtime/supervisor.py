@@ -64,6 +64,7 @@ class RuntimePlan:
     open_model: Callable[[], Awaitable[DetectorProtocol]]
     close_model: Callable[[], Awaitable[None]]
     build_sessions: Callable[[DetectorProtocol], Sequence[CameraSession]]
+    build_auxiliary_pollers: Callable[[], Sequence[_Poller]] | None = None
 
 
 def not_started(stream_id: str, camera_external_id: str) -> CameraOutcome:
@@ -168,6 +169,19 @@ async def supervise_sessions(sessions: Sequence[CameraSession]) -> tuple[CameraO
     )
 
 
+async def _run_isolated_auxiliary_poller(poller: _Poller, stop_event: asyncio.Event) -> None:
+    """Run an auxiliary runtime poller without letting its errors interrupt camera sessions."""
+    try:
+        await poller.run(stop_event)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        _LOGGER.warning(
+            "Auxiliary runtime poller stopped unexpectedly error_class=%s",
+            type(exc).__name__,
+        )
+
+
 async def execute_runtime(
     plan: RuntimePlan,
     *,
@@ -176,6 +190,8 @@ async def execute_runtime(
     """Preflight every camera, then load the model once around the supervised run."""
 
     report = RuntimeReport(cameras=(), model_loaded=False, model_closed=False)
+    stop_auxiliary = asyncio.Event()
+    auxiliary_tasks: list[asyncio.Task[None]] = []
     try:
         startup_failure = await plan.preflight()
         if startup_failure is not None:
@@ -189,9 +205,24 @@ async def execute_runtime(
                 for stream_id, camera_id in check_cameras
             )
             return report
-        report.cameras = await supervise_sessions(plan.build_sessions(detector))
+        sessions = plan.build_sessions(detector)
+        if plan.build_auxiliary_pollers is not None:
+            for index, aux_poller in enumerate(plan.build_auxiliary_pollers()):
+                auxiliary_tasks.append(
+                    asyncio.create_task(
+                        _run_isolated_auxiliary_poller(aux_poller, stop_auxiliary),
+                        name=f"runtime-aux-poller-{index}",
+                    )
+                )
+        report.cameras = await supervise_sessions(sessions)
         return report
     finally:
+        stop_auxiliary.set()
+        for aux_task in auxiliary_tasks:
+            if not aux_task.done():
+                aux_task.cancel()
+        if auxiliary_tasks:
+            await _finish_cleanup(asyncio.gather(*auxiliary_tasks, return_exceptions=True))
         if report.model_loaded and not report.model_closed:
             await _finish_cleanup(plan.close_model())
             report.model_closed = True

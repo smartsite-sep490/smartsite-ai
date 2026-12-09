@@ -167,6 +167,44 @@ class CameraConfigurationPoller:
                 sourceKind=source_kind,
             )
 
+    async def snapshot_live_delivery_context(self) -> EventDeliveryContext | None:
+        """Return the active LIVE confirmed delivery context without requiring a new frame."""
+        async with self._ack_lock:
+            source = self._bound_source
+            ack = self._confirmed_ack
+            if source is None or ack is None:
+                return None
+            try:
+                if not source.is_ready_for_ack:
+                    return None
+                self.ensure_fresh()
+            except (ConfigurationStaleError, RuntimeError):
+                return None
+            bundle = await self._store.get_bundle(self._camera_external_id)
+            if (
+                self._acknowledged_at is None
+                or self._read_clock() - self._acknowledged_at >= 60
+                or not isinstance(bundle, CameraBundle)
+                or bundle.camera_id != str(self._camera_id)
+                or ack.worker_generation_id != source.binding.worker_generation_id
+                or ack.stream_session_id != source.binding.stream_session_id
+                or ack.configuration_version != bundle.configuration_version
+                or ack.bundle_sha256 != bundle.bundle_sha256
+                or ack.view_revision != bundle.view_revision
+            ):
+                return None
+            return EventDeliveryContext(
+                schemaVersion="1.0.0",
+                cameraId=str(self._camera_id),
+                workerGenerationId=ack.worker_generation_id,
+                streamSessionId=ack.stream_session_id,
+                configurationVersion=ack.configuration_version,
+                bundleSha256=ack.bundle_sha256,
+                viewRevision=ack.view_revision,
+                receiptCommandId=ack.command_id,
+                sourceKind="LIVE",
+            )
+
     def _invalidate(self) -> None:
         self._etag = None
         self._last_success = None

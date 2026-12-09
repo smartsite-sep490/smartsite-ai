@@ -39,6 +39,9 @@ class Settings(BaseSettings):
     tracked_frame_combined_delivery: bool = False
     tracked_frame_detect_ahead: bool = False
     preview_object_overlay_v2: bool = False
+    # Explicit one-time startup opt-in for background safety-face job draining while LIVE
+    # camera runtimes are active; never configured per-site or per-camera.
+    auto_face_job_drain: bool = False
     identity_service_token: SecretStr | None = None
     preview_service_token: SecretStr | None = None
     # Explicit opt-in only. The public InsightFace model pack is restricted to

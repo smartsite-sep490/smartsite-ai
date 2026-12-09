@@ -50,6 +50,10 @@ from smartsite_ai.integrations.backend_client import (
     TransientBrowserFrameReadError,
 )
 from smartsite_ai.integrations.backend_configuration_client import BackendConfigurationClient
+from smartsite_ai.integrations.safety_face_job_poller import (
+    SafetyFaceJobPoller,
+    build_live_claim_provider,
+)
 from smartsite_ai.integrations.worker_generation import load_worker_generation
 from smartsite_ai.runtime.assembly import (
     CameraPlan,
@@ -628,6 +632,21 @@ async def _run_manifest_report(
             preliminary_object_preview=runtime_settings.preview_object_overlay_v2,
         )
 
+    def build_auxiliary_pollers() -> tuple[SafetyFaceJobPoller, ...]:
+        if not runtime_settings.auto_face_job_drain:
+            return ()
+        claim_provider = build_live_claim_provider(plans)
+        if claim_provider is None:
+            return ()
+        drain_client = BackendClient.from_settings(runtime_settings, max_retries=0)
+        backend_clients.append(drain_client)
+        return (
+            SafetyFaceJobPoller(
+                client=drain_client,
+                claim_provider=claim_provider,
+            ),
+        )
+
     async def close_clients() -> None:
         for client in backend_clients:
             await client.aclose()
@@ -639,6 +658,7 @@ async def _run_manifest_report(
             open_model=open_model,
             close_model=close_model,
             build_sessions=build_sessions,
+            build_auxiliary_pollers=build_auxiliary_pollers,
         )
         preview_options: dict[str, object] = {}
         if source_control_profile is not None and expected_resume is not None:

@@ -17,6 +17,11 @@ from smartsite_ai.domain.configuration_bundle import _reject_duplicate_json_keys
 from smartsite_ai.domain.event_delivery_context import EventDeliveryContext
 from smartsite_ai.domain.frame_evidence_receipt import FrameEvidenceReceipt
 from smartsite_ai.domain.observations import TechnicalObservationEvent, validate_uuid_str
+from smartsite_ai.domain.safety_face_drain import (
+    SAFETY_FACE_DRAIN_ENDPOINT_PATH,
+    SafetyFaceDrainRequest,
+    SafetyFaceDrainResponse,
+)
 from smartsite_ai.domain.tracked_frame_result import TrackedFrameReferences, TrackedFrameResult
 from smartsite_ai.domain.tracked_observations import validate_tracked_wire_event
 from smartsite_ai.domain.tracked_part_delivery import SealedDeliveryFrame, TrackedPartDelivery
@@ -65,6 +70,32 @@ class TrackedFrameRecoveryRequired(RuntimeError):
 
     def __init__(self) -> None:
         super().__init__("Tracked frame requires source recovery")
+
+
+class SafetyFaceDrainHttpError(RuntimeError):
+    """Redacted non-200 HTTP response from safety-face job drain."""
+
+    def __init__(self, status_code: int, *, retry_after_seconds: float | None = None) -> None:
+        super().__init__(f"Safety face drain returned HTTP {status_code}")
+        self.status_code = status_code
+        self.retry_after_seconds = retry_after_seconds
+
+
+class SafetyFaceDrainTransportError(RuntimeError):
+    """Redacted transport failure while calling safety-face job drain."""
+
+
+def _parse_retry_after_seconds(raw: str | None) -> float | None:
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text or not text.isdigit():
+        return None
+    try:
+        value = float(int(text))
+    except ValueError:
+        return None
+    return value if value >= 0 else None
 
 
 class BackendIngestionResponse(BaseModel):
@@ -696,6 +727,78 @@ class BackendClient:
         except ValueError:
             raise ValueError("Tracked frame result is invalid or does not match") from None
         return result
+
+    async def drain_safety_face_jobs(
+        self,
+        *,
+        site_id: str,
+        credential: WorkerGenerationCredential,
+        context: EventDeliveryContext,
+    ) -> SafetyFaceDrainResponse:
+        """Trigger at most one bounded Backend safety-face job drain for a LIVE context."""
+        if not isinstance(credential, WorkerGenerationCredential):
+            raise BoundDeliveryCredentialUnavailable(
+                "Original generation credential is unavailable"
+            )
+        request_payload = SafetyFaceDrainRequest(
+            schemaVersion="1.0.0",
+            siteId=site_id,
+            context=context,
+        )
+        if (
+            credential.camera_id != request_payload.context.camera_id
+            or credential.worker_generation_id != request_payload.context.worker_generation_id
+            or credential.stream_session_id != request_payload.context.stream_session_id
+        ):
+            raise ValueError("Safety face drain context does not match worker generation")
+
+        origin = self._base_url.removesuffix(INGESTION_ENDPOINT_PATH)
+        url = f"{origin}{SAFETY_FACE_DRAIN_ENDPOINT_PATH}"
+        headers = self._get_headers()
+        headers["x-worker-generation-secret"] = credential.secret.get_secret_value()
+        headers["accept-encoding"] = "identity"
+        encoded_body = json.dumps(
+            request_payload.to_wire_dict(),
+            separators=(",", ":"),
+        ).encode("utf-8")
+        client = await self._get_client()
+        try:
+            async with client.stream(
+                "POST",
+                url,
+                content=encoded_body,
+                headers=headers,
+                follow_redirects=False,
+            ) as response:
+                status = response.status_code
+                if 300 <= status < 400:
+                    raise ValueError("Safety face drain must not redirect")
+                if status != 200:
+                    raise SafetyFaceDrainHttpError(
+                        status,
+                        retry_after_seconds=_parse_retry_after_seconds(
+                            response.headers.get("retry-after")
+                        ),
+                    )
+                if (
+                    response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                    != "application/json"
+                    or response.headers.get("content-encoding", "identity") != "identity"
+                ):
+                    raise ValueError("Safety face drain has invalid response headers")
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if len(body) + len(chunk) > 4_096:
+                        raise ValueError("Safety face drain response exceeds size limit")
+                    body.extend(chunk)
+        except httpx.TransportError:
+            raise SafetyFaceDrainTransportError("Safety face drain transport failed") from None
+
+        try:
+            parsed = json.loads(body, object_pairs_hook=_reject_duplicate_json_keys)
+            return SafetyFaceDrainResponse.model_validate(parsed)
+        except (UnicodeDecodeError, ValueError):
+            raise ValueError("Safety face drain response is invalid") from None
 
     async def _post_payload(
         self, event_id: str, payload: dict[str, Any], url: str, headers: dict[str, str]

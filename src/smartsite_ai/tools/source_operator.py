@@ -336,6 +336,7 @@ def build_operator_app(
             "SMARTSITE_AI_TRACKED_FRAME_COMBINED_DELIVERY",
             "SMARTSITE_AI_TRACKED_FRAME_DETECT_AHEAD",
             "SMARTSITE_AI_PREVIEW_OBJECT_OVERLAY_V2",
+            "SMARTSITE_AI_AUTO_FACE_JOB_DRAIN",
         }
     }
     command = (
@@ -728,6 +729,7 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
             "SMARTSITE_AI_TRACKED_FRAME_COMBINED_DELIVERY",
             "SMARTSITE_AI_TRACKED_FRAME_DETECT_AHEAD",
             "SMARTSITE_AI_PREVIEW_OBJECT_OVERLAY_V2",
+            "SMARTSITE_AI_AUTO_FACE_JOB_DRAIN",
             "SMARTSITE_AI_HOST",
         )
         prior = {name: os.environ.get(name) for name in keys}

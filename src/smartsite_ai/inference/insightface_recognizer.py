@@ -1,8 +1,10 @@
 """Opt-in face inference; Backend PostgreSQL owns encrypted enrollment templates."""
 
 import asyncio
+import gc
 import hashlib
 import json
+import logging
 import math
 import time
 from pathlib import Path
@@ -27,9 +29,12 @@ from smartsite_ai.inference.identity import (
     UnavailableFaceRecognizer,
 )
 
+_LOGGER = logging.getLogger(__name__)
 _MODEL_NAME = "buffalo_l"
 _MODEL_VERSION = "insightface-buffalo_l-public-demo"
 _MODEL_FILES = ("det_10g.onnx", "w600k_r50.onnx")
+_DET_SIZE = (640, 640)
+_DET_THRESH = 0.5
 
 
 class TemplateCipher:
@@ -225,11 +230,31 @@ class InsightFaceDemoRecognizer:
 
     async def _embedding(self, jpeg: bytes) -> list[float] | None:
         analysis = await self._analysis_instance()
-        return await asyncio.to_thread(_embedding_from_jpeg, analysis, jpeg)
+        try:
+            return await asyncio.to_thread(_embedding_from_jpeg, analysis, jpeg)
+        except asyncio.CancelledError:
+            raise
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            _LOGGER.warning(
+                "InsightFace embedding inference failed error_class=%s", type(exc).__name__
+            )
+            raise RuntimeError("InsightFace inference failed") from exc
 
     async def _quality(self, jpeg: bytes, target: CaptureTarget | None) -> str:
         analysis = await self._analysis_instance()
-        return await asyncio.to_thread(assess_enrollment_jpeg, analysis, jpeg, target)
+        try:
+            return await asyncio.to_thread(assess_enrollment_jpeg, analysis, jpeg, target)
+        except asyncio.CancelledError:
+            raise
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            _LOGGER.warning(
+                "InsightFace quality inference failed error_class=%s", type(exc).__name__
+            )
+            raise RuntimeError("InsightFace inference failed") from exc
 
     async def _analysis_instance(self) -> Any:
         if self._analysis is not None:
@@ -240,21 +265,82 @@ class InsightFaceDemoRecognizer:
             model_directory = self._model_root / "models" / _MODEL_NAME
             if not all((model_directory / item).is_file() for item in _MODEL_FILES):
                 raise RuntimeError("required InsightFace model artifacts are not installed")
-            self._analysis = await asyncio.to_thread(_load_analysis, self._model_root)
+            try:
+                loaded = await asyncio.to_thread(_load_analysis, self._model_root)
+            except asyncio.CancelledError:
+                raise
+            except RuntimeError:
+                raise
+            except Exception as exc:
+                _LOGGER.warning("InsightFace model load failed error_class=%s", type(exc).__name__)
+                raise RuntimeError("InsightFace model failed to load") from exc
+            self._analysis = loaded
             return self._analysis
 
 
-def _load_analysis(model_root: Path) -> Any:
-    from insightface.app import FaceAnalysis
+class _BoundedFaceAnalysis:
+    """Run only configured detection and recognition ONNX sessions (same buffalo_l models)."""
 
-    analysis = FaceAnalysis(
-        name=_MODEL_NAME,
-        root=str(model_root),
-        allowed_modules=["detection", "recognition"],
-        providers=["CPUExecutionProvider"],
+    def __init__(self, *, det_model: Any, rec_model: Any, face_cls: Any) -> None:
+        self._det_model = det_model
+        self._rec_model = rec_model
+        self._face_cls = face_cls
+
+    def get(self, img: Any, max_num: int = 0) -> list[Any]:
+        bboxes, kpss = self._det_model.detect(img, max_num=max_num, metric="default")
+        if bboxes.shape[0] == 0:
+            return []
+        faces: list[Any] = []
+        for index in range(bboxes.shape[0]):
+            bbox = bboxes[index, 0:4]
+            det_score = bboxes[index, 4]
+            kps = kpss[index] if kpss is not None else None
+            face = self._face_cls(bbox=bbox, kps=kps, det_score=det_score)
+            self._rec_model.get(img, face)
+            faces.append(face)
+        return faces
+
+
+def _build_onnx_session_options(ort: Any) -> Any:
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 1
+    options.inter_op_num_threads = 1
+    options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    options.enable_cpu_mem_arena = False
+    options.enable_mem_pattern = False
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    return options
+
+
+def _load_analysis(model_root: Path) -> Any:
+    import onnxruntime as ort
+    from insightface.app.common import Face
+    from insightface.model_zoo.arcface_onnx import ArcFaceONNX
+    from insightface.model_zoo.retinaface import RetinaFace
+
+    ort.set_default_logger_severity(3)
+    model_directory = model_root / "models" / _MODEL_NAME
+    det_path = model_directory / _MODEL_FILES[0]
+    rec_path = model_directory / _MODEL_FILES[1]
+
+    session_options = _build_onnx_session_options(ort)
+    providers = ["CPUExecutionProvider"]
+
+    # Open only det_10g and w600k_r50 with low-memory CPU SessionOptions; FaceAnalysis.__init__
+    # ignores sess_options and transiently loads every unused buffalo_l ONNX file first.
+    det_session = ort.InferenceSession(
+        str(det_path), sess_options=session_options, providers=providers
     )
-    analysis.prepare(ctx_id=-1, det_size=(640, 640))
-    return analysis
+    det_model = RetinaFace(model_file=str(det_path), session=det_session)
+    # ctx_id=0 keeps the already-bound CPUExecutionProvider session without re-initializing it.
+    det_model.prepare(0, input_size=_DET_SIZE, det_thresh=_DET_THRESH)
+
+    rec_session = ort.InferenceSession(
+        str(rec_path), sess_options=session_options, providers=providers
+    )
+    rec_model = ArcFaceONNX(model_file=str(rec_path), session=rec_session)
+    gc.collect()
+    return _BoundedFaceAnalysis(det_model=det_model, rec_model=rec_model, face_cls=Face)
 
 
 def _embedding_from_jpeg(analysis: Any, jpeg: bytes) -> list[float] | None:

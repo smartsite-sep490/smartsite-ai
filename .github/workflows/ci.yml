@@ -4,6 +4,13 @@ on:
   push:
     branches: [main, 'codex/**']
   pull_request:
+  workflow_dispatch:
+    inputs:
+      only_windows_identity_wheel:
+        description: Build only the locked Windows CPython 3.12 insightface wheel artifact
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -14,6 +21,7 @@ concurrency:
 
 jobs:
   python:
+    if: github.event_name != 'workflow_dispatch' || !inputs.only_windows_identity_wheel
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -42,11 +50,12 @@ jobs:
           activation_commit=$(python -c 'import json; print(json.load(open("contracts/metadata.json"))["cameraSourceActivationState"]["sourceCommitSha"])')
           mask_commit=$(python -c 'import json; print(json.load(open("contracts/metadata.json"))["maskVersionedContracts"]["sourceCommitSha"])')
           preview_v2_commit=$(python -c 'import json; print(json.load(open("contracts/metadata.json"))["cameraObjectPreviewV2"]["sourceCommitSha"])')
+          safety_face_drain_commit=$(python -c 'import json; print(json.load(open("contracts/metadata.json"))["safetyFaceWorkerDrain"]["sourceCommitSha"])')
           source_checkout="$RUNNER_TEMP/smartsite-contract-source"
           git init --quiet "$source_checkout"
           # Fetch every immutable source in one operation, avoiding repeated shallow
           # boundary updates. Every comparison below still selects its exact SHA.
-          mapfile -t source_commits < <(printf '%s\n' "$source_commit" "$policy_commit" "$tracked_commit" "$evidence_commit" "$delivery_commit" "$activation_commit" "$mask_commit" "$preview_v2_commit" | sort -u)
+          mapfile -t source_commits < <(printf '%s\n' "$source_commit" "$policy_commit" "$tracked_commit" "$evidence_commit" "$delivery_commit" "$activation_commit" "$mask_commit" "$preview_v2_commit" "$safety_face_drain_commit" | sort -u)
           git -C "$source_checkout" fetch --quiet --depth=1 "https://github.com/${source_repository}.git" "${source_commits[@]}"
           git -C "$source_checkout" show "${source_commit}:contracts/schemas/v1/technical-observation-event.json" > "$RUNNER_TEMP/source-schema.json"
           git -C "$source_checkout" show "${source_commit}:contracts/test/golden-vectors.json" > "$RUNNER_TEMP/source-golden-vectors.json"
@@ -106,6 +115,12 @@ jobs:
             git -C "$source_checkout" show "${preview_v2_commit}:${preview_v2_path}" > "$RUNNER_TEMP/source-preview-v2-bytes"
             cmp "$preview_v2_path" "$RUNNER_TEMP/source-preview-v2-bytes"
           done
+          for safety_face_drain_path in \
+            contracts/schemas/v1/safety-face-worker-drain.json \
+            contracts/schemas/v1/worker-event-delivery-context.json; do
+            git -C "$source_checkout" show "${safety_face_drain_commit}:${safety_face_drain_path}" > "$RUNNER_TEMP/source-safety-face-drain-bytes"
+            cmp "$safety_face_drain_path" "$RUNNER_TEMP/source-safety-face-drain-bytes"
+          done
       - name: Lint, format and test
         run: |
           uv run --frozen ruff check .
@@ -148,6 +163,8 @@ jobs:
           assert "smartsite_ai/contracts/camera-object-preview-v2.md" in names
           assert "smartsite_ai/contracts/src/camera-preview.ts" in names
           assert "smartsite_ai/contracts/test/camera-object-preview.test.ts" in names
+          assert "smartsite_ai/contracts/schemas/v1/safety-face-worker-drain.json" in names
+          assert "smartsite_ai/contracts/schemas/v1/worker-event-delivery-context.json" in names
           PY
       - name: Verify minimal runtime package
         run: |
@@ -156,6 +173,7 @@ jobs:
           .runtime-venv/bin/python -c "from smartsite_ai.app import create_app; assert create_app().title == 'SmartSite AI'"
 
   camera-worker-container:
+    if: github.event_name != 'workflow_dispatch' || !inputs.only_windows_identity_wheel
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -180,6 +198,7 @@ jobs:
           ! grep -q Traceback worker-result.txt
 
   container:
+    if: github.event_name != 'workflow_dispatch' || !inputs.only_windows_identity_wheel
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -205,6 +224,7 @@ jobs:
           curl --fail --silent http://127.0.0.1:8000/v1/capabilities | python -c 'import json, sys; data = json.load(sys.stdin); assert data["inference_ready"] is False; assert all(c["status"] == "not_configured" for c in data["capabilities"].values())'
 
   paired-contract:
+    if: github.event_name != 'workflow_dispatch' || !inputs.only_windows_identity_wheel
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -320,3 +340,29 @@ jobs:
         run: |
           test ! -f "$RUNNER_TEMP/smartsite-backend.log" || cat "$RUNNER_TEMP/smartsite-backend.log"
           test ! -f "$RUNNER_TEMP/smartsite-backend.pid" || kill "$(cat "$RUNNER_TEMP/smartsite-backend.pid")" || true
+
+  windows-identity-wheel:
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          version: '0.11.6'
+          python-version: '3.12.13'
+          enable-cache: false
+      - name: Verify uv.lock and build locked Windows insightface wheel
+        shell: pwsh
+        run: |
+          uv lock --check
+          uv run --frozen python scripts/build_windows_identity_wheel.py --output-dir dist-identity-wheel --smoke-test
+      - name: Upload Windows insightface wheel and provenance artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: insightface-0.7.3-cp312-win_amd64
+          path: dist-identity-wheel
+          if-no-files-found: error
+          retention-days: 30

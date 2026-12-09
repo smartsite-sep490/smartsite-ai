@@ -23,7 +23,11 @@ from test_ultralytics_runner import (
 )
 
 from smartsite_ai.core.region_configuration_store import RegionConfigurationStore
-from smartsite_ai.inference.models import DetectionBatch, NormalizedDetection
+from smartsite_ai.inference.models import (
+    DetectionBatch,
+    NormalizedBoundingBox,
+    NormalizedDetection,
+)
 from smartsite_ai.inference.ppe_profiles import UNIFIED_PPE_15_PROFILE
 from smartsite_ai.inference.ultralytics_runner import (
     UltralyticsYoloePresentOnlyRunner,
@@ -34,6 +38,7 @@ from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.ingestion.testing import make_test_frame
 from smartsite_ai.integrations.backend_client import BackendClient
 from smartsite_ai.integrations.outbox import OutboxDispatcher, SqliteEventOutbox
+from smartsite_ai.pipelines._geometry import fits_gloves_hand_region, fits_goggles_eye_region
 from smartsite_ai.pipelines.analysis_frame import AnalysisFrame, PreliminaryObjectFrame
 from smartsite_ai.pipelines.mf05_mf06 import Mf05Mf06Pipeline
 from smartsite_ai.pipelines.ppe import PpePipeline
@@ -730,3 +735,54 @@ def test_portrait_270x480_and_landscape_640x480_end_to_end_pixel_normalization_a
         "Gloves",
         "Goggles",
     }
+
+
+def test_full_body_mouth_goggles_passes_coarse_upper_half_heuristic_known_limitation() -> None:
+    """Known limitation: full-body boxes place mouth/chin inside upper 50%, so coarse heuristic
+    passes unless actual face landmarks or improved model localization are added."""
+    person_box = NormalizedBoundingBox(x1=0.30, y1=0.05, x2=0.65, y2=0.95)
+    # Realistic full-body mouth/chin FP: y=0.176..0.221 -> relCy=0.165 <= 0.50, relH=0.05 <= 0.35
+    full_body_mouth_box = NormalizedBoundingBox(x1=0.43, y1=0.176, x2=0.52, y2=0.221)
+    assert fits_goggles_eye_region(person_box, full_body_mouth_box) is True
+
+    pipeline = PpePipeline.for_supplemental_profile(
+        "nov26-12", emit_negatives=True, allow_mask=True
+    )
+    tracked = IoUPersonTracker().update(
+        batch(
+            detection("Person", (0.30, 0.05, 0.65, 0.95), 0.93),
+            detection("Goggles", (0.43, 0.176, 0.52, 0.221), 0.48),
+        )
+    )
+    assert [(o.ppe_item, o.status) for o in pipeline.process(tracked, region())] == [
+        ("GOGGLES", "PRESENT")
+    ]
+
+
+def test_overhead_central_hand_gloves_abstains_under_coarse_crown_heuristic_known_limitation() -> (
+    None
+):
+    """Known limitation: Gloves guard is not hand-pose estimation; central overhead raised-hand or
+    cropped-head hand boxes falling inside the top-crown band abstain cleanly as UNKNOWN."""
+    person_box = NormalizedBoundingBox(x1=0.20, y1=0.10, x2=0.70, y2=0.95)
+    # Central overhead hand: y2 rel = (0.22 - 0.10) / 0.85 = 0.141 <= 0.18, relCx = 0.56
+    overhead_hand_box = NormalizedBoundingBox(x1=0.42, y1=0.11, x2=0.54, y2=0.22)
+    assert fits_gloves_hand_region(person_box, overhead_hand_box) is False
+
+    pipeline = PpePipeline.for_supplemental_profile(
+        "nov26-12", emit_negatives=True, allow_mask=True
+    )
+    tracked = IoUPersonTracker().update(
+        batch(
+            detection("Person", (0.20, 0.10, 0.70, 0.95), 0.92),
+            detection("Gloves", (0.42, 0.11, 0.54, 0.22), 0.82),
+        )
+    )
+    assert pipeline.process(tracked, region()) == ()
+
+    emit_missing = PpePipeline(
+        class_names_by_item={"GLOVES": ("Gloves",)},
+        missing_class_names_by_item={"GLOVES": ("NO-Gloves",)},
+        emit_missing=True,
+    )
+    assert emit_missing.process(tracked, region()) == ()

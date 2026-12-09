@@ -431,9 +431,9 @@ class PpePipeline:
             ((coverage, person),) = candidates
             if person.track_id not in eligible_track_ids:
                 continue
-            # Non-eye Goggles/NO-Goggles (mouth, chin, neck, chest, oversized face)
-            # and impossible Gloves/NO-Gloves (oversized torso or central head crown)
-            # abstain as UNKNOWN; never fabricate MISSING even under emit_missing=True.
+            # Coarse geometric localization guards (not face-landmark or hand-pose models):
+            # upper-half eye heuristic for Goggles and coarse size/top-crown heuristic for
+            # Gloves abstain out-of-region boxes to UNKNOWN without fabricating MISSING.
             if item == "GOGGLES" and not fits_goggles_eye_region(
                 person.bounding_box, detection.bounding_box, detection_center
             ):

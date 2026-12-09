@@ -110,10 +110,13 @@ def fits_goggles_eye_region(
     min_upper_half_coverage: float = GOGGLES_EYE_REGION_MIN_UPPER_HALF_COVERAGE,
     max_relative_height: float = GOGGLES_EYE_REGION_MAX_RELATIVE_HEIGHT,
 ) -> bool:
-    """Check whether a Goggles/NO-Goggles box plausibly sits in a person's upper eye region.
+    """Check whether a Goggles/NO-Goggles box passes coarse upper-half eye-region geometry.
 
-    Rejects mouth/chin/beard/neck/chest mislocalizations and oversized whole-face boxes that
-    dip heavily below the vertical midpoint of the owning person box.
+    Coarse geometric heuristic only (not face-landmark or model localization): rejects boxes
+    centered in the lower half of the person box or oversized boxes (``rel_h > 0.35``) on
+    close-up / upper-body framing. On full-body boxes (head + torso + legs), mouth/chin
+    mislocalizations still fall inside the upper 50% and require actual face landmarks or
+    model localization to filter reliably.
     """
 
     person_height = person_box.y2 - person_box.y1
@@ -141,10 +144,12 @@ def fits_gloves_hand_region(
     head_crown_min_relative_cx: float = GLOVES_HEAD_CROWN_MIN_RELATIVE_CX,
     head_crown_max_relative_cx: float = GLOVES_HEAD_CROWN_MAX_RELATIVE_CX,
 ) -> bool:
-    """Check whether a Gloves/NO-Gloves box plausibly covers a person's hand/wrist region.
+    """Check whether a Gloves/NO-Gloves box passes coarse hand-proportion and crown geometry.
 
-    Rejects oversized torso/whole-body boxes and central head-crown/helmet mislocalizations
-    while preserving raised hands, side/waist hands, and lower-body hands.
+    Coarse box-proportion and central top-crown geometric heuristic only, NOT hand-pose
+    estimation: rejects oversized torso/whole-body boxes and boxes wholly inside the central
+    top head crown, which can also abstain plausible overhead raised hands or tight
+    cropped-head hand scenarios to ``UNKNOWN`` while preserving lateral/waist/lower hands.
     """
 
     person_width = person_box.x2 - person_box.x1

@@ -12,9 +12,18 @@ from uuid import UUID
 from smartsite_ai.domain.mask_policy_configuration_bundle import MaskCameraPolicyConfigurationBundle
 from smartsite_ai.domain.policy_configuration_bundle import CameraPolicyConfigurationBundle
 from smartsite_ai.evidence.models import FrameBatchBindingError
-from smartsite_ai.inference.models import NormalizedDetection
+from smartsite_ai.inference.models import NormalizedBoundingBox, NormalizedDetection
 from smartsite_ai.inference.ppe_profiles import UNIFIED_PPE_15_PROFILE
-from smartsite_ai.pipelines._geometry import point_in_polygon, to_observation_bounding_box
+from smartsite_ai.pipelines._geometry import (
+    PPE_OWNER_MIN_COVERAGE,
+    box_center,
+    box_contains_point,
+    fits_gloves_hand_region,
+    fits_goggles_eye_region,
+    intersection_over_second,
+    point_in_polygon,
+    to_observation_bounding_box,
+)
 from smartsite_ai.pipelines.analysis_frame import AnalysisFrame, PreliminaryObjectFrame
 from smartsite_ai.processing_worker import validate_frame_batch_binding
 from smartsite_ai.runtime.jpeg_preview import thumbnail_dimensions
@@ -28,6 +37,8 @@ MAX_OVERLAY_MODEL_OBJECTS = 512
 _REQUIRED_CORE_PPE_KEYS = ("HARD_HAT", "SAFETY_VEST")
 _ALLOWED_PPE_ITEMS = frozenset({"HARD_HAT", "SAFETY_VEST", "GLOVES", "BOOTS", "GOGGLES"})
 PRELIMINARY_OBJECT_CLASS_IDS = frozenset({0, 1, 3, 5, 7, 9, 11, 13, 14})
+_GLOVES_PREVIEW_CLASS_IDS = frozenset({5, 6})
+_GOGGLES_PREVIEW_CLASS_IDS = frozenset({9, 10})
 _MAX_SESSION_FRONTIERS = 16
 
 
@@ -90,6 +101,89 @@ def _filter_preliminary_detections(
     ]
 
 
+def _extract_tracked_person_boxes(
+    item: AnalysisFrame | PreliminaryObjectFrame,
+) -> list[NormalizedBoundingBox]:
+    if not isinstance(item, AnalysisFrame) or item.observation is None:
+        return []
+    observations = getattr(item.observation, "observations", None)
+    if observations is None:
+        return []
+    boxes: list[NormalizedBoundingBox] = []
+    for obs in observations:
+        obs_type = obs.get("type") if isinstance(obs, dict) else getattr(obs, "type", None)
+        if obs_type != "PERSON":
+            continue
+        raw_box = (
+            obs.get("boundingBox") if isinstance(obs, dict) else getattr(obs, "bounding_box", None)
+        )
+        if raw_box is None:
+            continue
+        if isinstance(raw_box, dict):
+            if not _is_valid_normalized_box(raw_box):
+                continue
+            boxes.append(
+                NormalizedBoundingBox(
+                    x1=float(raw_box["x1"]),
+                    y1=float(raw_box["y1"]),
+                    x2=float(raw_box["x2"]),
+                    y2=float(raw_box["y2"]),
+                )
+            )
+            continue
+        x1 = getattr(raw_box, "x1", None)
+        y1 = getattr(raw_box, "y1", None)
+        x2 = getattr(raw_box, "x2", None)
+        y2 = getattr(raw_box, "y2", None)
+        if (
+            isinstance(x1, (int, float))
+            and isinstance(y1, (int, float))
+            and isinstance(x2, (int, float))
+            and isinstance(y2, (int, float))
+        ):
+            boxes.append(
+                NormalizedBoundingBox(
+                    x1=float(x1),
+                    y1=float(y1),
+                    x2=float(x2),
+                    y2=float(y2),
+                )
+            )
+    return boxes
+
+
+def _filter_preview_ppe_objects(
+    candidates: list[tuple[NormalizedDetection, str, dict[str, Any]]],
+    *,
+    owner_person_boxes: list[NormalizedBoundingBox],
+) -> list[tuple[NormalizedDetection, str, dict[str, Any]]]:
+    """Drop impossible person-owned Goggles/Gloves while preserving detached objects."""
+    if not owner_person_boxes:
+        return candidates
+    guarded: list[tuple[NormalizedDetection, str, dict[str, Any]]] = []
+    for det, name, box in candidates:
+        is_goggles = det.class_id in _GOGGLES_PREVIEW_CLASS_IDS
+        is_gloves = det.class_id in _GLOVES_PREVIEW_CLASS_IDS
+        if not is_goggles and not is_gloves:
+            guarded.append((det, name, box))
+            continue
+        center = box_center(det.bounding_box)
+        owners = [
+            person_box
+            for person_box in owner_person_boxes
+            if intersection_over_second(person_box, det.bounding_box) >= PPE_OWNER_MIN_COVERAGE
+            and box_contains_point(person_box, center)
+        ]
+        # Preserve detached-object semantics when no valid person owns the box.
+        # When one or more valid owners match, drop the PPE box only if it is
+        # spatially impossible for every owner's target body region.
+        region_check = fits_goggles_eye_region if is_goggles else fits_gloves_hand_region
+        if owners and not any(region_check(owner, det.bounding_box, center) for owner in owners):
+            continue
+        guarded.append((det, name, box))
+    return guarded
+
+
 def _validated_model_objects(
     item: AnalysisFrame | PreliminaryObjectFrame,
     *,
@@ -131,6 +225,29 @@ def _validated_model_objects(
             person_min_confidence=person_min_confidence,
             person_nms_iou_threshold=person_nms_iou_threshold,
         )
+    if item.enforce_ppe_spatial_guards:
+        tracked_boxes = _extract_tracked_person_boxes(item)
+        if tracked_boxes:
+            owner_person_boxes = tracked_boxes
+        else:
+            effective_min_conf = (
+                person_min_confidence
+                if person_min_confidence is not None
+                else (
+                    _validate_optional_unit_interval(
+                        item.person_min_confidence, "person_min_confidence"
+                    )
+                    if isinstance(item, AnalysisFrame)
+                    else None
+                )
+            )
+            owner_person_boxes = [
+                det.bounding_box
+                for det, _name, _box in filtered
+                if det.class_id == 0
+                and (effective_min_conf is None or float(det.confidence) >= effective_min_conf)
+            ]
+        filtered = _filter_preview_ppe_objects(filtered, owner_person_boxes=owner_person_boxes)
     detections = [
         {
             "classId": d.class_id,

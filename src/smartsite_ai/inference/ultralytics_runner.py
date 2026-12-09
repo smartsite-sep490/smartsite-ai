@@ -5,7 +5,7 @@ import hashlib
 import hmac
 import os
 import struct
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from importlib.metadata import version as distribution_version
 from math import isfinite
 from pathlib import Path
@@ -102,7 +102,9 @@ class UltralyticsYoloRunner:
             raise DetectorUnavailableError("Ultralytics provider prediction failed") from error
 
         try:
-            return _translate_first_result(results, artifact)
+            return _translate_first_result(
+                results, artifact, expected_shape=(frame.height, frame.width)
+            )
         except InferenceResultError:
             raise
         except Exception as error:
@@ -260,12 +262,36 @@ def _bgr_image(frame: FrameEnvelope) -> object:
     return np.frombuffer(frame.buffer, dtype=np.uint8).reshape((frame.height, frame.width, 3))
 
 
+def _validate_result_orig_shape(first_result: object, expected_shape: tuple[int, int]) -> None:
+    orig_shape = getattr(first_result, "orig_shape", None)
+    if orig_shape is None:
+        return
+    if (
+        not isinstance(orig_shape, Sequence)
+        or isinstance(orig_shape, (str, bytes, bytearray))
+        or len(orig_shape) != 2
+    ):
+        raise InferenceResultError(
+            "Ultralytics provider result orig_shape must be a (height, width) pair"
+        )
+    parsed_shape = tuple(_integral_value(dim, "orig_shape dimension") for dim in orig_shape)
+    if parsed_shape != expected_shape:
+        raise InferenceResultError(
+            "Ultralytics provider result shape disagrees with source frame dimensions"
+        )
+
+
 def _translate_first_result(
-    results: object, artifact: VerifiedModelArtifact
+    results: object,
+    artifact: VerifiedModelArtifact,
+    *,
+    expected_shape: tuple[int, int] | None = None,
 ) -> tuple[RawYoloDetection, ...]:
     first_result = next(iter(results), None)
     if first_result is None:
         return ()
+    if expected_shape is not None:
+        _validate_result_orig_shape(first_result, expected_shape)
 
     boxes = first_result.boxes
     if boxes is None:
@@ -296,16 +322,20 @@ def _translate_first_result(
     return tuple(rows)
 
 
-def _class_id(value: object) -> int:
+def _integral_value(value: object, label: str) -> int:
     if isinstance(value, bool):
-        raise InferenceResultError("Ultralytics provider class ID must be an integer")
+        raise InferenceResultError(f"Ultralytics provider {label} must be an integer")
     try:
         numeric_value = float(value)
     except (TypeError, ValueError) as error:
-        raise InferenceResultError("Ultralytics provider class ID must be an integer") from error
+        raise InferenceResultError(f"Ultralytics provider {label} must be an integer") from error
     if not isfinite(numeric_value) or not numeric_value.is_integer():
-        raise InferenceResultError("Ultralytics provider class ID must be an integer")
+        raise InferenceResultError(f"Ultralytics provider {label} must be an integer")
     return int(numeric_value)
+
+
+def _class_id(value: object) -> int:
+    return _integral_value(value, "class ID")
 
 
 def _finite_float(value: object, label: str) -> float:
@@ -397,7 +427,9 @@ class UltralyticsYoloePresentOnlyRunner:
         except Exception as error:
             raise DetectorUnavailableError("Ultralytics YOLOE prediction failed") from error
         try:
-            return _translate_first_result(results, artifact)
+            return _translate_first_result(
+                results, artifact, expected_shape=(frame.height, frame.width)
+            )
         except InferenceResultError:
             raise
         except Exception as error:

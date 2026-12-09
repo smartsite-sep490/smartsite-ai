@@ -14,7 +14,7 @@ from smartsite_ai.domain.tracked_observations import (
     MaskCameraPpeObservation,
     RegionalSupplementalPpeObservation,
 )
-from smartsite_ai.inference.models import NormalizedBoundingBox, NormalizedDetection
+from smartsite_ai.inference.models import NormalizedDetection
 from smartsite_ai.inference.ppe_profiles import (
     LEGACY_PPE_5_PROFILE,
     NATIVE_PPE_10_PROFILE,
@@ -25,10 +25,12 @@ from smartsite_ai.inference.ppe_profiles import (
 from smartsite_ai.pipelines._geometry import (
     bottom_center,
     box_center,
+    box_contains_point,
+    fits_gloves_hand_region,
+    fits_goggles_eye_region,
     intersection_over_second,
     point_in_polygon,
     to_observation_bounding_box,
-    upper_half_box,
 )
 from smartsite_ai.tracking.models import TrackedFrame, TrackedPerson
 
@@ -58,6 +60,10 @@ class PpePipeline:
     A ``None`` class map selects defaults; an explicit empty map disables that
     evidence family. Empty positive and negative maps disable all PPE emission.
     """
+
+    _EDGE_CLIP_MARGIN: Final[float] = 0.02
+    _MINIMUM_EDGE_CLIPPED_PERSON_HEIGHT: Final[float] = 0.20
+    _MINIMUM_EDGE_CLIPPED_PERSON_AREA: Final[float] = 0.025
 
     def __init__(
         self,
@@ -364,8 +370,15 @@ class PpePipeline:
                 association = associations.get(key)
                 if association is not None:
                     status, detection = association
+                    if status == "MISSING" and not self._is_observable_for_missing(person):
+                        continue
                     yield person.track_id, item, status, detection
-                elif item != "MASK" and self._emit_missing and self._is_observable(person):
+                elif (
+                    item != "MASK"
+                    and self._emit_missing
+                    and self._is_observable(person)
+                    and self._is_observable_for_missing(person)
+                ):
                     yield person.track_id, item, "MISSING", None
 
     def _associate(
@@ -387,6 +400,7 @@ class PpePipeline:
         ] = {}
         eligible_track_ids = {person.track_id for person in eligible_people}
         conflicted: set[tuple[int, PpeEvidenceItem]] = set()
+        abstained_spatial: set[tuple[int, PpeEvidenceItem]] = set()
         mapping = self._class_to_observation if class_mapping is None else class_mapping
         for detection_index, detection in enumerate(tracked_frame.batch.detections):
             observation = mapping.get(detection.class_name.casefold())
@@ -401,7 +415,7 @@ class PpePipeline:
                 coverage = intersection_over_second(person.bounding_box, detection.bounding_box)
                 if coverage < self._minimum_association_coverage:
                     continue
-                if not _contains(person.bounding_box, detection_center):
+                if not box_contains_point(person.bounding_box, detection_center):
                     continue
                 candidates.append((coverage, person))
 
@@ -417,16 +431,18 @@ class PpePipeline:
             ((coverage, person),) = candidates
             if person.track_id not in eligible_track_ids:
                 continue
-            # Lower-half NO-Goggles boxes (mouth/beard/torso) remain UNKNOWN.
-            # This guards vertical localization only; positive Goggles and extreme
-            # head-only crops with eyes below the box midpoint remain out of scope.
-            if (
-                item == "GOGGLES"
-                and status == "MISSING"
-                and not self._fits_upper_half(
-                    person.bounding_box, detection.bounding_box, detection_center
-                )
+            # Coarse geometric localization guards (not face-landmark or hand-pose models):
+            # upper-half eye heuristic for Goggles and coarse size/top-crown heuristic for
+            # Gloves abstain out-of-region boxes to UNKNOWN without fabricating MISSING.
+            if item == "GOGGLES" and not fits_goggles_eye_region(
+                person.bounding_box, detection.bounding_box, detection_center
             ):
+                abstained_spatial.add((person.track_id, item))
+                continue
+            if item == "GLOVES" and not fits_gloves_hand_region(
+                person.bounding_box, detection.bounding_box, detection_center
+            ):
+                abstained_spatial.add((person.track_id, item))
                 continue
             status_key = (person.track_id, item, status)
             candidate = (coverage, detection.confidence, -detection_index, detection)
@@ -452,20 +468,11 @@ class PpePipeline:
             elif len(statuses) > 1:
                 conflicted.add((track_id, item))
 
-        return result, conflicted
+        for key in abstained_spatial:
+            if key not in result:
+                conflicted.add(key)
 
-    def _fits_upper_half(
-        self,
-        person_box: NormalizedBoundingBox,
-        detection_box: NormalizedBoundingBox,
-        detection_center: tuple[float, float],
-    ) -> bool:
-        upper_half = upper_half_box(person_box)
-        return (
-            _contains(upper_half, detection_center)
-            and intersection_over_second(upper_half, detection_box)
-            >= self._minimum_association_coverage
-        )
+        return result, conflicted
 
     def _is_observable(self, person: TrackedPerson) -> bool:
         box = person.bounding_box
@@ -475,6 +482,27 @@ class PpePipeline:
             and box.x2 < 1.0
             and box.y2 < 1.0
             and box.y2 - box.y1 >= self._minimum_observable_person_height
+        )
+
+    def _is_observable_for_missing(self, person: TrackedPerson) -> bool:
+        """Require an observable body area before emitting explicit MISSING verdicts."""
+        box = person.bounding_box
+        width = box.x2 - box.x1
+        height = box.y2 - box.y1
+        if height < self._minimum_observable_person_height:
+            return False
+        edge_clipped = (
+            box.x1 <= self._EDGE_CLIP_MARGIN
+            or box.y1 <= self._EDGE_CLIP_MARGIN
+            or box.x2 >= 1.0 - self._EDGE_CLIP_MARGIN
+            or box.y2 >= 1.0 - self._EDGE_CLIP_MARGIN
+        )
+        return not (
+            edge_clipped
+            and (
+                height < self._MINIMUM_EDGE_CLIPPED_PERSON_HEIGHT
+                or width * height < self._MINIMUM_EDGE_CLIPPED_PERSON_AREA
+            )
         )
 
     @staticmethod
@@ -496,12 +524,6 @@ class PpePipeline:
                 detection.bounding_box
             ).to_wire_dict()
         return payload
-
-
-def _contains(box: NormalizedBoundingBox, point: tuple[float, float]) -> bool:
-    x = point[0]
-    y = point[1]
-    return box.x1 <= x <= box.x2 and box.y1 <= y <= box.y2
 
 
 __all__ = [

@@ -1118,6 +1118,12 @@ class HeadlessCameraProcessingWorker:
                         occupied_zone_regions=frozenset(occupied_zone_regions),
                         zone_anchor=getattr(self._pipeline, "zone_anchor", "BOTTOM_CENTER"),
                         raw_detections=batch if self._experimental_object_preview else None,
+                        enforce_ppe_spatial_guards=True,
+                        person_min_confidence=getattr(
+                            getattr(self._pipeline, "_tracker", None),
+                            "_new_track_confidence",
+                            None,
+                        ),
                     )
                 )
             except Exception:

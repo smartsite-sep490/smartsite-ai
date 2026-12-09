@@ -21,6 +21,8 @@ class AnalysisFrame:
     occupied_zone_regions: frozenset[tuple[int, str]] = frozenset()
     zone_anchor: Literal["BOTTOM_CENTER", "BOX_CENTER"] = "BOTTOM_CENTER"
     raw_detections: DetectionBatch | None = None
+    enforce_ppe_spatial_guards: bool = False
+    person_min_confidence: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,3 +36,4 @@ class PreliminaryObjectFrame:
     zone_anchor: Literal["BOTTOM_CENTER", "BOX_CENTER"] = "BOTTOM_CENTER"
     person_min_confidence: float | None = None
     person_nms_iou_threshold: float | None = 0.5
+    enforce_ppe_spatial_guards: bool = False

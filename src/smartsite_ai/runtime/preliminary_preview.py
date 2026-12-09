@@ -255,6 +255,7 @@ class PreliminaryObjectPreviewWorker:
                 zone_anchor=self._zone_anchor,
                 person_min_confidence=self._person_min_confidence,
                 person_nms_iou_threshold=self._person_nms_iou_threshold,
+                enforce_ppe_spatial_guards=True,
             )
         )
         self.completed_previews += 1

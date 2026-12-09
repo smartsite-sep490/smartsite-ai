@@ -84,9 +84,113 @@ def _point_on_segment(
     )
 
 
+PPE_OWNER_MIN_COVERAGE = 0.25
+GOGGLES_EYE_REGION_MIN_UPPER_HALF_COVERAGE = 0.75
+GOGGLES_EYE_REGION_MAX_RELATIVE_HEIGHT = 0.35
+GLOVES_HAND_REGION_MAX_RELATIVE_WIDTH = 0.60
+GLOVES_HAND_REGION_MAX_RELATIVE_HEIGHT = 0.45
+GLOVES_HAND_REGION_MAX_RELATIVE_AREA = 0.22
+GLOVES_HEAD_CROWN_MAX_RELATIVE_Y2 = 0.18
+GLOVES_HEAD_CROWN_MIN_RELATIVE_CX = 0.20
+GLOVES_HEAD_CROWN_MAX_RELATIVE_CX = 0.80
+
+
+def box_contains_point(box: NormalizedBoundingBox, point: tuple[float, float]) -> bool:
+    """Return whether a normalized point lies inside or on the boundary of ``box``."""
+
+    x, y = point
+    return box.x1 <= x <= box.x2 and box.y1 <= y <= box.y2
+
+
+def fits_goggles_eye_region(
+    person_box: NormalizedBoundingBox,
+    detection_box: NormalizedBoundingBox,
+    detection_center: tuple[float, float] | None = None,
+    *,
+    min_upper_half_coverage: float = GOGGLES_EYE_REGION_MIN_UPPER_HALF_COVERAGE,
+    max_relative_height: float = GOGGLES_EYE_REGION_MAX_RELATIVE_HEIGHT,
+) -> bool:
+    """Check whether a Goggles/NO-Goggles box passes coarse upper-half eye-region geometry.
+
+    Coarse geometric heuristic only (not face-landmark or model localization): rejects boxes
+    centered in the lower half of the person box or oversized boxes (``rel_h > 0.35``) on
+    close-up / upper-body framing. On full-body boxes (head + torso + legs), mouth/chin
+    mislocalizations still fall inside the upper 50% and require actual face landmarks or
+    model localization to filter reliably.
+    """
+
+    person_height = person_box.y2 - person_box.y1
+    if person_height <= 0.0:
+        return False
+    center = box_center(detection_box) if detection_center is None else detection_center
+    upper_half = upper_half_box(person_box)
+    relative_height = (detection_box.y2 - detection_box.y1) / person_height
+    return (
+        box_contains_point(upper_half, center)
+        and intersection_over_second(upper_half, detection_box) >= min_upper_half_coverage
+        and relative_height <= max_relative_height
+    )
+
+
+def fits_gloves_hand_region(
+    person_box: NormalizedBoundingBox,
+    detection_box: NormalizedBoundingBox,
+    detection_center: tuple[float, float] | None = None,
+    *,
+    max_relative_width: float = GLOVES_HAND_REGION_MAX_RELATIVE_WIDTH,
+    max_relative_height: float = GLOVES_HAND_REGION_MAX_RELATIVE_HEIGHT,
+    max_relative_area: float = GLOVES_HAND_REGION_MAX_RELATIVE_AREA,
+    head_crown_max_relative_y2: float = GLOVES_HEAD_CROWN_MAX_RELATIVE_Y2,
+    head_crown_min_relative_cx: float = GLOVES_HEAD_CROWN_MIN_RELATIVE_CX,
+    head_crown_max_relative_cx: float = GLOVES_HEAD_CROWN_MAX_RELATIVE_CX,
+) -> bool:
+    """Check whether a Gloves/NO-Gloves box passes coarse hand-proportion and crown geometry.
+
+    Coarse box-proportion and central top-crown geometric heuristic only, NOT hand-pose
+    estimation: rejects oversized torso/whole-body boxes and boxes wholly inside the central
+    top head crown, which can also abstain plausible overhead raised hands or tight
+    cropped-head hand scenarios to ``UNKNOWN`` while preserving lateral/waist/lower hands.
+    """
+
+    person_width = person_box.x2 - person_box.x1
+    person_height = person_box.y2 - person_box.y1
+    if person_width <= 0.0 or person_height <= 0.0:
+        return False
+    center = box_center(detection_box) if detection_center is None else detection_center
+    if not box_contains_point(person_box, center):
+        return False
+    relative_width = (detection_box.x2 - detection_box.x1) / person_width
+    relative_height = (detection_box.y2 - detection_box.y1) / person_height
+    relative_area = relative_width * relative_height
+    if (
+        relative_width > max_relative_width
+        or relative_height > max_relative_height
+        or relative_area > max_relative_area
+    ):
+        return False
+    relative_cx = (center[0] - person_box.x1) / person_width
+    relative_y2 = (detection_box.y2 - person_box.y1) / person_height
+    return not (
+        relative_y2 <= head_crown_max_relative_y2
+        and head_crown_min_relative_cx <= relative_cx <= head_crown_max_relative_cx
+    )
+
+
 __all__ = [
+    "GLOVES_HAND_REGION_MAX_RELATIVE_AREA",
+    "GLOVES_HAND_REGION_MAX_RELATIVE_HEIGHT",
+    "GLOVES_HAND_REGION_MAX_RELATIVE_WIDTH",
+    "GLOVES_HEAD_CROWN_MAX_RELATIVE_CX",
+    "GLOVES_HEAD_CROWN_MAX_RELATIVE_Y2",
+    "GLOVES_HEAD_CROWN_MIN_RELATIVE_CX",
+    "GOGGLES_EYE_REGION_MAX_RELATIVE_HEIGHT",
+    "GOGGLES_EYE_REGION_MIN_UPPER_HALF_COVERAGE",
+    "PPE_OWNER_MIN_COVERAGE",
     "bottom_center",
     "box_center",
+    "box_contains_point",
+    "fits_gloves_hand_region",
+    "fits_goggles_eye_region",
     "intersection_over_second",
     "point_in_polygon",
     "to_observation_bounding_box",

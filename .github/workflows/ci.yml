@@ -50,11 +50,12 @@ jobs:
           activation_commit=$(python -c 'import json; print(json.load(open("contracts/metadata.json"))["cameraSourceActivationState"]["sourceCommitSha"])')
           mask_commit=$(python -c 'import json; print(json.load(open("contracts/metadata.json"))["maskVersionedContracts"]["sourceCommitSha"])')
           preview_v2_commit=$(python -c 'import json; print(json.load(open("contracts/metadata.json"))["cameraObjectPreviewV2"]["sourceCommitSha"])')
+          safety_face_drain_commit=$(python -c 'import json; print(json.load(open("contracts/metadata.json"))["safetyFaceWorkerDrain"]["sourceCommitSha"])')
           source_checkout="$RUNNER_TEMP/smartsite-contract-source"
           git init --quiet "$source_checkout"
           # Fetch every immutable source in one operation, avoiding repeated shallow
           # boundary updates. Every comparison below still selects its exact SHA.
-          mapfile -t source_commits < <(printf '%s\n' "$source_commit" "$policy_commit" "$tracked_commit" "$evidence_commit" "$delivery_commit" "$activation_commit" "$mask_commit" "$preview_v2_commit" | sort -u)
+          mapfile -t source_commits < <(printf '%s\n' "$source_commit" "$policy_commit" "$tracked_commit" "$evidence_commit" "$delivery_commit" "$activation_commit" "$mask_commit" "$preview_v2_commit" "$safety_face_drain_commit" | sort -u)
           git -C "$source_checkout" fetch --quiet --depth=1 "https://github.com/${source_repository}.git" "${source_commits[@]}"
           git -C "$source_checkout" show "${source_commit}:contracts/schemas/v1/technical-observation-event.json" > "$RUNNER_TEMP/source-schema.json"
           git -C "$source_checkout" show "${source_commit}:contracts/test/golden-vectors.json" > "$RUNNER_TEMP/source-golden-vectors.json"
@@ -114,6 +115,12 @@ jobs:
             git -C "$source_checkout" show "${preview_v2_commit}:${preview_v2_path}" > "$RUNNER_TEMP/source-preview-v2-bytes"
             cmp "$preview_v2_path" "$RUNNER_TEMP/source-preview-v2-bytes"
           done
+          for safety_face_drain_path in \
+            contracts/schemas/v1/safety-face-worker-drain.json \
+            contracts/schemas/v1/worker-event-delivery-context.json; do
+            git -C "$source_checkout" show "${safety_face_drain_commit}:${safety_face_drain_path}" > "$RUNNER_TEMP/source-safety-face-drain-bytes"
+            cmp "$safety_face_drain_path" "$RUNNER_TEMP/source-safety-face-drain-bytes"
+          done
       - name: Lint, format and test
         run: |
           uv run --frozen ruff check .
@@ -156,6 +163,8 @@ jobs:
           assert "smartsite_ai/contracts/camera-object-preview-v2.md" in names
           assert "smartsite_ai/contracts/src/camera-preview.ts" in names
           assert "smartsite_ai/contracts/test/camera-object-preview.test.ts" in names
+          assert "smartsite_ai/contracts/schemas/v1/safety-face-worker-drain.json" in names
+          assert "smartsite_ai/contracts/schemas/v1/worker-event-delivery-context.json" in names
           PY
       - name: Verify minimal runtime package
         run: |

@@ -64,84 +64,15 @@ BUNDLE_SHA = "a" * 64
 GEN_SECRET = "synthetic_gen_secret_0123456789abcdefghijkl"
 SERVICE_TOKEN = "synthetic-backend-service-token-0123456789"
 
-# Canonical draft schemas (matching smartsite contracts/schemas/v1/safety-face-worker-drain.json
-# and worker-event-delivery-context.json prior to final post-merge vendoring).
-_DELIVERY_CONTEXT_SCHEMA: dict[str, Any] = {
-    "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "https://smartsite.local/contracts/v1/worker-event-delivery-context.json",
-    "title": "WorkerEventDeliveryContext",
-    "type": "object",
-    "additionalProperties": False,
-    "required": [
-        "schemaVersion",
-        "cameraId",
-        "workerGenerationId",
-        "streamSessionId",
-        "configurationVersion",
-        "bundleSha256",
-        "viewRevision",
-        "receiptCommandId",
-        "sourceKind",
-    ],
-    "properties": {
-        "schemaVersion": {"const": "1.0.0"},
-        "cameraId": {"$ref": "#/$defs/uuid"},
-        "workerGenerationId": {"$ref": "#/$defs/uuid"},
-        "streamSessionId": {"$ref": "#/$defs/uuid"},
-        "configurationVersion": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
-        "bundleSha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
-        "viewRevision": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
-        "receiptCommandId": {"$ref": "#/$defs/uuid"},
-        "sourceKind": {"enum": ["LIVE", "REPLAY"]},
-    },
-    "$defs": {
-        "uuid": {
-            "type": "string",
-            "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
-        }
-    },
-}
-
-_SAFETY_FACE_DRAIN_SCHEMA: dict[str, Any] = {
-    "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "https://smartsite.local/contracts/v1/safety-face-worker-drain.json",
-    "title": "SafetyFaceWorkerDrain",
-    "$defs": {
-        "request": {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["schemaVersion", "siteId", "context"],
-            "properties": {
-                "schemaVersion": {"const": "1.0.0"},
-                "siteId": {"type": "string", "format": "uuid"},
-                "context": {
-                    "allOf": [
-                        {"$ref": "worker-event-delivery-context.json"},
-                        {"properties": {"sourceKind": {"const": "LIVE"}}},
-                    ]
-                },
-            },
-        },
-        "response": {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["schemaVersion", "state", "processed"],
-            "properties": {
-                "schemaVersion": {"const": "1.0.0"},
-                "state": {"enum": ["DISABLED", "IDLE", "BUSY", "PROCESSED"]},
-                "processed": {"type": "integer", "minimum": 0, "maximum": 1},
-            },
-            "allOf": [
-                {
-                    "if": {"properties": {"state": {"const": "PROCESSED"}}},
-                    "then": {"properties": {"processed": {"const": 1}}},
-                    "else": {"properties": {"processed": {"const": 0}}},
-                }
-            ],
-        },
-    },
-    "$ref": "#/$defs/request",
-}
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_DELIVERY_CONTEXT_SCHEMA: dict[str, Any] = json.loads(
+    (_REPO_ROOT / "contracts/schemas/v1/worker-event-delivery-context.json").read_text(
+        encoding="utf-8"
+    )
+)
+_SAFETY_FACE_DRAIN_SCHEMA: dict[str, Any] = json.loads(
+    (_REPO_ROOT / "contracts/schemas/v1/safety-face-worker-drain.json").read_text(encoding="utf-8")
+)
 
 
 def _schema_registry() -> Registry:

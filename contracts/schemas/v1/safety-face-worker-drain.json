@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://smartsite.local/contracts/v1/safety-face-worker-drain.json",
+  "title": "SafetyFaceWorkerDrain",
+  "$defs": {
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "siteId", "context"],
+      "properties": {
+        "schemaVersion": { "const": "1.0.0" },
+        "siteId": { "type": "string", "format": "uuid" },
+        "context": {
+          "allOf": [
+            { "$ref": "worker-event-delivery-context.json" },
+            { "properties": { "sourceKind": { "const": "LIVE" } } }
+          ]
+        }
+      }
+    },
+    "response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "state", "processed"],
+      "properties": {
+        "schemaVersion": { "const": "1.0.0" },
+        "state": { "enum": ["DISABLED", "IDLE", "BUSY", "PROCESSED"] },
+        "processed": { "type": "integer", "minimum": 0, "maximum": 1 }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "state": { "const": "PROCESSED" } } },
+          "then": { "properties": { "processed": { "const": 1 } } },
+          "else": { "properties": { "processed": { "const": 0 } } }
+        }
+      ]
+    }
+  },
+  "$ref": "#/$defs/request"
+}

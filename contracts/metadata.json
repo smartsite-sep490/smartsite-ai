@@ -165,5 +165,16 @@
     "testPath": "contracts/test/camera-object-preview.test.ts",
     "sourceTestPath": "contracts/test/camera-object-preview.test.ts",
     "testSha256": "2b5cd319cf042acd2942fa868bc99f4dac4eb981a2cc188d91c9684ca63d106b"
+  },
+  "safetyFaceWorkerDrain": {
+    "schemaVersion": "1.0.0",
+    "sourceRepository": "smartsite-sep490/smartsite",
+    "sourceCommitSha": "ac07e6ffb3074ed7ab3d2fc9813109fd4e9fd3ed",
+    "path": "contracts/schemas/v1/safety-face-worker-drain.json",
+    "sourcePath": "contracts/schemas/v1/safety-face-worker-drain.json",
+    "schemaSha256": "585a438b5669429b69746d1f529af473994062b61d2cd6a1ad85bbd9e0076bba",
+    "deliveryContextPath": "contracts/schemas/v1/worker-event-delivery-context.json",
+    "sourceDeliveryContextPath": "contracts/schemas/v1/worker-event-delivery-context.json",
+    "deliveryContextSha256": "bcaaee2aab62bcecdc409e23c1362163adf0ba15a76432b353c9a2ab73ea736c"
   }
 }

@@ -1,5 +1,6 @@
 """Draft control types; canonical Backend schemas are not vendored here yet."""
 
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -31,6 +32,16 @@ class ResumePrepare(_FrozenBoundary):
     expectedRevision: int = Field(ge=0, le=2**53 - 1)
     generationBinding: ResumeBinding
     configuration: ResumeConfiguration
+    expectedRuntimeState: Literal["EXITED"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @field_validator("expectedRuntimeState", mode="before")
+    @classmethod
+    def explicit_exit_guard(cls, value: object) -> object:
+        if value is None:
+            raise ValueError("Expected runtime state must be EXITED when provided")
+        return value
 
     @field_validator("commandId")
     @classmethod

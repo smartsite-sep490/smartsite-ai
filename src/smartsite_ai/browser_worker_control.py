@@ -21,6 +21,7 @@ from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
 from uuid import UUID
 
+import anyio
 import httpx
 import websockets
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
@@ -1447,6 +1448,72 @@ def parse_realtime_media_query(
     return camera, params
 
 
+_MEDIA_PROXY_CLOSE_TIMEOUT_SECONDS = 5.0
+
+
+def _log_media_proxy_disconnect(
+    *,
+    camera_id: str,
+    generation_id: str,
+    operation: str,
+    error_type: str,
+) -> None:
+    """Emit a sanitized structured warning when an active media stream disconnects."""
+    with suppress(Exception):
+        payload: dict[str, str] = {
+            "event": "browser_media_proxy_upstream_disconnected",
+            "timestamp": _format_utc_ms(datetime.now(UTC)),
+            "cameraId": camera_id,
+            "generationId": generation_id,
+            "operation": operation,
+            "errorType": error_type,
+        }
+        _LOGGER.warning("%s", json.dumps(payload, separators=(",", ":")), extra=payload)
+
+
+async def _close_media_proxy_resources(
+    upstream: httpx.Response,
+    client: httpx.AsyncClient,
+) -> None:
+    """Drain upstream and HTTP client closes despite AnyIO or raw asyncio task cancellation.
+
+    Imports `anyio` directly (already locked via FastAPI/Starlette; no dependency change) to
+    shield against AnyIO CancelScope cancellation while awaiting a single owned cleanup Task
+    under `asyncio.shield` against repeated raw `Task.cancel()` calls. Per-resource
+    `asyncio.wait_for` bounds are cooperative async timeouts, not native blocking preemption.
+    """
+    timeout = _MEDIA_PROXY_CLOSE_TIMEOUT_SECONDS
+
+    async def _drain() -> None:
+        try:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(upstream.aclose(), timeout=timeout)
+        finally:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(client.aclose(), timeout=timeout)
+
+    cleanup = asyncio.create_task(_drain())
+    interrupted = False
+    try:
+        with anyio.CancelScope(shield=True):
+            while True:
+                try:
+                    await asyncio.shield(cleanup)
+                    break
+                except asyncio.CancelledError:
+                    if cleanup.cancelled():
+                        raise
+                    interrupted = True
+    finally:
+        if cleanup.done():
+            if not cleanup.cancelled():
+                cleanup.exception()
+        else:
+            cleanup.cancel()
+    if interrupted:
+        raise asyncio.CancelledError
+
+
 async def proxy_browser_media(
     manager: BrowserWorkerHostManager,
     preview_token: SecretStr,
@@ -1501,9 +1568,16 @@ async def proxy_browser_media(
         try:
             async for chunk in upstream.aiter_bytes():
                 yield chunk
+        except (httpx.HTTPError, TimeoutError) as exc:
+            _log_media_proxy_disconnect(
+                camera_id=camera_id,
+                generation_id=generation_id,
+                operation=operation,
+                error_type=type(exc).__name__,
+            )
+            return
         finally:
-            await upstream.aclose()
-            await client.aclose()
+            await _close_media_proxy_resources(upstream, client)
 
     forwarded_headers = {
         "Cache-Control": "no-store",

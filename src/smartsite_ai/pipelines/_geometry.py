@@ -202,8 +202,6 @@ def _point_on_segment(
 
 
 PPE_OWNER_MIN_COVERAGE = 0.25
-BOOTS_FOOT_REGION_MIN_LOWER_HALF_COVERAGE = 0.75
-BOOTS_FOOT_REGION_MAX_RELATIVE_HEIGHT = 0.45
 GOGGLES_EYE_REGION_MIN_UPPER_HALF_COVERAGE = 0.75
 GOGGLES_EYE_REGION_MAX_RELATIVE_HEIGHT = 0.35
 GLOVES_HAND_REGION_MAX_RELATIVE_WIDTH = 0.60
@@ -299,34 +297,23 @@ def fits_boots_foot_region(
     person_box: NormalizedBoundingBox,
     detection_box: NormalizedBoundingBox,
     detection_center: tuple[float, float] | None = None,
-    *,
-    min_lower_half_coverage: float = BOOTS_FOOT_REGION_MIN_LOWER_HALF_COVERAGE,
-    max_relative_height: float = BOOTS_FOOT_REGION_MAX_RELATIVE_HEIGHT,
 ) -> bool:
-    """Check whether a Boots/NO-Boots box passes coarse lower-body foot-region geometry.
+    """Check whether a Boots/NO-Boots box center lies in the owner's lower half.
 
-    Coarse geometric heuristic only (not ankle/foot pose estimation): rejects boxes
-    centered in the upper half of the person box (head/chest/torso hallucinations) or
-    oversized boxes (``rel_h > 0.45``), abstaining them cleanly to ``UNKNOWN`` while
-    preserving standing, calf-high, crouched, and bottom-edge full-body boots.
+    Minimal upper-body guard only (not foot-pose estimation and not proof that feet
+    are observable on a bottom-clipped webcam crop): rejects anatomically implausible
+    boxes centered strictly in the upper half (head/chest/upper torso) symmetrically
+    for ``PRESENT`` and ``MISSING`` without unmeasured height or coverage thresholds
+    that can drop seated, crouched, or knee-raised boots.
     """
 
-    person_height = person_box.y2 - person_box.y1
-    if person_height <= 0.0:
+    if person_box.y2 <= person_box.y1:
         return False
     center = box_center(detection_box) if detection_center is None else detection_center
-    lower_half = lower_half_box(person_box)
-    relative_height = (detection_box.y2 - detection_box.y1) / person_height
-    return (
-        box_contains_point(lower_half, center)
-        and intersection_over_second(lower_half, detection_box) >= min_lower_half_coverage
-        and relative_height <= max_relative_height
-    )
+    return box_contains_point(lower_half_box(person_box), center)
 
 
 __all__ = [
-    "BOOTS_FOOT_REGION_MAX_RELATIVE_HEIGHT",
-    "BOOTS_FOOT_REGION_MIN_LOWER_HALF_COVERAGE",
     "GLOVES_HAND_REGION_MAX_RELATIVE_AREA",
     "GLOVES_HAND_REGION_MAX_RELATIVE_HEIGHT",
     "GLOVES_HAND_REGION_MAX_RELATIVE_WIDTH",

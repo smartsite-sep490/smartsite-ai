@@ -1,8 +1,9 @@
-"""RED/GREEN regressions for bounded BOOTS/NO-Boots upper-body spatial guard."""
+"""RED/GREEN regressions for minimal upper-body BOOTS/NO-Boots spatial guard."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
 
 import pytest
@@ -43,34 +44,21 @@ def _det(
     )
 
 
-def _full_frame_configuration(version: int = 1) -> CameraRegionConfiguration:
+def _full_frame_cfg() -> CameraRegionConfiguration:
     return CameraRegionConfiguration.model_validate(
         {
             "schemaVersion": "1.0.0",
-            "configurationVersion": version,
+            "configurationVersion": 1,
             "cameraExternalId": "CAM-GATE-01",
             "regions": (
                 {
                     "regionId": REGION_ID,
-                    "geometryVersion": version,
+                    "geometryVersion": 1,
                     "coordinateSpace": "NORMALIZED_0_1",
                     "polygon": {"coordinates": ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))},
                 },
             ),
         }
-    )
-
-
-def _frame(width: int, height: int, *, seq: int = 1) -> FrameEnvelope:
-    return FrameEnvelope(
-        stream_id="boots-localization-guard",
-        session_id=SESSION_ID,
-        camera_external_id="CAM-GATE-01",
-        captured_at=datetime(2026, 12, 10, 4, 30, tzinfo=UTC),
-        width=width,
-        height=height,
-        sequence_number=seq,
-        payload=bytes(width * height * 3),
     )
 
 
@@ -81,8 +69,16 @@ def _frame_and_batch(
     height: int = 480,
     seq: int = 10,
 ) -> tuple[FrameEnvelope, CameraRegionConfiguration, DetectionBatch]:
-    configuration = _full_frame_configuration()
-    frame = _frame(width, height, seq=seq)
+    frame = FrameEnvelope(
+        stream_id="boots-localization-guard",
+        session_id=SESSION_ID,
+        camera_external_id="CAM-GATE-01",
+        captured_at=datetime(2026, 12, 10, 4, 30, tzinfo=UTC),
+        width=width,
+        height=height,
+        sequence_number=seq,
+        payload=bytes(width * height * 3),
+    )
     det_batch = DetectionBatch.from_frame(
         frame,
         model_artifact_id="nov26-balance-only-12class-20ep",
@@ -90,28 +86,45 @@ def _frame_and_batch(
         model_sha256="c" * 64,
         detections=detections,
     )
-    return frame, configuration, det_batch
+    return frame, _full_frame_cfg(), det_batch
+
+
+def _guarded_tracked_previews(
+    frame: FrameEnvelope,
+    cfg: CameraRegionConfiguration,
+    det_batch: DetectionBatch,
+    *,
+    observation: Any = None,
+    person_min_confidence: float | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    af = AnalysisFrame(
+        frame=frame,
+        observation=observation,
+        configuration=cfg,
+        ppe_region_id=REGION_ID,
+        confirmed_ppe_items=frozenset(),
+        raw_detections=det_batch,
+        enforce_ppe_spatial_guards=True,
+        person_min_confidence=person_min_confidence,
+    )
+    return (
+        encode_analysis_frame(af),
+        encode_overlay_metadata(af),
+        encode_overlay_metadata_v2_tracked(af),
+    )
 
 
 @pytest.mark.parametrize("label", ["Boots", "NO-Boots"])
 @pytest.mark.parametrize(
     ("case_label", "person_bounds", "boots_bounds"),
     [
-        # Webcam bottom-edge clipped upper-body person with NO-Boots/Boots hallucinated on chest
         ("webcam-chest-box", (0.20, 0.12, 0.80, 0.995), (0.40, 0.25, 0.55, 0.35)),
-        # Head / shoulder mislocalization
         ("head-shoulder-box", (0.20, 0.10, 0.70, 0.95), (0.35, 0.12, 0.55, 0.24)),
-        # Mid-chest mislocalization
         ("mid-chest-box", (0.20, 0.10, 0.70, 0.95), (0.32, 0.32, 0.58, 0.48)),
-        # Straddling midpoint with < 0.75 lower-half coverage (cy above midpoint = 0.52)
-        ("straddling-midpoint-low-cov", (0.20, 0.10, 0.70, 0.90), (0.35, 0.46, 0.55, 0.58)),
-        # Straddling midpoint centered slightly above midpoint
-        ("straddling-midpoint-upper", (0.20, 0.10, 0.70, 0.90), (0.35, 0.40, 0.55, 0.58)),
-        # Oversized full lower-half spanning box (rel_h = 0.4875 > 0.45)
-        ("oversized-lower-half", (0.20, 0.10, 0.70, 0.90), (0.25, 0.505, 0.65, 0.895)),
+        ("straddling-midpoint-upper-center", (0.20, 0.10, 0.70, 0.90), (0.35, 0.40, 0.55, 0.58)),
     ],
 )
-def test_upper_body_and_oversized_boots_abstain_unknown_without_fabricating_missing(
+def test_upper_body_boots_abstain_unknown_without_fabricating_missing(
     label: str,
     case_label: str,
     person_bounds: tuple[float, float, float, float],
@@ -119,10 +132,7 @@ def test_upper_body_and_oversized_boots_abstain_unknown_without_fabricating_miss
 ) -> None:
     del case_label
     tracked = IoUPersonTracker().update(
-        batch(
-            detection("Person", person_bounds, 0.93),
-            detection(label, boots_bounds, 0.76),
-        )
+        batch(detection("Person", person_bounds, 0.93), detection(label, boots_bounds, 0.76))
     )
     standard = PpePipeline.for_supplemental_profile(
         "nov26-12", emit_negatives=True, allow_mask=True
@@ -130,17 +140,17 @@ def test_upper_body_and_oversized_boots_abstain_unknown_without_fabricating_miss
     assert standard.process(tracked, region()) == ()
     assert standard.process_camera(tracked, (), ("BOOTS",)) == ()
 
-    emit_missing_pipeline = PpePipeline(
+    emit_missing = PpePipeline(
         class_names_by_item={"BOOTS": ("Boots",)},
         missing_class_names_by_item={"BOOTS": ("NO-Boots",)},
         emit_missing=True,
     )
-    assert emit_missing_pipeline.process(tracked, region()) == ()
+    assert emit_missing.process(tracked, region()) == ()
 
     frame, cfg, det_batch = _frame_and_batch(
         (_det("Person", person_bounds, 0.93), _det(label, boots_bounds, 0.76))
     )
-    tracked_pkt = encode_overlay_metadata_v2_tracked(
+    pkt = encode_overlay_metadata_v2_tracked(
         AnalysisFrame(
             frame=frame,
             observation=None,
@@ -151,29 +161,22 @@ def test_upper_body_and_oversized_boots_abstain_unknown_without_fabricating_miss
             enforce_ppe_spatial_guards=True,
         )
     )
-    assert [d["className"] for d in tracked_pkt["modelObjects"]["detections"]] == ["Person"]
+    assert [d["className"] for d in pkt["modelObjects"]["detections"]] == ["Person"]
 
 
 @pytest.mark.parametrize(
-    ("label", "expected_status"),
-    [("Boots", "PRESENT"), ("NO-Boots", "MISSING")],
+    ("label", "expected_status"), [("Boots", "PRESENT"), ("NO-Boots", "MISSING")]
 )
 @pytest.mark.parametrize(
     ("case_label", "person_bounds", "boots_bounds"),
     [
-        # Full-body standing feet
         ("full-body-standing", (0.20, 0.10, 0.70, 0.90), (0.28, 0.78, 0.60, 0.90)),
-        # Calf-high safety boots
-        ("calf-high-boots", (0.20, 0.10, 0.70, 0.90), (0.28, 0.68, 0.60, 0.90)),
-        # Crouched / seated lower-body boots (rel_h = 0.40 <= 0.45)
-        ("crouched-lower-body", (0.20, 0.10, 0.70, 0.90), (0.28, 0.56, 0.60, 0.88)),
-        # Full-body touching bottom edge y2=1.00 (proves no blanket person-edge ban)
+        ("seated-tall-boot-relh-over-45", (0.20, 0.20, 0.70, 0.90), (0.25, 0.52, 0.58, 0.88)),
+        ("knee-raised-ladder-cov-below-75", (0.20, 0.20, 0.70, 0.90), (0.30, 0.49, 0.52, 0.65)),
         ("bottom-edge-touching-feet", (0.20, 0.10, 0.70, 1.00), (0.28, 0.84, 0.60, 1.00)),
-        # Slight overlap above midpoint with >= 0.75 lower-half coverage (0.90)
-        ("high-overlap-lower-half", (0.20, 0.10, 0.70, 0.90), (0.30, 0.48, 0.56, 0.68)),
     ],
 )
-def test_valid_lower_body_boots_preserved_including_bottom_edge_and_no_hardhat_clipping(
+def test_valid_lower_half_boots_preserved_including_seated_knee_raised_and_edge(
     label: str,
     expected_status: str,
     case_label: str,
@@ -194,7 +197,7 @@ def test_valid_lower_body_boots_preserved_including_bottom_edge_and_no_hardhat_c
     frame, cfg, det_batch = _frame_and_batch(
         (_det("Person", person_bounds, 0.94), _det(label, boots_bounds, 0.84))
     )
-    tracked_pkt = encode_overlay_metadata_v2_tracked(
+    pkt = encode_overlay_metadata_v2_tracked(
         AnalysisFrame(
             frame=frame,
             observation=None,
@@ -205,30 +208,24 @@ def test_valid_lower_body_boots_preserved_including_bottom_edge_and_no_hardhat_c
             enforce_ppe_spatial_guards=True,
         )
     )
-    assert [d["className"] for d in tracked_pkt["modelObjects"]["detections"]] == ["Person", label]
+    assert [d["className"] for d in pkt["modelObjects"]["detections"]] == ["Person", label]
 
 
-def test_top_edge_clipped_hardhat_is_unchanged() -> None:
-    """Explicit boundary: this change does NOT add any hardhat clipping rule."""
+def test_top_edge_hardhat_and_non_boots_ppe_with_spurious_chest_boots_unchanged() -> None:
+    """No hardhat clipping rule added, and spurious chest Boots never poisons valid feet or PPE."""
     pipeline = PpePipeline.for_supplemental_profile(
         "nov26-12", emit_negatives=True, allow_mask=True
     )
-    tracked = IoUPersonTracker().update(
+    top_clipped = IoUPersonTracker().update(
         batch(
             detection("Person", (0.20, 0.00, 0.80, 0.88), 0.90),
             detection("NO-Hardhat", (0.40, 0.01, 0.60, 0.12), 0.75),
         )
     )
-    assert [(o.ppe_item, o.status) for o in pipeline.process(tracked, region())] == [
+    assert [(o.ppe_item, o.status) for o in pipeline.process(top_clipped, region())] == [
         ("HARD_HAT", "MISSING")
     ]
 
-
-def test_spurious_chest_boots_does_not_poison_valid_feet_or_other_ppe() -> None:
-    """Contradictory chest Boots FP abstains before conflict check, preserving feet NO-Boots."""
-    pipeline = PpePipeline.for_supplemental_profile(
-        "nov26-12", emit_negatives=True, allow_mask=True
-    )
     tracked = IoUPersonTracker().update(
         batch(
             detection("Person", (0.20, 0.08, 0.70, 0.92), 0.94),
@@ -238,7 +235,6 @@ def test_spurious_chest_boots_does_not_poison_valid_feet_or_other_ppe() -> None:
             detection("Goggles", (0.37, 0.18, 0.53, 0.23), 0.85),
             detection("Mask", (0.36, 0.22, 0.54, 0.29), 0.87),
             detection("NO-Boots", (0.30, 0.78, 0.58, 0.91), 0.88),
-            # Spurious chest Boots box on same person must not poison NO-Boots at feet
             detection("Boots", (0.36, 0.28, 0.52, 0.39), 0.92),
         )
     )
@@ -254,80 +250,37 @@ def test_spurious_chest_boots_does_not_poison_valid_feet_or_other_ppe() -> None:
 
 def test_all_four_guarded_preview_encoders_drop_chest_boots_and_keep_feet_and_detached() -> None:
     """All 4 guarded preview encoders drop chest Boots/NO-Boots while keeping feet & detached."""
-    p1 = _det("Person", (0.05, 0.10, 0.45, 0.95), 0.95)
-    p1_hat = _det("Hardhat", (0.16, 0.11, 0.34, 0.24), 0.91)
-    p1_vest = _det("Safety Vest", (0.12, 0.42, 0.38, 0.74), 0.89)
-    p1_mask = _det("Mask", (0.18, 0.28, 0.32, 0.40), 0.87)
-    p1_valid_boots = _det("Boots", (0.12, 0.80, 0.38, 0.94), 0.83)
-    p1_valid_no_boots = _det("NO-Boots", (0.13, 0.81, 0.37, 0.93), 0.81)
-    p1_chest_boots = _det("Boots", (0.16, 0.26, 0.34, 0.38), 0.84)
-    p1_chest_no_boots = _det("NO-Boots", (0.17, 0.27, 0.33, 0.37), 0.80)
-    detached_boots = _det("Boots", (0.72, 0.20, 0.84, 0.32), 0.72)
-
     frame, cfg, det_batch = _frame_and_batch(
         (
-            p1,
-            p1_hat,
-            p1_vest,
-            p1_mask,
-            p1_valid_boots,
-            p1_valid_no_boots,
-            p1_chest_boots,
-            p1_chest_no_boots,
-            detached_boots,
+            _det("Person", (0.05, 0.10, 0.45, 0.95), 0.95),
+            _det("Hardhat", (0.16, 0.11, 0.34, 0.24), 0.91),
+            _det("Safety Vest", (0.12, 0.42, 0.38, 0.74), 0.89),
+            _det("Mask", (0.18, 0.28, 0.32, 0.40), 0.87),
+            _det("Boots", (0.12, 0.80, 0.38, 0.94), 0.83),
+            _det("NO-Boots", (0.13, 0.81, 0.37, 0.93), 0.81),
+            _det("Boots", (0.16, 0.26, 0.34, 0.38), 0.84),
+            _det("NO-Boots", (0.17, 0.27, 0.33, 0.37), 0.80),
+            _det("Boots", (0.72, 0.20, 0.84, 0.32), 0.72),
         )
     )
-
-    for payload in (
-        encode_analysis_frame(
-            AnalysisFrame(
-                frame=frame,
-                observation=None,
-                configuration=cfg,
-                ppe_region_id=REGION_ID,
-                confirmed_ppe_items=frozenset(),
-                raw_detections=det_batch,
-                enforce_ppe_spatial_guards=True,
-            )
-        ),
-        encode_overlay_metadata(
-            AnalysisFrame(
-                frame=frame,
-                observation=None,
-                configuration=cfg,
-                ppe_region_id=REGION_ID,
-                confirmed_ppe_items=frozenset(),
-                raw_detections=det_batch,
-                enforce_ppe_spatial_guards=True,
-            )
-        ),
-        encode_overlay_metadata_v2_tracked(
-            AnalysisFrame(
-                frame=frame,
-                observation=None,
-                configuration=cfg,
-                ppe_region_id=REGION_ID,
-                confirmed_ppe_items=frozenset(),
-                raw_detections=det_batch,
-                enforce_ppe_spatial_guards=True,
-            )
-        ),
-    ):
-        emitted = payload["modelObjects"]["detections"]
-        summary = sorted((d["className"], round(d["confidence"], 2)) for d in emitted)
-        assert summary == sorted(
-            [
-                ("Person", 0.95),
-                ("Hardhat", 0.91),
-                ("Safety Vest", 0.89),
-                ("Mask", 0.87),
-                ("Boots", 0.83),
-                ("NO-Boots", 0.81),
-                ("Boots", 0.72),
-            ]
+    expected_tracked = sorted(
+        [
+            ("Person", 0.95),
+            ("Hardhat", 0.91),
+            ("Safety Vest", 0.89),
+            ("Mask", 0.87),
+            ("Boots", 0.83),
+            ("NO-Boots", 0.81),
+            ("Boots", 0.72),
+        ]
+    )
+    for pkt in _guarded_tracked_previews(frame, cfg, det_batch):
+        actual = sorted(
+            (d["className"], round(d["confidence"], 2)) for d in pkt["modelObjects"]["detections"]
         )
+        assert actual == expected_tracked
 
-    prelim_payload = encode_overlay_metadata_v2_preliminary(
+    prelim = encode_overlay_metadata_v2_preliminary(
         PreliminaryObjectFrame(
             frame=frame,
             configuration=cfg,
@@ -336,11 +289,9 @@ def test_all_four_guarded_preview_encoders_drop_chest_boots_and_keep_feet_and_de
             enforce_ppe_spatial_guards=True,
         )
     )
-    prelim_summary = sorted(
-        (d["className"], round(d["confidence"], 2))
-        for d in prelim_payload["modelObjects"]["detections"]
-    )
-    assert prelim_summary == sorted(
+    assert sorted(
+        (d["className"], round(d["confidence"], 2)) for d in prelim["modelObjects"]["detections"]
+    ) == sorted(
         [
             ("Person", 0.95),
             ("Hardhat", 0.91),
@@ -375,55 +326,31 @@ def test_boots_guard_parity_across_portrait_and_landscape_resolutions(
     person = _det("Person", (0.20, 0.12, 0.75, 0.96), 0.93)
     chest_box = _det(label, (0.36, 0.28, 0.56, 0.40), 0.84)
     feet_box = _det(label, (0.30, 0.82, 0.62, 0.95), 0.81)
-
     pipeline = PpePipeline.for_supplemental_profile(
         "nov26-12", emit_negatives=True, allow_mask=True
     )
 
-    # Chest-only -> UNKNOWN in pipeline, dropped in both tracked and preliminary preview
     frame_chest, cfg, batch_chest = _frame_and_batch(
         (person, chest_box), width=width, height=height
     )
-    tracked_chest = IoUPersonTracker().update(batch_chest)
-    assert pipeline.process(tracked_chest, region()) == ()
-    pkt_chest = encode_overlay_metadata_v2_tracked(
-        AnalysisFrame(
-            frame=frame_chest,
-            observation=None,
-            configuration=cfg,
-            ppe_region_id=REGION_ID,
-            confirmed_ppe_items=frozenset(),
-            raw_detections=batch_chest,
-            enforce_ppe_spatial_guards=True,
-        )
-    )
+    assert pipeline.process(IoUPersonTracker().update(batch_chest), region()) == ()
+    _, _, pkt_chest = _guarded_tracked_previews(frame_chest, cfg, batch_chest)
     assert (pkt_chest["width"], pkt_chest["height"]) == expected_preview_dims
     assert [d["className"] for d in pkt_chest["modelObjects"]["detections"]] == ["Person"]
 
-    # Valid feet preserved cleanly alongside chest rejection
     frame_feet, _, batch_feet = _frame_and_batch(
         (person, chest_box, feet_box), width=width, height=height, seq=11
     )
-    tracked_feet = IoUPersonTracker().update(batch_feet)
-    assert [(o.ppe_item, o.status) for o in pipeline.process(tracked_feet, region())] == [
-        ("BOOTS", expected_status)
-    ]
-    pkt_feet = encode_overlay_metadata_v2_tracked(
-        AnalysisFrame(
-            frame=frame_feet,
-            observation=None,
-            configuration=cfg,
-            ppe_region_id=REGION_ID,
-            confirmed_ppe_items=frozenset(),
-            raw_detections=batch_feet,
-            enforce_ppe_spatial_guards=True,
-        )
-    )
+    assert [
+        (o.ppe_item, o.status)
+        for o in pipeline.process(IoUPersonTracker().update(batch_feet), region())
+    ] == [("BOOTS", expected_status)]
+    _, _, pkt_feet = _guarded_tracked_previews(frame_feet, cfg, batch_feet)
     assert [
         (d["className"], round(d["confidence"], 2)) for d in pkt_feet["modelObjects"]["detections"]
     ] == [("Person", 0.93), (label, 0.81)]
 
-    prelim_feet = encode_overlay_metadata_v2_preliminary(
+    prelim = encode_overlay_metadata_v2_preliminary(
         PreliminaryObjectFrame(
             frame=frame_feet,
             configuration=cfg,
@@ -432,173 +359,102 @@ def test_boots_guard_parity_across_portrait_and_landscape_resolutions(
             enforce_ppe_spatial_guards=True,
         )
     )
-    assert (prelim_feet["width"], prelim_feet["height"]) == expected_preview_dims
+    assert (prelim["width"], prelim["height"]) == expected_preview_dims
     expected_prelim = (
         [("Person", 0.93), ("Boots", 0.81)] if label == "Boots" else [("Person", 0.93)]
     )
     assert [
-        (d["className"], round(d["confidence"], 2))
-        for d in prelim_feet["modelObjects"]["detections"]
+        (d["className"], round(d["confidence"], 2)) for d in prelim["modelObjects"]["detections"]
     ] == expected_prelim
 
 
-def test_nested_and_ambiguous_owner_boots_parity() -> None:
-    """Nested/overlapping owners abstain in pipeline and respect all-owner parity in preview."""
+def test_nested_ambiguous_owners_and_helper_boundaries() -> None:
+    """Ambiguous/nested owners, junk-person non-shielding, and midpoint boundary checks."""
     pipeline = PpePipeline.for_supplemental_profile(
         "nov26-12", emit_negatives=True, allow_mask=True
     )
-
-    # Case A: Tall P_A (lower_half y in [0.475, 0.90]) + nested shorter P_B (y in [0.45, 0.95],
-    # upper_half [0.45, 0.70]). Box (0.30, 0.52, 0.50, 0.64) is valid for P_A AND invalid for P_B.
-    # Pipeline abstains on ambiguity; preview retains because at least one owner (P_A) matches.
     p_a = _det("Person", (0.15, 0.05, 0.65, 0.90), 0.94)
+
+    # Ambiguous vertical split (valid for P_A lower half, invalid for nested P_B upper half)
     p_b = _det("Person", (0.20, 0.45, 0.60, 0.95), 0.91)
     mid_boots = _det("Boots", (0.30, 0.52, 0.50, 0.64), 0.85)
     frame_a, cfg, batch_a = _frame_and_batch((p_a, p_b, mid_boots), seq=20)
-    tracked_a = TrackedFrame(batch=batch_a, persons=(TrackedPerson(1, p_a), TrackedPerson(2, p_b)))
-    assert pipeline.process(tracked_a, region()) == ()
-    pkt_a = encode_overlay_metadata_v2_tracked(
-        AnalysisFrame(
-            frame=frame_a,
-            observation=None,
-            configuration=cfg,
-            ppe_region_id=REGION_ID,
-            confirmed_ppe_items=frozenset(),
-            raw_detections=batch_a,
-            enforce_ppe_spatial_guards=True,
+    assert (
+        pipeline.process(
+            TrackedFrame(batch=batch_a, persons=(TrackedPerson(1, p_a), TrackedPerson(2, p_b))),
+            region(),
         )
+        == ()
     )
+    _, _, pkt_a = _guarded_tracked_previews(frame_a, cfg, batch_a)
     assert [d["className"] for d in pkt_a["modelObjects"]["detections"]] == [
         "Person",
         "Person",
         "Boots",
     ]
 
-    # Case B: Side-by-side overlapping owners (IoU < 0.50 so preliminary NMS keeps both) AND nested
-    # owners where box is upper-body for BOTH -> abstain in pipeline & dropped in all 4 preview
-    # encoders.
-    p_b2 = _det("Person", (0.32, 0.15, 0.72, 0.95), 0.91)
-    upper_both_boots = _det("Boots", (0.40, 0.22, 0.56, 0.34), 0.85)
-    frame_b, _, batch_b = _frame_and_batch((p_a, p_b2, upper_both_boots), seq=21)
-    tracked_b = TrackedFrame(batch=batch_b, persons=(TrackedPerson(1, p_a), TrackedPerson(2, p_b2)))
-    assert pipeline.process(tracked_b, region()) == ()
-    for payload in (
-        encode_analysis_frame(
-            AnalysisFrame(
-                frame=frame_b,
-                observation=None,
-                configuration=cfg,
-                ppe_region_id=REGION_ID,
-                confirmed_ppe_items=frozenset(),
-                raw_detections=batch_b,
-                enforce_ppe_spatial_guards=True,
-            )
+    # Upper-body for both overlapping (side-by-side IoU < 0.50 + nested) -> UNKNOWN & dropped
+    for seq_num, p_other, boots in (
+        (
+            21,
+            _det("Person", (0.32, 0.15, 0.72, 0.95), 0.91),
+            _det("Boots", (0.40, 0.22, 0.56, 0.34)),
         ),
-        encode_overlay_metadata(
-            AnalysisFrame(
-                frame=frame_b,
-                observation=None,
-                configuration=cfg,
-                ppe_region_id=REGION_ID,
-                confirmed_ppe_items=frozenset(),
-                raw_detections=batch_b,
-                enforce_ppe_spatial_guards=True,
-            )
-        ),
-        encode_overlay_metadata_v2_tracked(
-            AnalysisFrame(
-                frame=frame_b,
-                observation=None,
-                configuration=cfg,
-                ppe_region_id=REGION_ID,
-                confirmed_ppe_items=frozenset(),
-                raw_detections=batch_b,
-                enforce_ppe_spatial_guards=True,
-            )
-        ),
-        encode_overlay_metadata_v2_preliminary(
-            PreliminaryObjectFrame(
-                frame=frame_b,
-                configuration=cfg,
-                ppe_region_id=REGION_ID,
-                raw_detections=batch_b,
-                enforce_ppe_spatial_guards=True,
-            )
+        (
+            22,
+            _det("Person", (0.20, 0.15, 0.60, 0.95), 0.91),
+            _det("Boots", (0.30, 0.22, 0.50, 0.34)),
         ),
     ):
-        assert [d["className"] for d in payload["modelObjects"]["detections"]] == [
-            "Person",
-            "Person",
-        ]
-
-    # True nested owners (IoU >= 0.50) also abstain in pipeline and drop upper-body Boots in preview
-    p_nested = _det("Person", (0.20, 0.15, 0.60, 0.95), 0.91)
-    nested_upper_boots = _det("Boots", (0.30, 0.22, 0.50, 0.34), 0.85)
-    frame_n, _, batch_n = _frame_and_batch((p_a, p_nested, nested_upper_boots), seq=22)
-    tracked_n = TrackedFrame(
-        batch=batch_n, persons=(TrackedPerson(1, p_a), TrackedPerson(2, p_nested))
-    )
-    assert pipeline.process(tracked_n, region()) == ()
-    pkt_n = encode_overlay_metadata_v2_tracked(
-        AnalysisFrame(
-            frame=frame_n,
-            observation=None,
-            configuration=cfg,
-            ppe_region_id=REGION_ID,
-            confirmed_ppe_items=frozenset(),
-            raw_detections=batch_n,
-            enforce_ppe_spatial_guards=True,
+        frm, _, bat = _frame_and_batch((p_a, p_other, boots), seq=seq_num)
+        assert (
+            pipeline.process(
+                TrackedFrame(batch=bat, persons=(TrackedPerson(1, p_a), TrackedPerson(2, p_other))),
+                region(),
+            )
+            == ()
         )
-    )
-    assert [d["className"] for d in pkt_n["modelObjects"]["detections"]] == ["Person", "Person"]
+        for pkt in _guarded_tracked_previews(frm, cfg, bat):
+            assert [d["className"] for d in pkt["modelObjects"]["detections"]] == [
+                "Person",
+                "Person",
+            ]
+        prelim = encode_overlay_metadata_v2_preliminary(
+            PreliminaryObjectFrame(
+                frame=frm,
+                configuration=cfg,
+                ppe_region_id=REGION_ID,
+                raw_detections=bat,
+                enforce_ppe_spatial_guards=True,
+            )
+        )
+        assert "Boots" not in [d["className"] for d in prelim["modelObjects"]["detections"]]
 
-    # Case C: Low-confidence junk upper-torso Person (< 0.6) cannot shield chest Boots on real owner
+    # Low-confidence junk upper-torso Person (< 0.6) cannot shield chest Boots on real owner
     p_real = _det("Person", (0.20, 0.10, 0.75, 0.95), 0.94)
     p_junk = _det("Person", (0.25, 0.10, 0.70, 0.45), 0.42)
     chest_boots = _det("Boots", (0.38, 0.28, 0.56, 0.40), 0.82)
-    frame_c, _, batch_c = _frame_and_batch((p_real, p_junk, chest_boots), seq=22)
-    mf = Mf05Mf06Pipeline(
+    frame_c, _, batch_c = _frame_and_batch((p_real, p_junk, chest_boots), seq=23)
+    obs_c = Mf05Mf06Pipeline(
         tracker=IoUPersonTracker(new_track_confidence=0.6),
         ppe=PpePipeline.for_supplemental_profile("nov26-12", emit_negatives=True),
         zones=RestrictedZonePipeline(),
         ppe_region_id=REGION_ID,
         schema_version="1.1.0",
-    )
-    obs_c = mf.observe_frame(batch_c, region_configuration=cfg, event_id="evt-boots-c")
-    pkt_c = encode_overlay_metadata_v2_tracked(
-        AnalysisFrame(
-            frame=frame_c,
-            observation=obs_c,
-            configuration=cfg,
-            ppe_region_id=REGION_ID,
-            confirmed_ppe_items=frozenset(),
-            raw_detections=batch_c,
-            enforce_ppe_spatial_guards=True,
-            person_min_confidence=0.6,
-        )
+    ).observe_frame(batch_c, region_configuration=cfg, event_id="evt-boots-c")
+    _, _, pkt_c = _guarded_tracked_previews(
+        frame_c, cfg, batch_c, observation=obs_c, person_min_confidence=0.6
     )
     assert "Boots" not in [d["className"] for d in pkt_c["modelObjects"]["detections"]]
 
-
-def test_fits_boots_foot_region_and_lower_half_box_boundaries() -> None:
-    """Direct geometry helper checks for lower_half_box, 0.75 coverage, and 0.45 height."""
+    # Exact midpoint boundary & outside-horizontal center
     person = NormalizedBoundingBox(x1=0.20, y1=0.0, x2=0.70, y2=1.0)
     lower = lower_half_box(person)
     assert (lower.x1, lower.y1, lower.x2, lower.y2) == (0.20, 0.50, 0.70, 1.0)
-
-    # Exact 0.75 lower-half coverage -> True; 0.70 < 0.75 -> False
-    assert fits_boots_foot_region(person, NormalizedBoundingBox(x1=0.30, y1=0.45, x2=0.50, y2=0.65))
+    assert fits_boots_foot_region(person, NormalizedBoundingBox(x1=0.30, y1=0.42, x2=0.50, y2=0.58))
     assert not fits_boots_foot_region(
-        person, NormalizedBoundingBox(x1=0.30, y1=0.44, x2=0.50, y2=0.64)
+        person, NormalizedBoundingBox(x1=0.30, y1=0.41, x2=0.50, y2=0.57)
     )
-
-    # rel_h within 0.45 -> True; rel_h > 0.45 -> False
-    assert fits_boots_foot_region(person, NormalizedBoundingBox(x1=0.30, y1=0.50, x2=0.50, y2=0.95))
-    assert not fits_boots_foot_region(
-        person, NormalizedBoundingBox(x1=0.30, y1=0.50, x2=0.50, y2=0.96)
-    )
-
-    # Center outside person horizontal bounds -> False
     assert not fits_boots_foot_region(
         person, NormalizedBoundingBox(x1=0.65, y1=0.75, x2=0.80, y2=0.90)
     )

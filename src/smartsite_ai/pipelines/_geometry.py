@@ -143,6 +143,19 @@ def upper_half_box(box: NormalizedBoundingBox) -> NormalizedBoundingBox:
     )
 
 
+def lower_half_box(box: NormalizedBoundingBox) -> NormalizedBoundingBox:
+    """Return the lower vertical half of a normalized bounding box."""
+
+    midpoint_y = (box.y1 + box.y2) / 2.0
+    return NormalizedBoundingBox(
+        x1=box.x1,
+        y1=midpoint_y if midpoint_y < box.y2 else box.y1,
+        x2=box.x2,
+        y2=box.y2,
+        coordinate_space=box.coordinate_space,
+    )
+
+
 def intersection_over_second(first: NormalizedBoundingBox, second: NormalizedBoundingBox) -> float:
     """Return the fraction of ``second`` covered by ``first``."""
 
@@ -280,6 +293,26 @@ def fits_gloves_hand_region(
     )
 
 
+def fits_boots_foot_region(
+    person_box: NormalizedBoundingBox,
+    detection_box: NormalizedBoundingBox,
+    detection_center: tuple[float, float] | None = None,
+) -> bool:
+    """Check whether a Boots/NO-Boots box center lies in the owner's lower half.
+
+    Minimal upper-body guard only (not foot-pose estimation and not proof that feet
+    are observable on a bottom-clipped webcam crop): rejects anatomically implausible
+    boxes centered strictly in the upper half (head/chest/upper torso) symmetrically
+    for ``PRESENT`` and ``MISSING`` without unmeasured height or coverage thresholds
+    that can drop seated, crouched, or knee-raised boots.
+    """
+
+    if person_box.y2 <= person_box.y1:
+        return False
+    center = box_center(detection_box) if detection_center is None else detection_center
+    return box_contains_point(lower_half_box(person_box), center)
+
+
 __all__ = [
     "GLOVES_HAND_REGION_MAX_RELATIVE_AREA",
     "GLOVES_HAND_REGION_MAX_RELATIVE_HEIGHT",
@@ -295,11 +328,13 @@ __all__ = [
     "bottom_center",
     "box_center",
     "box_contains_point",
+    "fits_boots_foot_region",
     "fits_gloves_hand_region",
     "fits_goggles_eye_region",
     "fits_goggles_face_landmarks",
     "intersection_over_second",
     "lookup_face_landmarks",
+    "lower_half_box",
     "owner_box_key",
     "point_in_polygon",
     "to_observation_bounding_box",

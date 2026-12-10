@@ -421,13 +421,14 @@ def test_v18_worker_emits_all_six_missing_plus_present_only_harness_hook_and_cam
         p1_box = (0.18, 0.2, 0.44, 0.82)
         p2_box = (0.70, 0.2, 0.92, 0.82)
         p1_item = (0.24, 0.30, 0.38, 0.50)
+        p1_boots_item = (0.24, 0.68, 0.38, 0.80)
         p2_item = (0.76, 0.30, 0.86, 0.50)
         frame_dets = (
             _det("Person", p1_box),
             _det("NO-Hardhat", p1_item),
             _det("NO-Safety Vest", p1_item),
             _det("NO-Gloves", p1_item),
-            _det("NO-Boots", p1_item),
+            _det("NO-Boots", p1_boots_item),
             _det("NO-Goggles", p1_item),
             _det("NO-Mask", p1_item),
             _det("fullbody-Harness", p1_item),

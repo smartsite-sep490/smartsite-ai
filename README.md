@@ -66,6 +66,18 @@ locked vision environment and record actual latency and artifact provenance.
 Dataset and model licensing require their own review; a code license alone does
 not establish rights to every training image or a commercial release.
 
+## Bounded upper-body Boots guard
+
+Both `PpePipeline` and guarded preview `modelObjects` apply the same central
+`fits_boots_foot_region` check to person-owned `Boots` and `NO-Boots` detections:
+a box whose center lies strictly in the owner's upper half (head/chest/upper torso)
+abstains to `UNKNOWN` symmetrically for `PRESENT` and `MISSING` without fabricating
+`MISSING` or modifying model thresholds. Valid lower-half boxes (standing, seated,
+crouched, knee-raised, or bottom-edge full-body feet) and detached objects keep
+their existing semantics. This coarse upper-body rejection is not foot-pose
+estimation and does not prove that feet are observable on a bottom-clipped webcam
+crop; bottom-edge person clipping and Hardhat visibility remain unchanged.
+
 ## Staged additional PPE support
 
 The optional `nov26-12` supplement adds Gloves, Boots and Goggles detections while

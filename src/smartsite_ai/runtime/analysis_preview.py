@@ -20,6 +20,7 @@ from smartsite_ai.pipelines._geometry import (
     OwnerBoxKey,
     box_center,
     box_contains_point,
+    fits_boots_foot_region,
     fits_gloves_hand_region,
     fits_goggles_eye_region,
     fits_goggles_face_landmarks,
@@ -42,6 +43,7 @@ _REQUIRED_CORE_PPE_KEYS = ("HARD_HAT", "SAFETY_VEST")
 _ALLOWED_PPE_ITEMS = frozenset({"HARD_HAT", "SAFETY_VEST", "GLOVES", "BOOTS", "GOGGLES"})
 PRELIMINARY_OBJECT_CLASS_IDS = frozenset({0, 1, 3, 5, 7, 9, 11, 13, 14})
 _GLOVES_PREVIEW_CLASS_IDS = frozenset({5, 6})
+_BOOTS_PREVIEW_CLASS_IDS = frozenset({7, 8})
 _GOGGLES_PREVIEW_CLASS_IDS = frozenset({9, 10})
 _MAX_SESSION_FRONTIERS = 16
 
@@ -162,14 +164,15 @@ def _filter_preview_ppe_objects(
     owner_person_boxes: list[NormalizedBoundingBox],
     face_landmarks_by_owner: Mapping[OwnerBoxKey, FaceEyeMouthLandmarks] | None = None,
 ) -> list[tuple[NormalizedDetection, str, dict[str, Any]]]:
-    """Drop impossible person-owned Goggles/Gloves while preserving detached objects."""
+    """Drop impossible person-owned Goggles/Gloves/Boots while preserving detached objects."""
     if not owner_person_boxes:
         return candidates
     guarded: list[tuple[NormalizedDetection, str, dict[str, Any]]] = []
     for det, name, box in candidates:
         is_goggles = det.class_id in _GOGGLES_PREVIEW_CLASS_IDS
         is_gloves = det.class_id in _GLOVES_PREVIEW_CLASS_IDS
-        if not is_goggles and not is_gloves:
+        is_boots = det.class_id in _BOOTS_PREVIEW_CLASS_IDS
+        if not is_goggles and not is_gloves and not is_boots:
             guarded.append((det, name, box))
             continue
         center = box_center(det.bounding_box)
@@ -190,9 +193,13 @@ def _filter_preview_ppe_objects(
                     else fits_goggles_eye_region(owner, det.bounding_box, center)
                     for owner in owners
                 )
-            else:
+            elif is_gloves:
                 fits_any_owner = any(
                     fits_gloves_hand_region(owner, det.bounding_box, center) for owner in owners
+                )
+            else:
+                fits_any_owner = any(
+                    fits_boots_foot_region(owner, det.bounding_box, center) for owner in owners
                 )
             if not fits_any_owner:
                 continue

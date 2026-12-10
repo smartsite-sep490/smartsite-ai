@@ -147,6 +147,54 @@ def test_pool_capacity_rebinding_duplicate_headers_and_legacy_missing_header(tmp
     assert len(owners.drivers) == 3
 
 
+def test_configured_three_slot_pool_preserves_existing_cameras_and_rejects_fourth(tmp_path):
+    path, doc, env = _operator_bundle(tmp_path)
+    host = Path(str(doc["hostManifest"]))
+    host_doc = json.loads(host.read_text())
+    host_doc["scopes"] = [[doc["siteId"], "*"]]
+    host.write_text(json.dumps(host_doc))
+    doc["enrollmentPreviewPorts"] = [62037, 62038, 62039]
+    path.write_text(json.dumps(doc))
+    app, owners = _op().build_operator_app(path, env)
+    client = TestClient(app)
+    identities = [(f"camera-{i}", str(uuid4())) for i in range(3)]
+    for external, camera in identities:
+        response = enroll(
+            client,
+            f"/v1/source-control/{doc['siteId']}/{external}",
+            {"Authorization": f"Bearer {CONTROL_TOKEN}", "X-SmartSite-Camera-Id": camera},
+        )
+        assert response.status_code == 200, response.text
+    original_ports = dict(owners.ports)
+    original_identities = dict(owners.identities)
+    _, restored = _op().build_operator_app(path, env)
+    assert restored.ports == original_ports
+    assert restored.identities == original_identities
+    response = enroll(
+        client,
+        f"/v1/source-control/{doc['siteId']}/fourth",
+        {"Authorization": f"Bearer {CONTROL_TOKEN}", "X-SmartSite-Camera-Id": str(uuid4())},
+    )
+    assert response.status_code == 409
+    assert owners.ports == original_ports
+    assert owners.identities == original_identities
+    root = Path(str(doc["stateDirectory"])) / "enrolled"
+    assert len(list(root.iterdir())) == 3
+
+
+def test_physical_enrollment_pool_is_bounded_to_sixteen_unique_ports(tmp_path):
+    from pydantic import ValidationError
+
+    path, doc, _ = _operator_bundle(tmp_path)
+    doc["enrollmentPreviewPorts"] = list(range(62100, 62116))
+    path.write_text(json.dumps(doc))
+    assert len(_op().load_operator_profile(path).enrollment_preview_ports) == 16
+    doc["enrollmentPreviewPorts"].append(62116)
+    path.write_text(json.dumps(doc))
+    with pytest.raises(ValidationError):
+        _op().load_operator_profile(path)
+
+
 @pytest.mark.anyio
 async def test_dynamic_operator_real_child_lease_activation_stop_and_restart(tmp_path):
     import asyncio

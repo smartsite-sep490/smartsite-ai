@@ -1,5 +1,15 @@
 # SmartSite AI
 
+## Physical-camera registration slots
+
+`enrollmentPreviewPorts` may explicitly configure up to 16 distinct physical-camera
+registration ports. Existing registrations keep their ports and state across a
+restart; adding capacity never replaces a camera or bypasses a physical-source
+lease. An exhausted pool rejects new registrations. Empty and existing two-port
+profiles retain their behavior. This is a registration limit, not a promise of
+concurrent inference throughput; running cameras still need measured hardware
+capacity. Browser-worker capacity is unchanged.
+
 ## Updating an enrolled control runtime template
 
 Persisted physical-camera enrollment manifests are immutable at normal startup.

@@ -90,7 +90,7 @@ def _directory(path: Path) -> Path:
 
 
 class SiteSourceOperators:
-    """Own one existing operator and at most two private enrolled operators.
+    """Own one existing operator and a bounded pool of private enrolled operators.
 
     A restart restores attribution only, never adopts a process or a listening port.
     Persisted slots are not recycled automatically while ownership may be uncertain.

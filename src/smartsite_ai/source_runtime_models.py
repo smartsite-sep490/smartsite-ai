@@ -1,4 +1,4 @@
-"""Draft authenticated physical runtime liveness query; no restart authority."""
+"""Authenticated physical runtime liveness query; canonical Backend provenance vendored."""
 
 from typing import Literal
 

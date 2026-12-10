@@ -12,6 +12,7 @@ from smartsite_ai.ingestion.configuration_process_lease import ConfigurationProc
 from smartsite_ai.source_activation import Scope, SourceActivationError
 from smartsite_ai.source_control_models import resolve_physical_resource_id
 from smartsite_ai.source_resume_models import ResumeBinding, ResumeConfiguration, ResumeManifest
+from smartsite_ai.source_runtime_models import RuntimeState
 from smartsite_ai.training.dataset_integrity import DatasetIntegrityError, is_link_like
 
 _MAX_GENERATION_FILE_BYTES = 16_384
@@ -127,6 +128,28 @@ class SourceProcessDriver:
             and self._owned_generation.get("workerGenerationId") == binding.workerGenerationId
             and self._owned_generation.get("streamSessionId") == binding.streamSessionId
         )
+
+    def runtime_state(self, scope: Scope, source: str, binding: ResumeBinding) -> RuntimeState:
+        """Observe only this driver's child; never wait, adopt, reap or restart it."""
+        if (
+            self._reconciliation_required
+            or not self.supports_resume(scope)
+            or self.resume_camera_id != binding.cameraId
+        ):
+            return "RECONCILIATION_REQUIRED"
+        if self.process is None:
+            if (
+                self._owned_generation is None
+                and self._current_source is None
+                and self.stop_file.is_file()
+            ):
+                return "STOPPED"
+            return "RECONCILIATION_REQUIRED"
+        if not self.owns_resume(scope, source, binding):
+            return "RECONCILIATION_REQUIRED"
+        if self.stop_file.exists():
+            return "STOPPED"
+        return "EXITED" if self.process.returncode is not None else "RUNNING"
 
     def supports_stopped_owner_resume(self, scope: Scope) -> bool:
         return (

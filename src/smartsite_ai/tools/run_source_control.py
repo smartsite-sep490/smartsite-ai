@@ -80,7 +80,11 @@ class HostManifest(BaseModel):
     webcams: dict[str, int] = Field(default_factory=dict, max_length=32)
     videos: dict[str, Path] = Field(default_factory=dict, max_length=128)
     networks: tuple[str, ...] = ()
+    local_relay_endpoints: tuple[str, ...] = Field(default=(), max_length=16, repr=False)
     active_sources: list[ActiveSource] = Field(default_factory=list, max_length=16)
+
+    def source_policy(self) -> SourcePolicy:
+        return SourcePolicy(self.webcams, self.videos, self.networks, self.local_relay_endpoints)
 
     @field_validator("scopes")
     @classmethod
@@ -127,7 +131,7 @@ def build_source_control_app(
             raise ValueError("Invalid configured preview origin")
         if not scope_allows_camera(manifest.scopes, active.site_id, active.camera_external_id):
             raise ValueError("Active preview must belong to an assigned source scope")
-    policy = SourcePolicy(manifest.webcams, manifest.videos, manifest.networks)
+    policy = manifest.source_policy()
 
     async def probe(source: str, live: bool, scope: tuple[str, str]) -> dict[str, object]:
         matching = [

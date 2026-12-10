@@ -13,7 +13,9 @@ from uuid import UUID, uuid4
 from cryptography.fernet import Fernet, InvalidToken
 from pydantic import SecretStr
 
+from smartsite_ai.runtime.memory_admission import ResourceAdmission, probe_memory_admission
 from smartsite_ai.source_resume_models import ResumeBinding, ResumeManifest, ResumePrepare
+from smartsite_ai.source_runtime_models import RuntimeState, RuntimeStatusRequest
 
 Scope = tuple[str, str]
 
@@ -38,6 +40,13 @@ class ResumeDriver(Protocol):
     async def start_resume(
         self, scope: Scope, source: str, generation: Mapping[str, str], manifest: ResumeManifest
     ) -> None: ...
+
+
+@runtime_checkable
+class RuntimeStatusDriver(Protocol):
+    """Opt-in, nonblocking liveness for an exactly attributed physical child."""
+
+    def runtime_state(self, scope: Scope, source: str, binding: ResumeBinding) -> RuntimeState: ...
 
 
 @runtime_checkable
@@ -118,7 +127,16 @@ class SourceActivator:
         driver: SourceDriver,
         *,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        minimum_available_memory_bytes: int | None = None,
+        memory_probe: Callable[[int | None], ResourceAdmission] = probe_memory_admission,
     ) -> None:
+        if minimum_available_memory_bytes is not None and (
+            type(minimum_available_memory_bytes) is not int
+            or not 1 <= minimum_available_memory_bytes < 2**53
+        ):
+            raise ValueError("Memory admission requires a reviewed positive byte threshold")
+        self.minimum_available_memory_bytes = minimum_available_memory_bytes
+        self.memory_probe = memory_probe
         self.registry = registry
         self.driver = driver
         self.clock = clock
@@ -486,6 +504,56 @@ class SourceActivator:
             history.setdefault(request.commandId, request.model_dump())
         return history
 
+    def supports_runtime_status(self, scope: Scope) -> bool:
+        return self.supports_resume(scope) and isinstance(self.driver, RuntimeStatusDriver)
+
+    async def runtime_status(
+        self, scope: Scope, request: RuntimeStatusRequest
+    ) -> dict[str, object]:
+        request = RuntimeStatusRequest.model_validate(request.model_dump())
+        async with self.lock:
+            return self._runtime_status_locked(scope, request)
+
+    def _runtime_status_locked(
+        self, scope: Scope, request: RuntimeStatusRequest
+    ) -> dict[str, object]:
+        if not self.supports_runtime_status(scope):
+            raise SourceActivationError("RUNTIME_STATUS_UNAVAILABLE")
+        row = self.registry.read(scope)
+        binding = request.generationBinding
+        generation = row.get("generation") if row else None
+        if (
+            not row
+            or row.get("sourceKind") != "LIVE"
+            or type(row.get("sourceRevision")) is not int
+            or row["sourceRevision"] != request.expectedRevision
+            or row.get("currentGenerationId") != binding.workerGenerationId
+            or not isinstance(generation, dict)
+            or generation.get("workerGenerationId") != binding.workerGenerationId
+            or generation.get("streamSessionId") != binding.streamSessionId
+            or not isinstance(row.get("source"), str)
+            or not row["source"]
+        ):
+            raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+        state: RuntimeState = "RECONCILIATION_REQUIRED"
+        if row.get("state") == "RUNNING":
+            assert isinstance(self.driver, RuntimeStatusDriver)
+            state = self.driver.runtime_state(scope, row["source"], binding)
+            if state not in {"RUNNING", "EXITED", "STOPPED", "RECONCILIATION_REQUIRED"}:
+                raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+        result: dict[str, object] = {
+            "sourceRevision": request.expectedRevision,
+            "generationBinding": binding.model_dump(),
+            "state": state,
+            "resourcesReady": False,
+            "resourceReason": "NOT_CHECKED",
+            "admissionConfigured": self.minimum_available_memory_bytes is not None,
+        }
+        if state == "EXITED":
+            admission = self.memory_probe(self.minimum_available_memory_bytes)
+            result.update(resourcesReady=admission.ready, resourceReason=admission.reason)
+        return result
+
     async def resume_status(self, scope: Scope, command: str) -> dict[str, object]:
         command = str(UUID(command))
         async with self.lock:
@@ -683,6 +751,16 @@ class SourceActivator:
                         raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
                     await self._verify_stopped_owner(driver, scope, source, binding)
                 return self._public(row)
+            if request.expectedRuntimeState == "EXITED":
+                status = self._runtime_status_locked(
+                    scope,
+                    RuntimeStatusRequest(
+                        expectedRevision=request.expectedRevision,
+                        generationBinding=request.generationBinding,
+                    ),
+                )
+                if status["state"] != "EXITED" or status["resourcesReady"] is not True:
+                    raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
             prior = row.get("generation") if row else None
             reconciled_resume = (
                 row is not None

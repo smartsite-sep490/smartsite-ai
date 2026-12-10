@@ -1,5 +1,32 @@
 # SmartSite AI
 
+## Bounded inference execution
+
+The multi-camera runtime owns one dedicated prediction thread for all composed
+YOLO/YOLOE adapters, separate from the default capture/delivery I/O executor.
+Configuration validation, inference priority, model thresholds, frame binding and
+Backend authorization remain unchanged. Native predictions drain on cancellation
+before the runtime closes its models and joins the prediction thread. Standalone
+adapter callers retain their existing default-executor behavior.
+
+A local RTX 4060 / Torch 2.14.0+cu126 check used twelve predictions of a synthetic
+640x360 frame with one configured core checkpoint and six busy I/O threads.
+The previous path used seven prediction threads/cuBLAS handles and reserved
+338 MiB CUDA memory; the dedicated path used one handle and reserved 146 MiB.
+This narrow reproduction does not establish full-profile throughput, all-model
+peak memory, or recovery from host-wide exhaustion. Do not infer GPU capacity
+for additional cameras from registration capacity or these measurements.
+
+## Physical-camera registration slots
+
+`enrollmentPreviewPorts` may explicitly configure up to 16 distinct physical-camera
+registration ports. Existing registrations keep their ports and state across a
+restart; adding capacity never replaces a camera or bypasses a physical-source
+lease. An exhausted pool rejects new registrations. Empty and existing two-port
+profiles retain their behavior. This is a registration limit, not a promise of
+concurrent inference throughput; running cameras still need measured hardware
+capacity. Browser-worker capacity is unchanged.
+
 ## Updating an enrolled control runtime template
 
 Persisted physical-camera enrollment manifests are immutable at normal startup.
@@ -1479,3 +1506,13 @@ conflict with the still-PREPARED restored-owner request. Preserve the encrypted
 journal and credential artifacts and reconcile them manually; retries must not
 mint another owner or claim idempotent success. Proof expiry also leaves the
 existing state intact for review, rather than extending or bypassing its TTL.
+
+## Local RTSP camera relays
+
+A host operator can register one dedicated loopback stream by adding its exact URL
+to the optional `local_relay_endpoints` array in the source host manifest. For
+example, `rtsp://127.0.0.1:18554/example-camera` permits only that stream. Use an
+explicit port and a single path segment. Run the relay on the AI host, bind its
+listener to loopback, protect the manifest, and keep camera credentials in the
+relay's secret store. Apply the source through the usual probe and activation
+flow. An empty list grants no additional access.

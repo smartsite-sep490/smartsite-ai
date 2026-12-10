@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SourceRuntimeStatus",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "sourceRevision",
+    "generationBinding",
+    "state",
+    "admissionConfigured",
+    "resourcesReady",
+    "resourceReason"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0.0"
+    },
+    "sourceRevision": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "generationBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cameraId", "workerGenerationId", "streamSessionId"],
+      "properties": {
+        "cameraId": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
+        },
+        "workerGenerationId": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
+        },
+        "streamSessionId": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
+        }
+      }
+    },
+    "state": {
+      "enum": ["RUNNING", "EXITED", "STOPPED", "RECONCILIATION_REQUIRED"]
+    },
+    "admissionConfigured": {
+      "type": "boolean"
+    },
+    "resourcesReady": {
+      "type": "boolean"
+    },
+    "resourceReason": {
+      "enum": ["READY", "MEMORY_LOW", "MEMORY_UNAVAILABLE", "NOT_CONFIGURED", "NOT_CHECKED"]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "state": {
+            "const": "EXITED"
+          }
+        }
+      },
+      "then": {
+        "if": {
+          "properties": {
+            "admissionConfigured": {
+              "const": true
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "resourceReason": {
+              "enum": ["READY", "MEMORY_LOW", "MEMORY_UNAVAILABLE"]
+            }
+          },
+          "if": {
+            "properties": {
+              "resourceReason": {
+                "const": "READY"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "resourcesReady": {
+                "const": true
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "resourcesReady": {
+                "const": false
+              }
+            }
+          }
+        },
+        "else": {
+          "properties": {
+            "resourceReason": {
+              "const": "NOT_CONFIGURED"
+            },
+            "resourcesReady": {
+              "const": false
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "resourceReason": {
+            "const": "NOT_CHECKED"
+          },
+          "resourcesReady": {
+            "const": false
+          }
+        }
+      }
+    }
+  ]
+}

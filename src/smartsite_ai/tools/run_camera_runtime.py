@@ -14,6 +14,7 @@ from uuid import UUID
 
 from smartsite_ai.browser_push_ingest_api import BrowserPushIngestBinding
 from smartsite_ai.config import Settings
+from smartsite_ai.inference.execution import inference_execution
 from smartsite_ai.inference.loading import (
     PresentOnlyArtifactSpec,
     load_present_only_artifact_spec,
@@ -685,24 +686,25 @@ async def _run_manifest_report(
                 preview_options["browser_push_bindings"] = browser_push_bindings
         if runtime_settings.preview_object_overlay_v2:
             preview_options["allow_overlay_v2"] = True
-        if check_only:
-            report = await execute_runtime(
-                plan,
-                check_cameras=tuple(
-                    (camera.stream_id, camera.camera_external_id) for camera in bound.cameras
-                ),
-            )
-        elif preview_port is None:
-            report = await execute_runtime(plan)
-        else:
-            report = await run_with_camera_preview(
-                plan,
-                observers,
-                runtime_settings.preview_service_token,
-                host=str(runtime_settings.host),
-                port=preview_port,
-                **preview_options,
-            )
+        with inference_execution():
+            if check_only:
+                report = await execute_runtime(
+                    plan,
+                    check_cameras=tuple(
+                        (camera.stream_id, camera.camera_external_id) for camera in bound.cameras
+                    ),
+                )
+            elif preview_port is None:
+                report = await execute_runtime(plan)
+            else:
+                report = await run_with_camera_preview(
+                    plan,
+                    observers,
+                    runtime_settings.preview_service_token,
+                    host=str(runtime_settings.host),
+                    port=preview_port,
+                    **preview_options,
+                )
     finally:
         if browser_push_source is not None:
             browser_push_source.revoke()

@@ -8,6 +8,7 @@ from math import isfinite
 from typing import Protocol, runtime_checkable
 
 from smartsite_ai.inference.artifacts import VerifiedModelArtifact
+from smartsite_ai.inference.execution import run_prediction
 from smartsite_ai.inference.models import (
     DetectionBatch,
     NormalizedBoundingBox,
@@ -61,7 +62,7 @@ class Yolo11Detector:
         if frame.pixel_format != "BGR24":
             raise DetectorUnavailableError("YOLO runner requires BGR24 frames")
 
-        prediction = asyncio.create_task(asyncio.to_thread(self._predict_rows, frame))
+        prediction = asyncio.create_task(run_prediction(lambda: self._predict_rows(frame)))
         try:
             raw_detections = await asyncio.shield(prediction)
         except asyncio.CancelledError:

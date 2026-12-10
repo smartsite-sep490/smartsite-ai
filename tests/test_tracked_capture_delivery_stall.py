@@ -33,6 +33,8 @@ from smartsite_ai.domain.policy_configuration_bundle import CameraPolicyConfigur
 from smartsite_ai.domain.tracked_observations import TrackedScopeTransitionRequired
 from smartsite_ai.evidence.local_publisher import LocalEvidencePublisher
 from smartsite_ai.ingestion.browser_uplink import (
+    BROWSER_PUSH_MAX_FUTURE_SKEW_SECONDS,
+    BrowserPushFrameError,
     BrowserPushFrameSource,
     BrowserUplinkFrameSource,
     HybridBrowserFrameSource,
@@ -671,17 +673,31 @@ async def _push_browser_frames(
     stop_event: asyncio.Event,
     interval_seconds: float = 0.04,
     start_seq: int = 3927,
+    clock: Callable[[], datetime] | None = None,
+    max_frames: int | None = None,
 ) -> list[int]:
     """Drive a realistic browser latest-only push source (~25fps by default)."""
+    wall_clock = clock or (lambda: datetime.now(UTC))
     jpeg = _tiny_jpeg_bytes(64, 48)
     pushed: list[int] = []
     seq = start_seq
+    last_captured_at: datetime | None = None
     started = time.monotonic()
-    while not stop_event.is_set() and push_source.is_connected:
+    while (
+        not stop_event.is_set()
+        and push_source.is_connected
+        and (max_frames is None or len(pushed) < max_frames)
+    ):
+        now_utc = wall_clock()
+        captured_at = (
+            now_utc
+            if last_captured_at is None
+            else max(now_utc, last_captured_at + timedelta(milliseconds=1))
+        )
         payload = encode_browser_push_binary_frame(
             lease_id=lease_id,
             sequence=seq,
-            captured_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            captured_at=captured_at.isoformat().replace("+00:00", "Z"),
             width=64,
             height=48,
             jpeg_bytes=jpeg,
@@ -690,8 +706,11 @@ async def _push_browser_frames(
             await push_source.push_payload(payload)
         except Exception:
             break
+        last_captured_at = captured_at
         pushed.append(seq)
         seq += 1
+        if max_frames is not None and len(pushed) >= max_frames:
+            break
         target = started + len(pushed) * interval_seconds
         delay = target - time.monotonic()
         if delay > 0:
@@ -2403,3 +2422,127 @@ async def test_worker_handles_process_pending_expiry_and_genuine_2000ms_disconti
     }
     assert backend_disc.sealed_events[3]["continuity"]["subjects"][0]["segmentId"] == seg_after
     assert backend_disc.sealed_events[3]["continuity"]["subjects"][0]["link"]["kind"] == "CONTINUE"
+
+
+@pytest.mark.anyio
+async def test_fake_browser_producer_timestamps_strictly_increase_on_repeated_wall_clock() -> None:
+    """Fake burst producer keeps strict 1ms monotonicity even when Windows clock ticks repeat."""
+    t0 = datetime(2026, 12, 10, 6, 0, 0, tzinfo=UTC)
+    wall_samples = [
+        t0,
+        t0,
+        t0,
+        t0 + timedelta(milliseconds=10),
+        t0 + timedelta(milliseconds=10),
+        t0 + timedelta(milliseconds=25),
+    ]
+    current_wall = [wall_samples[0]]
+    accepted_frames: list[FrameEnvelope] = []
+    session_id = uuid4()
+
+    class _RecordingPushSource(BrowserPushFrameSource):
+        async def push_payload(self, payload: bytes) -> FrameEnvelope:
+            frame = await super().push_payload(payload)
+            accepted_frames.append(frame)
+            if len(accepted_frames) < len(wall_samples):
+                current_wall[0] = wall_samples[len(accepted_frames)]
+            return frame
+
+    push_source = _RecordingPushSource(
+        stream_id="stall-clock-test",
+        camera_external_id="CAM-CLOCK-1",
+        session_id=session_id,
+        clock=lambda: current_wall[0],
+        read_timeout_seconds=5.0,
+    )
+    await push_source.connect()
+    push_source.mark_ws_connected()
+    pushed = await _push_browser_frames(
+        push_source,
+        lease_id=session_id,
+        stop_event=asyncio.Event(),
+        interval_seconds=0.0,
+        start_seq=1,
+        clock=lambda: current_wall[0],
+        max_frames=len(wall_samples),
+    )
+
+    assert pushed == [1, 2, 3, 4, 5, 6]
+    captured_times = [frame.captured_at for frame in accepted_frames]
+    assert captured_times == [
+        t0,
+        t0 + timedelta(milliseconds=1),
+        t0 + timedelta(milliseconds=2),
+        t0 + timedelta(milliseconds=10),
+        t0 + timedelta(milliseconds=11),
+        t0 + timedelta(milliseconds=25),
+    ]
+    assert all(b > a for a, b in zip(captured_times, captured_times[1:], strict=False))
+    for frame, wall in zip(accepted_frames, wall_samples, strict=True):
+        assert (frame.captured_at - wall).total_seconds() <= BROWSER_PUSH_MAX_FUTURE_SKEW_SECONDS
+
+    # Preserve BrowserPushFrameSource future-skew fail-closed bound without loosening.
+    too_far_future = t0 + timedelta(seconds=BROWSER_PUSH_MAX_FUTURE_SKEW_SECONDS, milliseconds=50)
+    with pytest.raises(BrowserPushFrameError) as exc_info:
+        await push_source.push_payload(
+            encode_browser_push_binary_frame(
+                lease_id=session_id,
+                sequence=7,
+                captured_at=too_far_future.isoformat().replace("+00:00", "Z"),
+                width=64,
+                height=48,
+                jpeg_bytes=_tiny_jpeg_bytes(64, 48),
+            )
+        )
+    assert exc_info.value.code == "FRAME_STALE"
+
+
+def test_duplicate_captured_at_triggers_frame_discontinuity_contract() -> None:
+    """Preserve fail-closed FRAME_DISCONTINUITY when two consecutive frames share captured_at."""
+    continuity = FrameContinuityPolicy(
+        max_source_sequence_gap=64, max_capture_gap=timedelta(milliseconds=2000)
+    )
+    bundle = policy_bundle(outside=True)
+    template = scene_batch()
+    pipeline = Mf05Mf06Pipeline(
+        tracker=IoUPersonTracker(continuity_policy=continuity),
+        ppe=PpePipeline(),
+        zones=RestrictedZonePipeline(continuity_policy=continuity),
+        ppe_region_id=PPE_REGION_ID,
+        tracked_v17=True,
+    )
+    t0 = datetime(2026, 12, 10, 6, 0, 0, tzinfo=UTC)
+    schedule_ts = [
+        (1, t0),
+        (2, t0 + timedelta(milliseconds=40)),
+        (3, t0 + timedelta(milliseconds=40)),
+        (4, t0 + timedelta(milliseconds=80)),
+    ]
+    batches = []
+    frames = []
+    for seq_num, ts in schedule_ts:
+        batch_item = template.model_copy(
+            update={
+                "sequence_number": seq_num,
+                "captured_at": ts,
+                "detections": (
+                    template.detections[0],
+                    detection("no-hardhat", (0.40, 0.22, 0.48, 0.30)),
+                ),
+            }
+        )
+        batches.append(batch_item)
+        frames.append(
+            pipeline.observe_frame(batch_item, region_configuration=bundle, event_id=str(uuid4()))
+        )
+
+    assert continuity.allows(batches[0], batches[1]) is True
+    assert continuity.allows(batches[1], batches[2]) is False
+    seg_before = frames[0].subject_segments[0].segment_id
+    assert frames[1].subject_segments[0].segment_id == seg_before
+    assert [(r.segment_id, r.reason) for r in frames[2].retired_segments] == [
+        (seg_before, "FRAME_DISCONTINUITY")
+    ]
+    seg_after = frames[2].subject_segments[0].segment_id
+    assert seg_after != seg_before
+    assert frames[3].subject_segments[0].segment_id == seg_after

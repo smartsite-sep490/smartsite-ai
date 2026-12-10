@@ -141,6 +141,53 @@ def _auth_headers() -> dict[str, str]:
     return {"authorization": f"Bearer {TOKEN}"}
 
 
+def test_demo_recognizer_quality_and_uncertain_results_are_no_match(tmp_path, monkeypatch):
+    from cryptography.fernet import Fernet
+
+    from smartsite_ai.inference.insightface_recognizer import (
+        InsightFaceDemoRecognizer,
+        TemplateCipher,
+    )
+
+    cipher = TemplateCipher(Fernet.generate_key().decode())
+    encrypted = cipher.encrypt(RAW_REFERENCE, [1.0, 0.0])
+    for embedding in (None, [0.0, 1.0]):
+        recognizer = InsightFaceDemoRecognizer(tmp_path, cipher, 0.45)
+
+        async def extract(_jpeg, result=embedding):
+            return result
+
+        monkeypatch.setattr(recognizer, "_embedding", extract)
+        invocation = _make_invocation(modelVersion="insightface-buffalo_l-public-demo")
+        client, _ = _make_client(recognizer=recognizer)
+        with client:
+            response = client.post(
+                ENDPOINT,
+                json=_make_payload(
+                    invocation=invocation,
+                    candidates=[_make_candidate(encrypted_template=encrypted)],
+                ),
+                headers=_auth_headers(),
+            )
+            wrong_model = client.post(
+                ENDPOINT,
+                json=_make_payload(
+                    invocation=_make_invocation(invocationId=OTHER_UUID),
+                    candidates=[_make_candidate(encrypted_template=encrypted)],
+                ),
+                headers=_auth_headers(),
+            )
+        assert response.status_code == 200
+        assert response.json() == {
+            **invocation,
+            "state": "UNAVAILABLE",
+            "provenance": "TRUSTED_SERVICE",
+            "reason": "NO_MATCH",
+        }
+        assert wrong_model.status_code == 200
+        assert wrong_model.json()["reason"] == "SERVICE_UNAVAILABLE"
+
+
 def test_resolve_requires_single_valid_bearer_token() -> None:
     client, recognizer = _make_client()
     payload = _make_payload()

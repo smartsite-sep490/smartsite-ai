@@ -111,6 +111,7 @@ def test_enrollment_can_be_matched_after_ai_restart_using_database_ciphertext(
     assert "templates" not in frame.model_dump()
     without_database = asyncio.run(restarted.verify(frame.model_copy(update={"templates": ()})))
     assert without_database.status == "UNKNOWN"
+    assert without_database.model_version == "insightface-buffalo_l-public-demo"
     wrong_key = InsightFaceDemoRecognizer(
         tmp_path, TemplateCipher(Fernet.generate_key().decode()), 0.45
     )

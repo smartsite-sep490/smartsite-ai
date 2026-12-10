@@ -95,7 +95,6 @@ from smartsite_ai.runtime.supervisor import (
     exit_code,
     report_payload,
 )
-from smartsite_ai.source_control_models import SourcePolicy
 from smartsite_ai.source_resume_models import ResumeBinding, ResumeConfiguration, ResumeManifest
 from smartsite_ai.tools.run_source_control import HostManifest
 
@@ -302,7 +301,7 @@ async def _run_manifest_report(
             raise CameraRuntimeError("Source-control profile is too large")
         host = HostManifest.model_validate_json(profile_bytes)
         binding_options = {
-            "policy": SourcePolicy(host.webcams, host.videos, host.networks),
+            "policy": host.source_policy(),
             "scopes": set(host.scopes),
             "camera_id": expected_camera_id,
             "environ": os.environ,

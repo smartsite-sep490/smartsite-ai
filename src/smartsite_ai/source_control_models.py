@@ -35,6 +35,8 @@ class SourcePolicy:
     videos: dict[str, Path]
     networks: tuple[str, ...]
 
+    local_relay_endpoints: tuple[str, ...] = ()
+
     def resolve(self, draft: SourceDraft) -> str:
         fields = draft.model_fields_set - {"kind"}
         if draft.kind == "WEBCAM":
@@ -63,6 +65,15 @@ class SourcePolicy:
             url = urlsplit(endpoint)
             address = ip_address(url.hostname or "")
             allowed = any(address in ip_network(net, strict=True) for net in self.networks)
+            if not allowed and endpoint in self.local_relay_endpoints:
+                allowed = (
+                    fields == {"endpoint"}
+                    and url.scheme == "rtsp"
+                    and url.hostname == "127.0.0.1"
+                    and url.port is not None
+                    and not url.query
+                    and re.fullmatch(r"/[A-Za-z0-9_-]+", url.path) is not None
+                )
             if (
                 url.scheme not in {"rtsp", "rtsps"}
                 or not allowed

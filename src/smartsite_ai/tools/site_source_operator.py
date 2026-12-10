@@ -356,7 +356,7 @@ def build_site_operator_app(
 
     allow_overlay_v2 = preview_object_overlay_v2_enabled(environ)
     owners = SiteSourceOperators(profile_path, environ)
-    policy = SourcePolicy(owners.host.webcams, owners.host.videos, owners.host.networks)
+    policy = owners.host.source_policy()
     observer = build_source_control_app(owners.host, owners.token)
 
     @asynccontextmanager

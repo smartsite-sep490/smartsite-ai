@@ -482,3 +482,49 @@ current generation ownership and the persisted physical source assignment; an AI
 credential alone does not enroll or authorize a camera. Browser capture and legacy
 manifests keep their existing configuration path. This option adds configuration
 transport, not model qualification or end-to-end readiness.
+
+## Draft physical runtime liveness (paired Backend integration pending)
+
+An opt-in physical source operator advertises `runtimeStatusSupported: true`.
+The authenticated Backend may POST `/v1/source-control/{siteId}/{cameraExternalId}/runtime-status`
+with `expectedRevision` and a `generationBinding` containing `cameraId`,
+`workerGenerationId` and `streamSessionId`. The Site operator also requires its
+existing `X-SmartSite-Camera-Id` binding. The strict bounded request never carries
+a source URL, camera credential or generation secret.
+
+A 200 response contains `schemaVersion: "1.0.0"`, the same `sourceRevision` and
+`generationBinding`, and `state`: `RUNNING`, `EXITED`, `STOPPED` or
+`RECONCILIATION_REQUIRED`. `EXITED` is possible only for the locally held child
+handle whose attributed source and generation/session match the encrypted
+RUNNING registry, after a known process exit and without a stop request.
+Unknown owners, changed sources, unresolved attribution and explicit stops are
+never recoverable exit evidence. This read does not poll readiness, open media,
+load a model, reap, start a process, change a registry or issue a generation.
+`RUNNING` describes process liveness only; it does not attest fresh video or AI.
+
+Responses always include `resourcesReady`, `resourceReason` and
+`admissionConfigured`. Only EXITED probes resources; other states return false,
+NOT_CHECKED and the actual configuration flag. Optional reviewed operator setting
+`minimumAvailableMemoryBytes` enables host-memory admission. Missing configuration
+returns NOT_CONFIGURED; low or unreadable memory returns MEMORY_LOW or
+MEMORY_UNAVAILABLE, all with resourcesReady false. READY is true only when the
+configured floor is met. There is no universal safe default and no GPU capacity
+guarantee. Existing enrolled profiles omit an absent setting byte-for-byte;
+changing a configured setting requires explicit operator profile reconciliation.
+
+The automatic consumer must require exact EXITED pins and resourcesReady true,
+retain bounded cooldown/start budgets, recheck current Backend authority and
+explicit stop intent, and use prepare/renew/commit for a fresh generation.
+Automatic prepare adds `expectedRuntimeState: "EXITED"`; under the same activation
+lock, a new command rechecks registry attribution, owned exit and resource
+admission before changing state. A STOPPED, running, unknown or memory-low child
+cannot pass this guard. Existing same-command retries retain idempotency, and
+omitting the optional guard preserves previous request fingerprints.
+
+Preview503, missing frames, unreachable status, unsupported capability and
+ambiguous responses are not EXITED proof. No automatic Backend caller is enabled
+by this producer addition. The 5-second status deadline covers lock waits,
+including Site dispatch; bodies keep the existing 12 KB limit. Errors use stable
+redacted codes. Existing immutable observation contracts are unchanged. The
+source-control additions remain draft until Backend canonical types and paired
+consumer tests are reviewed; do not hand-edit vendored contract provenance.

@@ -1,5 +1,22 @@
 # SmartSite AI
 
+## Bounded inference execution
+
+The multi-camera runtime owns one dedicated prediction thread for all composed
+YOLO/YOLOE adapters, separate from the default capture/delivery I/O executor.
+Configuration validation, inference priority, model thresholds, frame binding and
+Backend authorization remain unchanged. Native predictions drain on cancellation
+before the runtime closes its models and joins the prediction thread. Standalone
+adapter callers retain their existing default-executor behavior.
+
+A local RTX 4060 / Torch 2.14.0+cu126 check used twelve predictions of a synthetic
+640x360 frame with one configured core checkpoint and six busy I/O threads.
+The previous path used seven prediction threads/cuBLAS handles and reserved
+338 MiB CUDA memory; the dedicated path used one handle and reserved 146 MiB.
+This narrow reproduction does not establish full-profile throughput, all-model
+peak memory, or recovery from host-wide exhaustion. Do not infer GPU capacity
+for additional cameras from registration capacity or these measurements.
+
 ## Physical-camera registration slots
 
 `enrollmentPreviewPorts` may explicitly configure up to 16 distinct physical-camera

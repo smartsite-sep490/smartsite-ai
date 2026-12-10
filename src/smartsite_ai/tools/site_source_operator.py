@@ -33,6 +33,7 @@ from smartsite_ai.source_control_models import (
 )
 from smartsite_ai.source_process_driver import SourceProcessDriver
 from smartsite_ai.source_resume_models import ResumePrepare
+from smartsite_ai.source_runtime_models import RuntimeStatusRequest
 from smartsite_ai.tools.run_source_control import (
     build_source_control_app,
     has_global_site_scope,
@@ -55,6 +56,7 @@ _POST = {
     "prepare",
     "commit",
     "resume-status",
+    "runtime-status",
     "prepare-resume",
     "commit-resume",
     "reconcile-failed-start",
@@ -248,6 +250,8 @@ class SiteSourceOperators:
         profile.pop("enrollmentPreviewPorts", None)
         profile.pop("browserWorkerPreviewPorts", None)
         profile.pop("browserWorkerGenerationMaxLifetimeSeconds", None)
+        if profile.get("minimumAvailableMemoryBytes") is None:
+            profile.pop("minimumAvailableMemoryBytes", None)
         profile.update(
             siteId=target_site,
             cameraId=camera,
@@ -313,6 +317,8 @@ def _command(
         raise ValueError()
     if operation == "probe":
         return policy.resolve(SourceDraft.model_validate_json(raw)), value
+    elif operation == "runtime-status":
+        RuntimeStatusRequest.model_validate_json(raw)
     elif operation == "prepare-resume":
         ResumePrepare.model_validate_json(raw)
     elif operation == "reconcile-failed-start":
@@ -568,11 +574,19 @@ def build_site_operator_app(
                     return dispatched
 
             try:
-                result = (
-                    await _connected_probe(request, guarded_dispatch())
-                    if operation == "probe"
-                    else await guarded_dispatch()
-                )
+                if operation == "runtime-status":
+                    async with asyncio.timeout(5):
+                        result = await guarded_dispatch()
+                else:
+                    result = (
+                        await _connected_probe(request, guarded_dispatch())
+                        if operation == "probe"
+                        else await guarded_dispatch()
+                    )
+            except TimeoutError:
+                if operation == "runtime-status":
+                    return _error(504, "SOURCE_STATUS_TIMEOUT")
+                raise
             except _ClientGone:
                 return _error(499, "SOURCE_TEST_CANCELLED")
             value = result["payload"]

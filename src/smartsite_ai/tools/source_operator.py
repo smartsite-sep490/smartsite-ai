@@ -74,6 +74,10 @@ class OperatorProfile(BaseModel):
     state_directory: Path = Field(alias="stateDirectory")
     preview_port: int = Field(alias="previewPort", ge=1, le=65535)
 
+    minimum_available_memory_bytes: int | None = Field(
+        default=None, alias="minimumAvailableMemoryBytes", ge=1, le=2**53 - 1
+    )
+
     enrollment_preview_ports: tuple[Annotated[int, Field(ge=1, le=65535)], ...] = Field(
         default=(), alias="enrollmentPreviewPorts", max_length=16
     )
@@ -377,7 +381,11 @@ def build_operator_app(
             ],
         }
     )
-    activator = SourceActivator(registry, driver)
+    activator = SourceActivator(
+        registry,
+        driver,
+        minimum_available_memory_bytes=profile.minimum_available_memory_bytes,
+    )
     app = build_source_control_app(
         scoped_host,
         control_token,
@@ -431,6 +439,7 @@ def build_operator_app(
                 "prepare",
                 "commit",
                 "resume-status",
+                "runtime-status",
                 "prepare-resume",
                 "commit-resume",
                 "reconcile-failed-start",

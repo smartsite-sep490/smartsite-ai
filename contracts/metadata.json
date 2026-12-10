@@ -176,5 +176,47 @@
     "deliveryContextPath": "contracts/schemas/v1/worker-event-delivery-context.json",
     "sourceDeliveryContextPath": "contracts/schemas/v1/worker-event-delivery-context.json",
     "deliveryContextSha256": "bcaaee2aab62bcecdc409e23c1362163adf0ba15a76432b353c9a2ab73ea736c"
+  },
+  "sourceRuntimeStatus": {
+    "schemaVersion": "1.0.0",
+    "sourceRepository": "smartsite-sep490/smartsite",
+    "sourceCommitSha": "a87118214615f1b831151612e6669b2a573f43ea",
+    "files": [
+      {
+        "path": "contracts/source-runtime-status.md",
+        "sourcePath": "contracts/source-runtime-status.md",
+        "sha256": "0648bdbfc44126c547266313b72dccb2ca7bd5e98494ed3c9a8c64fe01e15644"
+      },
+      {
+        "path": "contracts/schemas/v1.0/source-runtime-status-request.json",
+        "sourcePath": "contracts/schemas/v1.0/source-runtime-status-request.json",
+        "sha256": "b2238bbcb30ddf6744c3d2fcf6a3bbf370afb8cbb215488ca4edfc12ddda7655"
+      },
+      {
+        "path": "contracts/schemas/v1.0/source-runtime-status.json",
+        "sourcePath": "contracts/schemas/v1.0/source-runtime-status.json",
+        "sha256": "0391234f46ecee737a8df8f7c6855e3e19fef399f671779146e0b7cd0d2cc8cf"
+      },
+      {
+        "path": "contracts/schemas/v1.0/source-runtime-exit-prepare.json",
+        "sourcePath": "contracts/schemas/v1.0/source-runtime-exit-prepare.json",
+        "sha256": "d0c4c3c317d2893787e98ddfb2674a0ba7749701cbc005d08403285ae698c406"
+      },
+      {
+        "path": "contracts/examples/v1.0/source-runtime-status-request.json",
+        "sourcePath": "contracts/examples/v1.0/source-runtime-status-request.json",
+        "sha256": "e58a15772fd83118132ff5171ccebb6f7c2d5615b97fe05401a0c3a6dd46f042"
+      },
+      {
+        "path": "contracts/examples/v1.0/source-runtime-exited-ready.json",
+        "sourcePath": "contracts/examples/v1.0/source-runtime-exited-ready.json",
+        "sha256": "cf1c235be967c00340b0742d5d0cbc29221fcf3d6d3e470d176323708e3fa53a"
+      },
+      {
+        "path": "contracts/examples/v1.0/source-runtime-exit-prepare.json",
+        "sourcePath": "contracts/examples/v1.0/source-runtime-exit-prepare.json",
+        "sha256": "87430af9f3f816c66ca397cc08525e633a4ffe757a54202db21ec0361b0c7cee"
+      }
+    ]
   }
 }

@@ -14,6 +14,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr
 from smartsite_ai.source_activation import SourceActivationError, SourceActivator
 from smartsite_ai.source_control_models import SourceDraft, SourcePolicy, SourceRejected
 from smartsite_ai.source_resume_models import ResumePrepare
+from smartsite_ai.source_runtime_models import RuntimeStatusRequest
 
 
 class _ClientGone(Exception):
@@ -129,6 +130,12 @@ def source_control_router(
                     if activator is not None and activator.supports_resume((site_id, camera_id))
                     else {}
                 ),
+                **(
+                    {"runtimeStatusSupported": True}
+                    if activator is not None
+                    and activator.supports_runtime_status((site_id, camera_id))
+                    else {}
+                ),
                 "sourceRevision": (activator.registry.read((site_id, camera_id)) or {}).get(
                     "sourceRevision", 0
                 )
@@ -195,6 +202,30 @@ def source_control_router(
         )
 
     if activator is not None:
+
+        @router.post(
+            "/v1/source-control/{site_id}/{camera_id}/runtime-status", include_in_schema=False
+        )
+        async def runtime_status(request: Request, site_id: str, camera_id: str) -> JSONResponse:
+            denied = authorize(request, site_id, camera_id)
+            if denied is not None:
+                return denied
+            try:
+                body = RuntimeStatusRequest.model_validate(await activation_body(request))
+            except (ValueError, TypeError, KeyError):
+                return error(400, "INVALID_SOURCE_COMMAND")
+            except TimeoutError:
+                return error(408, "SOURCE_BODY_TIMEOUT")
+            try:
+                async with asyncio.timeout(5), lock:
+                    result = await activator.runtime_status((site_id, camera_id), body)
+                return JSONResponse({"schemaVersion": "1.0.0", **result}, headers=headers)
+            except SourceActivationError:
+                return error(409, "SOURCE_RECONCILIATION_REQUIRED")
+            except TimeoutError:
+                return error(504, "SOURCE_STATUS_TIMEOUT")
+            except Exception:
+                return error(503, "SOURCE_STATUS_UNAVAILABLE")
 
         @router.post(
             "/v1/source-control/{site_id}/{camera_id}/resume-status", include_in_schema=False

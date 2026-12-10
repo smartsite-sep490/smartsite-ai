@@ -37,7 +37,7 @@ class UltralyticsYoloRunner:
     """Run a verified local Ultralytics model only after explicit loading.
 
     ``predict`` mutates provider state and ``Yolo11Detector`` dispatches it with
-    ``asyncio.to_thread``. Concurrent calls are not proven safe.
+    the runtime-owned prediction executor. Concurrent calls are not proven safe.
     """
 
     concurrent_inference_safe = False

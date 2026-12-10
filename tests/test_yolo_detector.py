@@ -1,15 +1,17 @@
 import asyncio
 import time
 from collections.abc import Iterable
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from math import inf, nan
 from pathlib import Path
-from threading import Event, Lock
+from threading import Event, Lock, get_ident
 from uuid import UUID
 
 import pytest
 
 from smartsite_ai.inference.artifacts import VerifiedModelArtifact
+from smartsite_ai.inference.execution import inference_execution
 from smartsite_ai.inference.yolo import (
     DetectorUnavailableError,
     InferenceResultError,
@@ -109,35 +111,38 @@ class BlockingRunner:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("fail_first", [False, True])
+@pytest.mark.parametrize("scoped_executor", [False, True])
 async def test_cancelled_prediction_keeps_shared_lane_until_native_work_finishes(
     fail_first: bool,
+    scoped_executor: bool,
 ) -> None:
-    runner = BlockingRunner(fail_first=fail_first)
-    lane = SerializingDetector(Yolo11Detector(make_artifact(), runner))
-    first = asyncio.create_task(lane.detect(make_frame()))
-    second = None
-    try:
-        await asyncio.wait_for(runner.started.wait(), 1)
-        first.cancel()
-        await asyncio.sleep(0)
-        first.cancel()
-        await asyncio.sleep(0)
-        first.cancel()
-        second = asyncio.create_task(lane.detect(make_frame(sequence_number=5)))
-        await asyncio.sleep(0.05)
-        assert not first.done(), "cancellation returned while native prediction was active"
-        assert runner.calls == 1, "another camera entered the active native model"
-        runner.release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(first, 1)
-        batch = await asyncio.wait_for(second, 1)
-        assert batch.sequence_number == 5
-        assert runner.max_in_flight == 1 and runner.in_flight == 0
-    finally:
-        runner.release.set()
-        await asyncio.gather(
-            first, *([second] if second is not None else []), return_exceptions=True
-        )
+    with inference_execution() if scoped_executor else nullcontext():
+        runner = BlockingRunner(fail_first=fail_first)
+        lane = SerializingDetector(Yolo11Detector(make_artifact(), runner))
+        first = asyncio.create_task(lane.detect(make_frame()))
+        second = None
+        try:
+            await asyncio.wait_for(runner.started.wait(), 1)
+            first.cancel()
+            await asyncio.sleep(0)
+            first.cancel()
+            await asyncio.sleep(0)
+            first.cancel()
+            second = asyncio.create_task(lane.detect(make_frame(sequence_number=5)))
+            await asyncio.sleep(0.05)
+            assert not first.done(), "cancellation returned while native prediction was active"
+            assert runner.calls == 1, "another camera entered the active native model"
+            runner.release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(first, 1)
+            batch = await asyncio.wait_for(second, 1)
+            assert batch.sequence_number == 5
+            assert runner.max_in_flight == 1 and runner.in_flight == 0
+        finally:
+            runner.release.set()
+            await asyncio.gather(
+                first, *([second] if second is not None else []), return_exceptions=True
+            )
 
 
 @pytest.mark.anyio
@@ -305,3 +310,36 @@ def test_detect_runs_synchronous_prediction_off_the_event_loop() -> None:
     asyncio.run(exercise())
 
     assert ticks > 1
+
+
+@pytest.mark.anyio
+async def test_runtime_prediction_thread_is_separate_from_busy_io_pool() -> None:
+    thread_ids: list[int] = []
+
+    class RecordingRunner:
+        def predict(self, frame: FrameEnvelope) -> Iterable[RawYoloDetection]:
+            thread_ids.append(get_ident())
+            return ()
+
+    detector = Yolo11Detector(make_artifact(), RecordingRunner())
+    with inference_execution():
+        await detector.detect(make_frame())
+        # Occupy a default-pool thread between predictions: inference must not
+        # migrate to another provider thread when capture/delivery are busy.
+        busy = Event()
+        release = Event()
+
+        def io() -> None:
+            busy.set()
+            release.wait(2)
+
+        task = asyncio.create_task(asyncio.to_thread(io))
+        try:
+            while not busy.is_set():
+                await asyncio.sleep(0)
+            await detector.detect(make_frame(sequence_number=5))
+        finally:
+            release.set()
+            await task
+    assert len(thread_ids) == 2
+    assert len(set(thread_ids)) == 1

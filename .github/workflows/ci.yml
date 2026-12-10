@@ -37,6 +37,22 @@ jobs:
         run: |
           uv lock --check
           uv sync --frozen
+      - name: Verify physical runtime status canonical bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          physical_source="$RUNNER_TEMP/physical-runtime-source"
+          git init --quiet "$physical_source"
+          git -C "$physical_source" remote add origin https://github.com/smartsite-sep490/smartsite.git
+          physical_commit=$(python -c 'import json; print(json.load(open("contracts/metadata.json"))["sourceRuntimeStatus"]["sourceCommitSha"])')
+          git -C "$physical_source" fetch --depth=1 origin "$physical_commit"
+          PHYSICAL_SOURCE="$physical_source" python - <<'PY'
+          import json, os, pathlib, subprocess
+          metadata = json.loads(pathlib.Path("contracts/metadata.json").read_text())["sourceRuntimeStatus"]
+          for entry in metadata["files"]:
+              actual = subprocess.check_output(["git", "-C", os.environ["PHYSICAL_SOURCE"], "show", metadata["sourceCommitSha"] + ":" + entry["sourcePath"]])
+              assert pathlib.Path(entry["path"]).read_bytes() == actual, entry["path"]
+          PY
       - name: Verify vendored contract against its immutable source commit
         shell: bash
         run: |

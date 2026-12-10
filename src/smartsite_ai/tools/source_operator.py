@@ -44,7 +44,7 @@ from smartsite_ai.runtime.source_control_child import _require_live_source
 from smartsite_ai.runtime.supervisor import _finish_cleanup
 from smartsite_ai.source_activation import SourceActivator, SourceRegistry
 from smartsite_ai.source_control_api import ProbeFrame
-from smartsite_ai.source_control_models import SourcePolicy, resolve_physical_resource_id
+from smartsite_ai.source_control_models import resolve_physical_resource_id
 from smartsite_ai.source_process_driver import SourceProcessDriver
 from smartsite_ai.source_resume_models import ResumeConfiguration, ResumeManifest
 from smartsite_ai.tools.configuration_host_config import HostConfiguration, load_host_configuration
@@ -618,7 +618,7 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
     source = values["SMARTSITE_AI_SOURCE_RUNTIME_SOURCE"]
     if not source or len(source) > 4096:
         raise ValueError("Invalid selected source")
-    _require_live_source(source, SourcePolicy(host.webcams, host.videos, host.networks))
+    _require_live_source(source, host.source_policy())
     effective_resource_id = resolve_physical_resource_id(source, capture.resource_id)
     raw = values["SMARTSITE_AI_SOURCE_RUNTIME_GENERATION"]
     if len(raw.encode("utf-8")) > 4096:

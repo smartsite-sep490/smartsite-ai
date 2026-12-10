@@ -1475,3 +1475,13 @@ conflict with the still-PREPARED restored-owner request. Preserve the encrypted
 journal and credential artifacts and reconcile them manually; retries must not
 mint another owner or claim idempotent success. Proof expiry also leaves the
 existing state intact for review, rather than extending or bypassing its TTL.
+
+## Local RTSP camera relays
+
+A host operator can register one dedicated loopback stream by adding its exact URL
+to the optional `local_relay_endpoints` array in the source host manifest. For
+example, `rtsp://127.0.0.1:18554/example-camera` permits only that stream. Use an
+explicit port and a single path segment. Run the relay on the AI host, bind its
+listener to loopback, protect the manifest, and keep camera credentials in the
+relay's secret store. Apply the source through the usual probe and activation
+flow. An empty list grants no additional access.

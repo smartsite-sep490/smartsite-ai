@@ -161,6 +161,20 @@ Harness and Hook object evidence must never imply correct wearing, safe anchorag
 or missing-PPE findings. Filtering unsupported families from the immutable v1
 preview retains `UNKNOWN` rather than falsely displaying `COMPLIANT`.
 
+An existing `nov26-12` runtime manifest may also opt into a dedicated Goggles-only
+specialist by supplying both `gogglesSupplementModelSpec` (an existing local
+absolute artifact spec matching `nov26-12`) and
+`gogglesSupplementModelProfile: "nov26-goggles-only"`. Both fields default to
+absent and are omitted from serialized manifests when unset so existing five-model
+templates, provenance hashes and runner lifecycles stay unchanged. When enabled,
+the baseline `nov26-12` supplement suppresses `Goggles`/`NO-Goggles` while
+retaining verbatim `Gloves`, `NO-Gloves`, `Boots` and `NO-Boots` ownership, and
+the specialist forwards only `Goggles` (plus `NO-Goggles` when
+`supplementEmitNegatives` is true) without fabricating `MISSING` from absence or
+falling back silently after a configured artifact error. This source routing does
+not activate any checkpoint, change thresholds, or resolve macro clear-glasses or
+black-gloves gaps.
+
 SmartSite AI is the independent computer-vision and AI service for the SmartSite construction-site management platform.
 
 The service is responsible for camera ingestion, visual detection, tracking, PPE monitoring, restricted-zone monitoring, identity experiments, evidence generation, and supplementary OpenAI analysis. It does **not** own construction-site business authorization.

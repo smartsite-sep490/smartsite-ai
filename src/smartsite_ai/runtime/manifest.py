@@ -13,8 +13,10 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from smartsite_ai.inference.ppe_profiles import (
+    GOGGLES_SUPPLEMENT_PROFILES,
     MASK_SUPPLEMENT_PROFILES,
     ExperimentalPpeProfile,
+    GogglesSupplementProfile,
     MaskSupplementProfile,
     PresentOnlyObjectProfile,
     SupplementalPpeProfile,
@@ -174,6 +176,10 @@ class CameraManifestEntry(_StrictModel):
         return self
 
 
+def _is_none(value: object) -> bool:
+    return value is None
+
+
 class CameraRuntimeManifest(_StrictModel):
     schema_version: Literal["1"] = Field(alias="schemaVersion")
     model_spec: str = Field(alias="modelSpec", min_length=1, max_length=1024)
@@ -188,6 +194,18 @@ class CameraRuntimeManifest(_StrictModel):
     )
     supplement_emit_negatives: bool = Field(
         default=False, alias="supplementEmitNegatives", strict=True
+    )
+    goggles_supplement_model_spec: str | None = Field(
+        default=None,
+        alias="gogglesSupplementModelSpec",
+        min_length=1,
+        max_length=1024,
+        exclude_if=_is_none,
+    )
+    goggles_supplement_model_profile: GogglesSupplementProfile | None = Field(
+        default=None,
+        alias="gogglesSupplementModelProfile",
+        exclude_if=_is_none,
     )
     mask_supplement_model_spec: str | None = Field(
         default=None, alias="maskSupplementModelSpec", min_length=1, max_length=1024
@@ -238,6 +256,18 @@ class CameraRuntimeManifest(_StrictModel):
             self.experimental_model_profile is not None
             or self.observation_schema_version != "1.1.0"
             or not _is_portable_absolute_path(self.supplement_model_spec)
+        ):
+            raise ValueError("camera runtime manifest is invalid")
+        if (self.goggles_supplement_model_spec is None) != (
+            self.goggles_supplement_model_profile is None
+        ):
+            raise ValueError("camera runtime manifest is invalid")
+        if self.goggles_supplement_model_spec is not None and (
+            self.experimental_model_profile is not None
+            or self.supplement_model_profile != "nov26-12"
+            or self.goggles_supplement_model_profile not in GOGGLES_SUPPLEMENT_PROFILES
+            or self.observation_schema_version != "1.1.0"
+            or not _is_portable_absolute_path(self.goggles_supplement_model_spec)
         ):
             raise ValueError("camera runtime manifest is invalid")
         if (self.present_only_object_model_spec is None) != (
@@ -335,6 +365,7 @@ class BoundManifest:
         model_spec: Path,
         person_model_spec: Path | None = None,
         supplement_model_spec: Path | None = None,
+        goggles_supplement_model_spec: Path | None = None,
         mask_supplement_model_spec: Path | None = None,
         present_only_object_model_spec: Path | None = None,
         eye_localization_model_spec: Path | None = None,
@@ -344,6 +375,7 @@ class BoundManifest:
         self.model_spec = model_spec
         self.person_model_spec = person_model_spec
         self.supplement_model_spec = supplement_model_spec
+        self.goggles_supplement_model_spec = goggles_supplement_model_spec
         self.mask_supplement_model_spec = mask_supplement_model_spec
         self.present_only_object_model_spec = present_only_object_model_spec
         self.eye_localization_model_spec = eye_localization_model_spec
@@ -383,6 +415,13 @@ def bind_manifest(
     supplement_model_spec = (
         _existing_file(Path(manifest.supplement_model_spec), "supplement model spec")
         if manifest.supplement_model_spec is not None
+        else None
+    )
+    goggles_supplement_model_spec = (
+        _existing_file(
+            Path(manifest.goggles_supplement_model_spec), "goggles supplement model spec"
+        )
+        if manifest.goggles_supplement_model_spec is not None
         else None
     )
     mask_supplement_model_spec = (
@@ -447,6 +486,7 @@ def bind_manifest(
         model_spec=model_spec,
         person_model_spec=person_model_spec,
         supplement_model_spec=supplement_model_spec,
+        goggles_supplement_model_spec=goggles_supplement_model_spec,
         mask_supplement_model_spec=mask_supplement_model_spec,
         present_only_object_model_spec=present_only_object_model_spec,
         eye_localization_model_spec=eye_localization_model_spec,

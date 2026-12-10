@@ -192,12 +192,14 @@ class InsightFaceDemoRecognizer:
             return FaceVerificationResult(
                 verification_id=frame.verification_id,
                 status="QUALITY_FAILED",
+                model_version=_MODEL_VERSION,
                 reason_code="FACE_QUALITY_INSUFFICIENT",
             )
         if not templates:
             return FaceVerificationResult(
                 verification_id=frame.verification_id,
                 status="UNKNOWN",
+                model_version=_MODEL_VERSION,
                 reason_code="NO_ENROLLMENTS",
             )
         try:
@@ -217,6 +219,7 @@ class InsightFaceDemoRecognizer:
             return FaceVerificationResult(
                 verification_id=frame.verification_id,
                 status="LOW_CONFIDENCE",
+                model_version=_MODEL_VERSION,
                 reason_code="FACE_MATCH_UNCERTAIN",
             )
         return FaceVerificationResult(

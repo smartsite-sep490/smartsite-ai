@@ -23,7 +23,7 @@ from smartsite_ai.inference.ppe_profiles import (
     SupplementalPpeProfile,
     experimental_ppe_profile,
 )
-from smartsite_ai.inference.protocol import DetectorProtocol
+from smartsite_ai.inference.protocol import DetectorProtocol, EyeLandmarkExtractorProtocol
 from smartsite_ai.ingestion.browser_uplink import BrowserUplinkFrameSource
 from smartsite_ai.ingestion.config import StreamConfig
 from smartsite_ai.ingestion.queue import PreviewFrameQueue
@@ -341,6 +341,7 @@ def assemble_sessions(
     combined_tracked_frame_delivery: bool = False,
     tracked_frame_detect_ahead: bool = False,
     preliminary_object_preview: bool = False,
+    eye_landmark_extractor: EyeLandmarkExtractorProtocol | None = None,
 ) -> tuple[CameraSession, ...]:
     """Create isolated tracker, poller, outbox, and evidence state per camera."""
 
@@ -554,6 +555,7 @@ def assemble_sessions(
                         else None
                     ),
                     zone_anchor=camera.entry.zone_anchor,
+                    eye_landmark_extractor=eye_landmark_extractor,
                 )
             preview = CameraPreviewObserver(
                 camera.camera_external_id,
@@ -614,6 +616,7 @@ def assemble_sessions(
             delivery_interval_seconds=delivery_interval_seconds,
             evidence_publisher=evidence_publisher,
             partitioned_frame_delivery=camera.entry.partitioned_frame_delivery,
+            eye_landmark_extractor=eye_landmark_extractor,
         )
         worker_ref.append(worker)
         sessions.append(

@@ -12,6 +12,8 @@ from uuid import UUID
 
 from smartsite_ai.core.region_configuration_store import CameraBundle
 from smartsite_ai.domain.regions import CameraRegionConfiguration
+from smartsite_ai.inference.protocol import EyeLandmarkExtractorProtocol
+from smartsite_ai.inference.yunet_eye_landmarks import extract_goggles_eye_landmarks_async
 from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.pipelines.analysis_frame import PreliminaryObjectFrame
 from smartsite_ai.processing_worker import (
@@ -47,6 +49,7 @@ class PreliminaryObjectPreviewWorker:
         stop_timeout: float = 2.0,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         monotonic_clock: Callable[[], float] = time.monotonic,
+        eye_landmark_extractor: EyeLandmarkExtractorProtocol | None = None,
     ) -> None:
         if not camera_external_id or len(camera_external_id) > 128:
             raise ValueError("Preliminary preview camera identity is invalid")
@@ -102,6 +105,8 @@ class PreliminaryObjectPreviewWorker:
         self._stop_timeout = stop_timeout
         self._clock = clock
         self._monotonic_clock = monotonic_clock
+        self._eye_landmark_extractor = eye_landmark_extractor
+        self._eye_landmark_warned_errors: set[str] = set()
 
         self._pending: tuple[FrameEnvelope, float] | None = None
         self._in_flight: tuple[str, int] | None = None
@@ -246,6 +251,17 @@ class PreliminaryObjectPreviewWorker:
             self.failed_detects += 1
             return
 
+        face_landmarks = await extract_goggles_eye_landmarks_async(
+            self._eye_landmark_extractor,
+            frame,
+            batch,
+            person_min_confidence=self._person_min_confidence,
+            person_nms_iou_threshold=self._person_nms_iou_threshold,
+            warned_error_ref=self._eye_landmark_warned_errors,
+        )
+        if self._stopping:
+            return
+
         self._analysis.offer_preliminary(
             PreliminaryObjectFrame(
                 frame=frame,
@@ -256,6 +272,7 @@ class PreliminaryObjectPreviewWorker:
                 person_min_confidence=self._person_min_confidence,
                 person_nms_iou_threshold=self._person_nms_iou_threshold,
                 enforce_ppe_spatial_guards=True,
+                face_landmarks_by_owner=tuple(face_landmarks.items()),
             )
         )
         self.completed_previews += 1

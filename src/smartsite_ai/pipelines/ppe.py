@@ -23,12 +23,16 @@ from smartsite_ai.inference.ppe_profiles import (
     SupplementalPpeProfile,
 )
 from smartsite_ai.pipelines._geometry import (
+    FaceEyeMouthLandmarks,
+    OwnerBoxKey,
     bottom_center,
     box_center,
     box_contains_point,
     fits_gloves_hand_region,
     fits_goggles_eye_region,
+    fits_goggles_face_landmarks,
     intersection_over_second,
+    lookup_face_landmarks,
     point_in_polygon,
     to_observation_bounding_box,
 )
@@ -297,6 +301,8 @@ class PpePipeline:
         self,
         tracked_frame: TrackedFrame,
         observation_region: CameraObservationRegionConfiguration,
+        *,
+        face_landmarks_by_owner: Mapping[OwnerBoxKey, FaceEyeMouthLandmarks] | None = None,
     ) -> tuple[PpeObservation | RegionalSupplementalPpeObservation, ...]:
         """Build PPE observations using the supplied immutable region context."""
 
@@ -309,7 +315,11 @@ class PpePipeline:
             )
         )
         observations: list[PpeObservation | RegionalSupplementalPpeObservation] = []
-        for track_id, item, status, detection in self._observations(tracked_frame, eligible_people):
+        for track_id, item, status, detection in self._observations(
+            tracked_frame,
+            eligible_people,
+            face_landmarks_by_owner=face_landmarks_by_owner,
+        ):
             payload = {
                 **self._observation_fields(track_id, item, status, detection),
                 "regionId": observation_region.region_id,
@@ -326,6 +336,8 @@ class PpePipeline:
         tracked_frame: TrackedFrame,
         regions: Iterable[CameraObservationRegionConfiguration],
         required_ppe: Iterable[MaskPolicyPpeItem],
+        *,
+        face_landmarks_by_owner: Mapping[OwnerBoxKey, FaceEyeMouthLandmarks] | None = None,
     ) -> tuple[CameraPpeObservation | MaskCameraPpeObservation, ...]:
         """Evaluate the camera default only for tracks outside all configured polygons."""
         required = frozenset(required_ppe)
@@ -341,7 +353,11 @@ class PpePipeline:
             )
         )
         observations: list[CameraPpeObservation | MaskCameraPpeObservation] = []
-        for track_id, item, status, detection in self._observations(tracked_frame, outside):
+        for track_id, item, status, detection in self._observations(
+            tracked_frame,
+            outside,
+            face_landmarks_by_owner=face_landmarks_by_owner,
+        ):
             if item not in required:
                 continue
             payload = {
@@ -355,13 +371,21 @@ class PpePipeline:
         return tuple(observations)
 
     def _observations(
-        self, tracked_frame: TrackedFrame, eligible_people: tuple[TrackedPerson, ...]
+        self,
+        tracked_frame: TrackedFrame,
+        eligible_people: tuple[TrackedPerson, ...],
+        *,
+        face_landmarks_by_owner: Mapping[OwnerBoxKey, FaceEyeMouthLandmarks] | None = None,
     ) -> Iterator[
         tuple[int, MaskPolicyPpeItem, Literal["PRESENT", "MISSING"], NormalizedDetection | None]
     ]:
         if not eligible_people:
             return
-        associations, conflicted = self._associate(tracked_frame, eligible_people)
+        associations, conflicted = self._associate(
+            tracked_frame,
+            eligible_people,
+            face_landmarks_by_owner=face_landmarks_by_owner,
+        )
         for person in eligible_people:
             for item in self._items:
                 key = (person.track_id, item)
@@ -388,6 +412,7 @@ class PpePipeline:
         *,
         class_mapping: Mapping[str, tuple[PpeEvidenceItem, Literal["PRESENT", "MISSING"]]]
         | None = None,
+        face_landmarks_by_owner: Mapping[OwnerBoxKey, FaceEyeMouthLandmarks] | None = None,
     ) -> tuple[
         dict[
             tuple[int, PpeEvidenceItem], tuple[Literal["PRESENT", "MISSING"], NormalizedDetection]
@@ -431,14 +456,27 @@ class PpePipeline:
             ((coverage, person),) = candidates
             if person.track_id not in eligible_track_ids:
                 continue
-            # Coarse geometric localization guards (not face-landmark or hand-pose models):
-            # upper-half eye heuristic for Goggles and coarse size/top-crown heuristic for
-            # Gloves abstain out-of-region boxes to UNKNOWN without fabricating MISSING.
-            if item == "GOGGLES" and not fits_goggles_eye_region(
-                person.bounding_box, detection.bounding_box, detection_center
-            ):
-                abstained_spatial.add((person.track_id, item))
-                continue
+            # Region localization guards: when same-frame eye/nose/mouth landmarks exist for this
+            # owner, apply fits_goggles_face_landmarks; otherwise fall back to the coarse upper-half
+            # heuristic. Out-of-region boxes abstain to UNKNOWN without fabricating MISSING.
+            if item == "GOGGLES":
+                owner_face = (
+                    lookup_face_landmarks(face_landmarks_by_owner, person.bounding_box)
+                    if face_landmarks_by_owner
+                    else None
+                )
+                goggles_fit = (
+                    fits_goggles_face_landmarks(
+                        owner_face, detection.bounding_box, detection_center
+                    )
+                    if owner_face is not None
+                    else fits_goggles_eye_region(
+                        person.bounding_box, detection.bounding_box, detection_center
+                    )
+                )
+                if not goggles_fit:
+                    abstained_spatial.add((person.track_id, item))
+                    continue
             if item == "GLOVES" and not fits_gloves_hand_region(
                 person.bounding_box, detection.bounding_box, detection_center
             ):

@@ -204,6 +204,9 @@ class CameraRuntimeManifest(_StrictModel):
     present_only_object_model_profile: PresentOnlyObjectProfile | None = Field(
         default=None, alias="presentOnlyObjectModelProfile"
     )
+    eye_localization_model_spec: str | None = Field(
+        default=None, alias="eyeLocalizationModelSpec", min_length=1, max_length=1024
+    )
     experimental_model_profile: ExperimentalPpeProfile | None = Field(
         default=None, alias="experimentalModelProfile"
     )
@@ -289,6 +292,10 @@ class CameraRuntimeManifest(_StrictModel):
             self.person_model_spec
         ):
             raise ValueError("camera runtime manifest is invalid")
+        if self.eye_localization_model_spec is not None and not _is_portable_absolute_path(
+            self.eye_localization_model_spec
+        ):
+            raise ValueError("camera runtime manifest is invalid")
         return self
 
 
@@ -330,6 +337,7 @@ class BoundManifest:
         supplement_model_spec: Path | None = None,
         mask_supplement_model_spec: Path | None = None,
         present_only_object_model_spec: Path | None = None,
+        eye_localization_model_spec: Path | None = None,
     ) -> None:
         self.manifest = manifest
         self.cameras = cameras
@@ -338,6 +346,7 @@ class BoundManifest:
         self.supplement_model_spec = supplement_model_spec
         self.mask_supplement_model_spec = mask_supplement_model_spec
         self.present_only_object_model_spec = present_only_object_model_spec
+        self.eye_localization_model_spec = eye_localization_model_spec
 
 
 def parse_manifest(document: object) -> CameraRuntimeManifest:
@@ -388,6 +397,11 @@ def bind_manifest(
         if manifest.present_only_object_model_spec is not None
         else None
     )
+    eye_localization_model_spec = (
+        _existing_file(Path(manifest.eye_localization_model_spec), "eye localization model spec")
+        if manifest.eye_localization_model_spec is not None
+        else None
+    )
     bound: list[BoundCamera] = []
     seen_sources: set[str] = set()
     for entry in manifest.cameras:
@@ -435,6 +449,7 @@ def bind_manifest(
         supplement_model_spec=supplement_model_spec,
         mask_supplement_model_spec=mask_supplement_model_spec,
         present_only_object_model_spec=present_only_object_model_spec,
+        eye_localization_model_spec=eye_localization_model_spec,
     )
 
 

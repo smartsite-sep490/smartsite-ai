@@ -25,11 +25,13 @@ from pydantic import (
 )
 
 from smartsite_ai.inference.artifacts import (
+    ArtifactChecksumMismatchError,
     ArtifactNotFoundError,
     ArtifactValidationError,
     ModelArtifactSpec,
     VerifiedModelArtifact,
     _has_link_like_component,
+    _sha256_file,
     verify_model_artifact,
 )
 from smartsite_ai.inference.ppe_profiles import (
@@ -44,6 +46,12 @@ from smartsite_ai.inference.ppe_profiles import (
     SupplementalPpeProfile,
 )
 from smartsite_ai.inference.yolo import RawYoloDetection, Yolo11Detector
+from smartsite_ai.inference.yunet_eye_landmarks import (
+    DEFAULT_MAX_FRAME_CPU_BUDGET_MS,
+    MAX_EYE_LANDMARK_OWNERS_PER_FRAME,
+    MAX_HEAD_ROI_DIMENSION,
+    YunetEyeLandmarkExtractor,
+)
 from smartsite_ai.ingestion.envelope import FrameEnvelope
 
 CANONICAL_PPE_CLASS_MAP: tuple[tuple[int, str], ...] = LEGACY_PPE_5_PROFILE.class_map
@@ -345,6 +353,214 @@ def load_mask_supplement_artifact_spec(
     if profile != "unified15-mask-only":
         raise ArtifactValidationError("unsupported mask supplement PPE profile")
     return _load_validated_spec(path, context={"experimental_profile": "unified-ppe-15"})
+
+
+class EyeLocalizationArtifactSpec(_StrictFrozenModel):
+    """Declared metadata for an optional CPU YuNet eye-localization guard artifact."""
+
+    artifact_id: str = Field(min_length=1, max_length=128, pattern=_NO_NUL_PATTERN)
+    version: str = Field(min_length=1, max_length=64, pattern=_NO_NUL_PATTERN)
+    model_family: Literal["yunet"]
+    artifact_path: Path
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    source_url: str | None = Field(
+        default=None, min_length=1, max_length=2048, pattern=_NO_NUL_PATTERN
+    )
+    license: Literal["MIT"]
+    dataset_provenance: str = Field(min_length=1, max_length=512, pattern=_NO_NUL_PATTERN)
+    device: Literal["cpu"] = "cpu"
+    score_threshold: float = Field(default=0.5, gt=0.0, le=1.0)
+    nms_threshold: float = Field(default=0.3, gt=0.0, le=1.0)
+    max_roi_dimension: int = Field(default=MAX_HEAD_ROI_DIMENSION, ge=64, le=MAX_HEAD_ROI_DIMENSION)
+    max_owners_per_frame: int = Field(
+        default=MAX_EYE_LANDMARK_OWNERS_PER_FRAME, ge=1, le=MAX_EYE_LANDMARK_OWNERS_PER_FRAME
+    )
+    max_frame_cpu_budget_ms: float = Field(
+        default=DEFAULT_MAX_FRAME_CPU_BUDGET_MS, gt=0.0, le=100.0
+    )
+
+
+class _EyeLocalizationSpecDocument(_StrictFrozenModel):
+    artifact_id: str = Field(
+        alias="artifactId", min_length=1, max_length=128, pattern=_NO_NUL_PATTERN
+    )
+    version: str = Field(min_length=1, max_length=64, pattern=_NO_NUL_PATTERN)
+    model_family: str = Field(
+        alias="modelFamily", min_length=1, max_length=64, pattern=_NO_NUL_PATTERN
+    )
+    artifact_path: str = Field(
+        alias="artifactPath", min_length=1, max_length=4096, pattern=_NO_NUL_PATTERN
+    )
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    source_url: str | None = Field(
+        default=None, alias="sourceUrl", min_length=1, max_length=2048, pattern=_NO_NUL_PATTERN
+    )
+    license: str = Field(min_length=1, max_length=128, pattern=_NO_NUL_PATTERN)
+    dataset_provenance: str = Field(
+        alias="datasetProvenance", min_length=1, max_length=512, pattern=_NO_NUL_PATTERN
+    )
+    device: str = Field(default="cpu", min_length=1, max_length=64, pattern=_NO_NUL_PATTERN)
+    score_threshold: float = Field(default=0.5, alias="scoreThreshold", gt=0.0, le=1.0)
+    nms_threshold: float = Field(default=0.3, alias="nmsThreshold", gt=0.0, le=1.0)
+    max_roi_dimension: int = Field(
+        default=MAX_HEAD_ROI_DIMENSION,
+        alias="maxRoiDimension",
+        ge=64,
+        le=MAX_HEAD_ROI_DIMENSION,
+    )
+    max_owners_per_frame: int = Field(
+        default=MAX_EYE_LANDMARK_OWNERS_PER_FRAME,
+        alias="maxOwnersPerFrame",
+        ge=1,
+        le=MAX_EYE_LANDMARK_OWNERS_PER_FRAME,
+    )
+    max_frame_cpu_budget_ms: float = Field(
+        default=DEFAULT_MAX_FRAME_CPU_BUDGET_MS,
+        alias="maxFrameCpuBudgetMs",
+        gt=0.0,
+        le=100.0,
+    )
+
+    @field_validator("model_family")
+    @classmethod
+    def validate_yunet_family(cls, value: str) -> str:
+        if value != "yunet":
+            raise ValueError("modelFamily must be yunet")
+        return value
+
+    @field_validator("license")
+    @classmethod
+    def validate_mit_license(cls, value: str) -> str:
+        if value != "MIT":
+            raise ValueError("eye localization weights license must be MIT")
+        return value
+
+    @field_validator("dataset_provenance")
+    @classmethod
+    def validate_dataset_provenance(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("datasetProvenance must be non-empty")
+        return stripped
+
+    @field_validator("device")
+    @classmethod
+    def validate_cpu_only_device(cls, value: str) -> str:
+        if value != "cpu":
+            raise ValueError("eye localization guard must run on cpu")
+        return value
+
+    @field_validator("artifact_path")
+    @classmethod
+    def validate_onnx_path(cls, value: str) -> str:
+        if Path(value).suffix.lower() != ".onnx":
+            raise ValueError("artifactPath must point to an .onnx file")
+        return value
+
+    @field_validator("source_url")
+    @classmethod
+    def validate_optional_source_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parsed = urlsplit(value)
+        if (
+            parsed.scheme != "https"
+            or not parsed.netloc
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("sourceUrl must be a public HTTPS URL without credentials or query")
+        return value
+
+
+def load_eye_localization_artifact_spec(path: str | Path) -> EyeLocalizationArtifactSpec:
+    """Read and strictly validate a local CPU YuNet eye-localization artifact spec."""
+
+    spec_path = Path(path)
+    raw = _read_bounded_json(spec_path)
+    _reject_secret_fields(raw)
+    if not isinstance(raw, dict):
+        raise ArtifactValidationError("artifact spec must be a JSON object")
+    try:
+        document = _EyeLocalizationSpecDocument.model_validate(raw)
+        artifact_candidate = Path(document.artifact_path)
+        resolved_candidate = (
+            artifact_candidate
+            if artifact_candidate.is_absolute()
+            else (spec_path.resolve().parent / artifact_candidate)
+        )
+        return EyeLocalizationArtifactSpec.model_validate(
+            {
+                "artifact_id": document.artifact_id,
+                "version": document.version,
+                "model_family": document.model_family,
+                "artifact_path": resolved_candidate,
+                "sha256": document.sha256,
+                "source_url": document.source_url,
+                "license": document.license,
+                "dataset_provenance": document.dataset_provenance,
+                "device": document.device,
+                "score_threshold": document.score_threshold,
+                "nms_threshold": document.nms_threshold,
+                "max_roi_dimension": document.max_roi_dimension,
+                "max_owners_per_frame": document.max_owners_per_frame,
+                "max_frame_cpu_budget_ms": document.max_frame_cpu_budget_ms,
+            }
+        )
+    except ValidationError as error:
+        raise ArtifactValidationError(f"invalid eye-localization artifact spec: {error}") from error
+
+
+def _verify_eye_localization_onnx(path: Path, expected_sha256: str) -> Path:
+    if not path.is_absolute():
+        raise ArtifactValidationError("eye-localization ONNX path must be absolute")
+    if path.suffix.lower() != ".onnx":
+        raise ArtifactValidationError("eye-localization artifact must have an .onnx extension")
+    try:
+        if _has_link_like_component(path):
+            raise ArtifactValidationError(
+                "eye-localization ONNX path must not traverse a symlink, junction, or reparse point"
+            )
+    except ArtifactValidationError:
+        raise
+    except OSError as error:
+        raise ArtifactValidationError(
+            "eye-localization ONNX path boundary cannot be inspected"
+        ) from error
+    if not path.exists():
+        raise ArtifactNotFoundError("eye-localization ONNX artifact does not exist")
+    if not path.is_file():
+        raise ArtifactValidationError("eye-localization ONNX path must be a regular file")
+    resolved_path = path.resolve(strict=True)
+    actual_sha256 = _sha256_file(resolved_path)
+    if not hmac.compare_digest(expected_sha256, actual_sha256):
+        raise ArtifactChecksumMismatchError(expected_sha256, actual_sha256)
+    return resolved_path
+
+
+def load_yunet_eye_landmark_extractor(
+    path: str | Path,
+    *,
+    detector_factory: Callable[[Path, float, float], Any] | None = None,
+    monotonic_clock: Callable[[], float] | None = None,
+) -> tuple[YunetEyeLandmarkExtractor, EyeLocalizationArtifactSpec]:
+    """Verify SHA-256 and load the optional CPU YuNet eye-landmark extractor."""
+
+    spec = load_eye_localization_artifact_spec(path)
+    verified_onnx = _verify_eye_localization_onnx(spec.artifact_path, spec.sha256)
+    extractor = YunetEyeLandmarkExtractor(
+        verified_onnx,
+        score_threshold=spec.score_threshold,
+        nms_threshold=spec.nms_threshold,
+        max_roi_dimension=spec.max_roi_dimension,
+        max_owners_per_frame=spec.max_owners_per_frame,
+        max_frame_cpu_budget_ms=spec.max_frame_cpu_budget_ms,
+        detector_factory=detector_factory,
+        monotonic_clock=monotonic_clock,
+    )
+    return extractor, spec
 
 
 def load_yolo11_detector(

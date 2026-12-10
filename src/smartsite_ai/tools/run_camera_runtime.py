@@ -22,6 +22,7 @@ from smartsite_ai.inference.loading import (
     load_yolo11_person_detector,
     load_yolo11_supplemental_detector,
     load_yoloe_present_only_artifact,
+    load_yunet_eye_landmark_extractor,
 )
 from smartsite_ai.inference.person_anchored import (
     CompositeSupplementalDetector,
@@ -31,7 +32,7 @@ from smartsite_ai.inference.person_anchored import (
     SupplementalPpeDetector,
     Unified15MaskOnlySupplementDetector,
 )
-from smartsite_ai.inference.protocol import DetectorProtocol
+from smartsite_ai.inference.protocol import DetectorProtocol, EyeLandmarkExtractorProtocol
 from smartsite_ai.inference.ultralytics_runner import (
     UltralyticsYoloePresentOnlyRunner,
     UltralyticsYoloRunner,
@@ -338,6 +339,7 @@ async def _run_manifest_report(
     mask_supplement_runner: UltralyticsYoloRunner | None = None
     present_only_runner: UltralyticsYoloePresentOnlyRunner | None = None
     person_runner: UltralyticsYoloRunner | None = None
+    eye_landmark_extractor: EyeLandmarkExtractorProtocol | None = None
     observers: dict[str, CameraPreviewObserver] = {}
     browser_push_source: BrowserPushFrameSource | None = None
     browser_push_bindings: dict[str, BrowserPushIngestBinding] | None = None
@@ -435,7 +437,7 @@ async def _run_manifest_report(
 
     async def open_model() -> DetectorProtocol:
         nonlocal runner, supplement_runner, mask_supplement_runner
-        nonlocal present_only_runner, person_runner
+        nonlocal present_only_runner, person_runner, eye_landmark_extractor
         detector, loaded_runner, _artifact, _class_map = load_yolo11_detector(
             bound.model_spec,
             runner_factory=UltralyticsYoloRunner,
@@ -445,6 +447,7 @@ async def _run_manifest_report(
         loaded_mask_supplement_runner = None
         loaded_present_only_runner = None
         loaded_person_runner = None
+        loaded_eye_landmark_extractor: EyeLandmarkExtractorProtocol | None = None
         try:
             if not isinstance(loaded_runner, UltralyticsYoloRunner):
                 raise TypeError("runtime detector loader returned an unexpected runner")
@@ -528,6 +531,10 @@ async def _run_manifest_report(
                 if not isinstance(loaded_person_runner, UltralyticsYoloRunner):
                     raise TypeError("runtime person loader returned an unexpected runner")
                 detector = PersonAnchoredPpeDetector(ppe=detector, persons=persons)
+            if bound.eye_localization_model_spec is not None:
+                loaded_eye_landmark_extractor, _ = load_yunet_eye_landmark_extractor(
+                    bound.eye_localization_model_spec
+                )
             if runtime_settings.preview_object_overlay_v2 and preview_port is not None:
                 shared = PriorityDetectorLane(detector)
             else:
@@ -562,6 +569,7 @@ async def _run_manifest_report(
                     loaded_mask_supplement_runner,
                     loaded_present_only_runner,
                     loaded_person_runner,
+                    loaded_eye_landmark_extractor,
                 ):
                     stack.callback(_close_if_closable, candidate)
             raise
@@ -570,6 +578,7 @@ async def _run_manifest_report(
         mask_supplement_runner = loaded_mask_supplement_runner
         present_only_runner = loaded_present_only_runner
         person_runner = loaded_person_runner
+        eye_landmark_extractor = loaded_eye_landmark_extractor
         return shared
 
     async def close_model() -> None:
@@ -580,6 +589,7 @@ async def _run_manifest_report(
                 mask_supplement_runner,
                 present_only_runner,
                 person_runner,
+                eye_landmark_extractor,
             ):
                 if item is not None:
                     stack.callback(item.close)
@@ -630,6 +640,7 @@ async def _run_manifest_report(
             combined_tracked_frame_delivery=runtime_settings.tracked_frame_combined_delivery,
             tracked_frame_detect_ahead=runtime_settings.tracked_frame_detect_ahead,
             preliminary_object_preview=runtime_settings.preview_object_overlay_v2,
+            eye_landmark_extractor=eye_landmark_extractor,
         )
 
     def build_auxiliary_pollers() -> tuple[SafetyFaceJobPoller, ...]:

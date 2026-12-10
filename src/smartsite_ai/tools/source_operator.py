@@ -75,7 +75,7 @@ class OperatorProfile(BaseModel):
     preview_port: int = Field(alias="previewPort", ge=1, le=65535)
 
     enrollment_preview_ports: tuple[Annotated[int, Field(ge=1, le=65535)], ...] = Field(
-        default=(), alias="enrollmentPreviewPorts", max_length=2
+        default=(), alias="enrollmentPreviewPorts", max_length=16
     )
     browser_worker_preview_ports: tuple[Annotated[int, Field(ge=1, le=65535)], ...] = Field(
         default=(), alias="browserWorkerPreviewPorts", max_length=2

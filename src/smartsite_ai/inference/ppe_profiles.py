@@ -5,6 +5,8 @@ from typing import Literal
 
 ExperimentalPpeProfile = Literal["native-ppe-10", "unified-ppe-15"]
 SupplementalPpeProfile = Literal["nov26-12"]
+GogglesSupplementProfile = Literal["nov26-goggles-only"]
+GOGGLES_SUPPLEMENT_PROFILES = ("nov26-goggles-only",)
 PresentOnlyObjectProfile = Literal["yoloe-present-mhh-3"]
 MaskSupplementProfile = Literal["unified15-mask-only", "mask-two-class"]
 MASK_SUPPLEMENT_PROFILES = ("unified15-mask-only", "mask-two-class")

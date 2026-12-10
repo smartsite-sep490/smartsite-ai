@@ -107,21 +107,21 @@ def test_expanded_item_requires_explicit_wire_version(item: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "positive,negative,item",
+    "positive,negative,item,bounds",
     [
-        ("Gloves", "NO-Gloves", "GLOVES"),
-        ("Boots", "NO-Boots", "BOOTS"),
-        ("Goggles", "NO-Goggles", "GOGGLES"),
+        ("Gloves", "NO-Gloves", "GLOVES", (0.25, 0.2, 0.4, 0.3)),
+        ("Boots", "NO-Boots", "BOOTS", (0.25, 0.72, 0.4, 0.88)),
+        ("Goggles", "NO-Goggles", "GOGGLES", (0.25, 0.2, 0.4, 0.3)),
     ],
 )
 def test_profile_associates_new_evidence_and_keeps_conflict_unknown(
     positive: str,
     negative: str,
     item: str,
+    bounds: tuple[float, float, float, float],
 ) -> None:
     pipeline = PpePipeline.for_model_profile(NATIVE_PPE_10_PROFILE)
     person = detection("Person", (0.1, 0.1, 0.9, 0.9))
-    bounds = (0.25, 0.2, 0.4, 0.3)
     for label, status in [(positive, "PRESENT"), (negative, "MISSING")]:
         tracked = IoUPersonTracker().update(batch(person, detection(label, bounds)))
         observed = pipeline.process(tracked, region())

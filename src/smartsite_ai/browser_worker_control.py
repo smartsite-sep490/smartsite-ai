@@ -1568,7 +1568,7 @@ async def proxy_browser_media(
         try:
             async for chunk in upstream.aiter_bytes():
                 yield chunk
-        except (httpx.HTTPError, TimeoutError) as exc:
+        except (httpx.TransportError, TimeoutError) as exc:
             _log_media_proxy_disconnect(
                 camera_id=camera_id,
                 generation_id=generation_id,

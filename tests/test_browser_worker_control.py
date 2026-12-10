@@ -2891,3 +2891,122 @@ async def test_proxy_browser_media_cleanup_timeout_still_closes_client(
 
 async def _collect_async_chunks(iterator: Any) -> list[bytes]:
     return [chunk async for chunk in iterator]
+
+
+@pytest.mark.anyio
+async def test_proxy_browser_media_non_transport_http_errors_remain_visible(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    mod = _mod()
+    op = _op()
+    ports = _free_ports(2)
+    profile_path, doc, env = _configure(
+        tmp_path / "media-non-transport", scopes=[["*", "*"]], browser_ports=ports
+    )
+    site_id = doc["siteId"]
+    profile = op.load_operator_profile(profile_path)
+    host = mod.HostManifest.model_validate_json(profile.host_manifest.read_text(encoding="utf-8"))
+    cam1 = str(uuid4())
+    gen1 = str(uuid4())
+    external = "browser-non-transport-1"
+
+    stats = {"send_calls": 0, "upstream_aclose_calls": 0, "client_aclose_calls": 0}
+    responses: list[_FakeMediaUpstreamResponse] = []
+
+    def _next_response() -> _FakeMediaUpstreamResponse:
+        assert responses, "unexpected upstream send call without configured response"
+        return responses.pop(0)
+
+    def _record_upstream_close() -> None:
+        stats["upstream_aclose_calls"] += 1
+
+    _install_fake_media_httpx_client(monkeypatch, mod, _next_response, stats)
+
+    async def launcher(*_args: object, **_kwargs: object) -> _StubProcess:
+        return _StubProcess()
+
+    manager = mod.BrowserWorkerHostManager(
+        profile=profile,
+        host=host,
+        environ=env,
+        launcher=launcher,
+        stop_timeout_seconds=0.1,
+        kill_timeout_seconds=0.1,
+    )
+    caplog.set_level(logging.WARNING, logger=MODULE)
+    try:
+        req = mod.BrowserWorkerStartRequest.model_validate(
+            _payload(
+                site_id=site_id,
+                camera_id=cam1,
+                generation_id=gen1,
+                camera_external_id=external,
+            )
+        )
+        await manager.start(site_id, cam1, gen1, req)
+
+        http_req = Request(
+            {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": "/v1/realtime/video-stream",
+                "raw_path": b"/v1/realtime/video-stream",
+                "query_string": f"cameraExternalId={external}".encode("ascii"),
+                "headers": [(b"x-smartsite-camera-id", cam1.encode("ascii"))],
+                "client": ("127.0.0.1", 12345),
+                "server": ("127.0.0.1", 80),
+            }
+        )
+        non_transport_cases: tuple[tuple[type[httpx.HTTPError], httpx.HTTPError], ...] = (
+            (
+                httpx.HTTPStatusError,
+                httpx.HTTPStatusError(
+                    "upstream status error",
+                    request=httpx.Request("GET", "http://127.0.0.1/v1/realtime/video-stream"),
+                    response=httpx.Response(502),
+                ),
+            ),
+            (
+                httpx.DecodingError,
+                httpx.DecodingError("corrupt body encoding"),
+            ),
+        )
+        for index, (exc_type, exc) in enumerate(non_transport_cases, start=1):
+            caplog.clear()
+            responses.append(
+                _FakeMediaUpstreamResponse(
+                    status_code=200,
+                    headers={"X-SmartSite-Worker-Generation": gen1},
+                    chunks=(b'{"seq":1}\n',),
+                    stream_exc=exc,
+                    on_upstream_close=_record_upstream_close,
+                )
+            )
+            proxied = await mod.proxy_browser_media(
+                manager, mod.SecretStr(PREVIEW_TOKEN), http_req, "video-stream"
+            )
+            assert isinstance(proxied, StreamingResponse)
+            iterator = proxied.body_iterator
+            assert await anext(iterator) == b'{"seq":1}\n'
+            with pytest.raises(exc_type):
+                await anext(iterator)
+            assert stats == {
+                "send_calls": index,
+                "upstream_aclose_calls": index,
+                "client_aclose_calls": index,
+            }
+            disconnect_records = [
+                r
+                for r in caplog.records
+                if r.name == MODULE
+                and json.loads(r.getMessage()).get("event")
+                == "browser_media_proxy_upstream_disconnected"
+            ]
+            assert disconnect_records == []
+    finally:
+        await manager.close()

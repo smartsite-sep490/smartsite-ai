@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from datetime import UTC, datetime
-from uuid import uuid4
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from uuid import UUID, uuid4
 
 import pytest
 from test_nov26_supplement_runtime import _legacy5_core_detections, _nov26_all_detections
@@ -288,29 +289,33 @@ def test_disjoint_composite_routing_preserves_non_goggles_exact_and_rejects_over
     assert empty_batch.detections == ()
 
     # Overlapping composition (baseline include_goggles=True + specialist) MUST fail closed
-    overlapping = CompositeSupplementalDetector(
-        (
-            Nov26SupplementDetector(baseline_raw, emit_negatives=True, include_goggles=True),
-            Nov26GogglesOnlySupplementDetector(
-                FakeDetector(
-                    tuple(
-                        NormalizedDetection(
-                            class_id=cid,
-                            class_name=name,
-                            confidence=0.8,
-                            bounding_box={"x1": 0.2, "y1": 0.2, "x2": 0.3, "y2": 0.3},
-                        )
-                        for cid, name in NOV26_12_CLASS_MAP
-                        if cid == 4
-                    ),
-                    sha="b" * 64,
-                ),
-                emit_negatives=True,
-            ),
+    # for both Goggles (9) and NO-Goggles (10).
+    for overlap_raw_id, overlap_canon_id in ((4, 9), (7, 10)):
+        overlap_det = tuple(
+            NormalizedDetection(
+                class_id=cid,
+                class_name=name,
+                confidence=0.8,
+                bounding_box={"x1": 0.2, "y1": 0.2, "x2": 0.3, "y2": 0.3},
+            )
+            for cid, name in NOV26_12_CLASS_MAP
+            if cid == overlap_raw_id
         )
-    )
-    with pytest.raises(ValueError, match="overlapping class ID 9"):
-        asyncio.run(overlapping.detect(source))
+        overlapping = CompositeSupplementalDetector(
+            (
+                Nov26SupplementDetector(
+                    FakeDetector(overlap_det, sha="a" * 64),
+                    emit_negatives=True,
+                    include_goggles=True,
+                ),
+                Nov26GogglesOnlySupplementDetector(
+                    FakeDetector(overlap_det, sha="b" * 64),
+                    emit_negatives=True,
+                ),
+            )
+        )
+        with pytest.raises(ValueError, match=f"overlapping class ID {overlap_canon_id}"):
+            asyncio.run(overlapping.detect(source))
 
 
 # --- Task 2: Optional manifest serialization, validation, and 6-runner lifecycle ---
@@ -436,9 +441,9 @@ def test_goggles_manifest_validation_binding_and_generation_round_trip(tmp_path)
     assert dumped["gogglesSupplementModelProfile"] == "nov26-goggles-only"
     assert parse_manifest(json.loads(parsed.model_dump_json(by_alias=True))) == parsed
 
-    # bind_manifest resolves existing file path
+    # bind_manifest preserves exact path object semantics (no unrequested .resolve())
     bound = bind_manifest(parsed, {})
-    assert bound.goggles_supplement_model_spec == goggles_spec.resolve()
+    assert bound.goggles_supplement_model_spec == goggles_spec
 
     # bind_generation_manifest preserves goggles fields when configured
     rebound = bind_generation_manifest(
@@ -644,10 +649,24 @@ def test_camera_runtime_runner_lifecycle_five_vs_six_models_and_failure_cleanup(
         def _load_core(*_a, **_kw):
             return FakeDetector(_legacy5_core_detections(), sha="1" * 64), runners["core"], None, {}
 
-        def _load_supp(path, *_a, **_kw):
-            if str(path) == str(goggles_spec.resolve()):
+        def _load_supp(path, *args, **kwargs):
+            assert kwargs.get("profile") == "nov26-12"
+            assert kwargs.get("runner_factory") is run_camera_runtime.UltralyticsYoloRunner
+            if Path(path) == goggles_spec:
                 if fail_on == "goggles":
                     raise DetectorUnavailableError("goggles load failed")
+                if fail_on == "bad_goggles_runner":
+
+                    class _BogusClosableRunner:
+                        def close(self) -> None:
+                            events.append("close:bad_goggles")
+
+                    return (
+                        FakeDetector(specialist_goggles_dets, sha="2" * 64),
+                        _BogusClosableRunner(),
+                        None,
+                        {},
+                    )
                 return (
                     FakeDetector(specialist_goggles_dets, sha="2" * 64),
                     runners["goggles"],
@@ -734,20 +753,41 @@ def test_camera_runtime_runner_lifecycle_five_vs_six_models_and_failure_cleanup(
         assert 10 not in warm_by_id
 
     if with_goggles_specialist:
-        # 1) Failure while loading goggles specialist closes already-opened core & nov26
+        # 1) Failure while loading goggles specialist closes ONLY already-opened core & nov26
         events.clear()
-        _, l_supp_fail, _, _, _ = _make_loaders(fail_on="goggles")
+        l_core_f, l_supp_fail, l_mask_f, l_yoloe_f, l_person_f = _make_loaders(fail_on="goggles")
+        monkeypatch.setattr(run_camera_runtime, "load_yolo11_detector", l_core_f)
         monkeypatch.setattr(run_camera_runtime, "load_yolo11_supplemental_detector", l_supp_fail)
+        monkeypatch.setattr(run_camera_runtime, "load_yolo11_mask_supplement_detector", l_mask_f)
+        monkeypatch.setattr(run_camera_runtime, "load_yoloe_present_only_artifact", l_yoloe_f)
+        monkeypatch.setattr(run_camera_runtime, "load_yolo11_person_detector", l_person_f)
         with pytest.raises(DetectorUnavailableError, match="goggles load failed"):
             asyncio.run(
                 run_camera_runtime._run_manifest_report(  # noqa: SLF001
                     manifest_path, settings=settings, check_only=True
                 )
             )
-        assert {"close:core", "close:nov26"} <= set(events)
-        assert "close:goggles" not in events
+        assert set(events) == {"close:core", "close:nov26"}
 
-        # 2) Failure while loading later person runner closes goggles runner too!
+        # 1b) Unexpected non-UltralyticsYoloRunner raises TypeError and closes all opened runners
+        events.clear()
+        l_core_b, l_supp_bad, l_mask_b, l_yoloe_b, l_person_b = _make_loaders(
+            fail_on="bad_goggles_runner"
+        )
+        monkeypatch.setattr(run_camera_runtime, "load_yolo11_detector", l_core_b)
+        monkeypatch.setattr(run_camera_runtime, "load_yolo11_supplemental_detector", l_supp_bad)
+        monkeypatch.setattr(run_camera_runtime, "load_yolo11_mask_supplement_detector", l_mask_b)
+        monkeypatch.setattr(run_camera_runtime, "load_yoloe_present_only_artifact", l_yoloe_b)
+        monkeypatch.setattr(run_camera_runtime, "load_yolo11_person_detector", l_person_b)
+        with pytest.raises(TypeError, match="goggles supplement loader returned an unexpected"):
+            asyncio.run(
+                run_camera_runtime._run_manifest_report(  # noqa: SLF001
+                    manifest_path, settings=settings, check_only=True
+                )
+            )
+        assert set(events) == {"close:core", "close:nov26", "close:bad_goggles"}
+
+        # 2) Failure while loading later person runner closes goggles runner too (exact set)!
         events.clear()
         l_core2, l_supp2, l_mask2, l_yoloe2, l_person_fail = _make_loaders(fail_on="person")
         monkeypatch.setattr(run_camera_runtime, "load_yolo11_detector", l_core2)
@@ -761,9 +801,13 @@ def test_camera_runtime_runner_lifecycle_five_vs_six_models_and_failure_cleanup(
                     manifest_path, settings=settings, check_only=True
                 )
             )
-        assert {"close:core", "close:nov26", "close:goggles", "close:mask", "close:yoloe"} <= set(
-            events
-        )
+        assert set(events) == {
+            "close:core",
+            "close:nov26",
+            "close:goggles",
+            "close:mask",
+            "close:yoloe",
+        }
 
         # 3) Failure during synthetic warmup closes ALL 6 runners!
         events.clear()
@@ -785,6 +829,43 @@ def test_camera_runtime_runner_lifecycle_five_vs_six_models_and_failure_cleanup(
             "close:nov26",
             "close:goggles",
             "close:mask",
+            "close:yoloe",
+            "close:person",
+        }
+
+        # 4) supplementEmitNegatives=False propagates to goggles specialist (suppresses NO-Goggles)
+        # Note: mask_supplement_model_spec itself requires supplementEmitNegatives=True, so omit
+        # mask supplement here to exercise the valid nov26 + goggles-specialist present-only config.
+        fail_warmup[0] = False
+        events.clear()
+        captured_warmup_batches.clear()
+        l_core4, l_supp4, l_mask4, l_yoloe4, l_person4 = _make_loaders()
+        monkeypatch.setattr(run_camera_runtime, "load_yolo11_detector", l_core4)
+        monkeypatch.setattr(run_camera_runtime, "load_yolo11_supplemental_detector", l_supp4)
+        monkeypatch.setattr(run_camera_runtime, "load_yolo11_mask_supplement_detector", l_mask4)
+        monkeypatch.setattr(run_camera_runtime, "load_yoloe_present_only_artifact", l_yoloe4)
+        monkeypatch.setattr(run_camera_runtime, "load_yolo11_person_detector", l_person4)
+        no_neg_doc = dict(
+            doc,
+            supplementEmitNegatives=False,
+            maskSupplementModelSpec=None,
+            maskSupplementModelProfile=None,
+        )
+        no_neg_manifest = tmp_path / "runtime-no-neg.json"
+        no_neg_manifest.write_text(json.dumps(no_neg_doc), encoding="utf-8")
+        no_neg_report = asyncio.run(
+            run_camera_runtime._run_manifest_report(  # noqa: SLF001
+                no_neg_manifest, settings=settings, check_only=True
+            )
+        )
+        assert no_neg_report.cameras[0].status == "configuration_checked"
+        no_neg_by_id = {d.class_id: d for d in captured_warmup_batches[-1].detections}  # type: ignore[attr-defined]
+        assert 10 not in no_neg_by_id
+        assert no_neg_by_id[5].confidence == 0.71
+        assert set(events) == {
+            "close:core",
+            "close:nov26",
+            "close:goggles",
             "close:yoloe",
             "close:person",
         }
@@ -884,3 +965,239 @@ def test_browser_worker_derived_manifest_omits_absent_and_forwards_present_goggl
         assert "gogglesSupplementModelSpec" not in derived_raw
         assert "gogglesSupplementModelProfile" not in derived_raw
         assert derived.goggles_supplement_model_spec is None
+
+
+@pytest.mark.parametrize("with_goggles_specialist", [False, True])
+def test_source_control_child_memory_binding_preserves_or_omits_goggles_specialist(
+    tmp_path: Path, with_goggles_specialist: bool
+) -> None:
+    from test_source_control_child_profile import inputs
+
+    from smartsite_ai.runtime.generation_manifest import bind_generation_manifest
+    from smartsite_ai.runtime.manifest import bind_manifest, parse_manifest
+    from smartsite_ai.runtime.source_control_child import bind_source_control_child_memory
+    from smartsite_ai.source_control_models import SourcePolicy
+
+    value, bundle, credential_path, _, expected, env = inputs(tmp_path)
+    nov26_spec = tmp_path / "nov26-child.json"
+    nov26_spec.write_text("{}", encoding="utf-8")
+    value["supplementModelSpec"] = str(nov26_spec)
+    value["supplementModelProfile"] = "nov26-12"
+    value["supplementEmitNegatives"] = True
+    value["observationSchemaVersion"] = "1.1.0"
+
+    goggles_spec = tmp_path / "goggles-child.json"
+    if with_goggles_specialist:
+        goggles_spec.write_text("{}", encoding="utf-8")
+        value["gogglesSupplementModelSpec"] = str(goggles_spec)
+        value["gogglesSupplementModelProfile"] = "nov26-goggles-only"
+
+    manifest = parse_manifest(value)
+    gen_bound = bind_generation_manifest(
+        manifest,
+        credential_path,
+        UUID(bundle.camera_id),
+        Path(manifest.cameras[0].outbox),
+    )
+    op_bound, _ = bind_source_control_child_memory(
+        gen_bound,
+        policy=SourcePolicy({"usb0": 0}, {}, ()),
+        scopes={(value["cameras"][0]["trackedV17"]["siteId"], bundle.camera_external_id)},
+        camera_id=UUID(bundle.camera_id),
+        environ=env,
+        expected=expected,
+    )
+    dumped = op_bound.model_dump(by_alias=True, mode="json")
+    runtime_bound = bind_manifest(op_bound, env)
+    if with_goggles_specialist:
+        assert dumped["gogglesSupplementModelSpec"] == str(goggles_spec)
+        assert dumped["gogglesSupplementModelProfile"] == "nov26-goggles-only"
+        assert runtime_bound.goggles_supplement_model_spec == goggles_spec
+    else:
+        assert "gogglesSupplementModelSpec" not in dumped
+        assert "gogglesSupplementModelProfile" not in dumped
+        assert runtime_bound.goggles_supplement_model_spec is None
+
+
+def test_end_to_end_pipeline_and_tracked_overlay_preserve_non_goggles_parity() -> None:
+    from test_policy_configuration_bundle import content as v20_content
+    from test_policy_configuration_bundle import packet as v20_packet
+
+    from smartsite_ai.domain.policy_configuration_bundle import CameraPolicyConfigurationBundle
+    from smartsite_ai.ingestion.envelope import FrameEnvelope
+    from smartsite_ai.pipelines import Mf05Mf06Pipeline, RestrictedZonePipeline
+    from smartsite_ai.runtime.analysis_preview import (
+        AnalysisFrame,
+        encode_overlay_metadata_v2_tracked,
+    )
+    from smartsite_ai.runtime.assembly import _ppe_pipeline_for_runtime
+    from smartsite_ai.tracking import IoUPersonTracker
+
+    body = v20_content()
+    body["cameraExternalId"] = "CAM-E2E"
+    body["cameraPpePolicy"] = {
+        "mode": "EXPLICIT",
+        "requiredPpe": ["HARD_HAT", "SAFETY_VEST", "GLOVES", "BOOTS", "GOGGLES"],
+    }
+    body["regions"][0]["ppePolicy"] = {
+        "mode": "EXPLICIT",
+        "requiredPpe": ["HARD_HAT", "SAFETY_VEST", "GLOVES", "BOOTS", "GOGGLES"],
+    }
+    body["regions"][0]["polygon"] = {
+        "coordinates": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+    }
+    config = CameraPolicyConfigurationBundle.from_wire_bytes(v20_packet(body))
+    ppe_region_id = config.regions[0].region_id
+    person_det = NormalizedDetection(
+        class_id=0,
+        class_name="person",
+        confidence=0.92,
+        bounding_box={"x1": 0.2, "y1": 0.1, "x2": 0.6, "y2": 0.95},
+    )
+    core_dets = (
+        NormalizedDetection(
+            class_id=1,
+            class_name="Hardhat",
+            confidence=0.9,
+            bounding_box={"x1": 0.3, "y1": 0.1, "x2": 0.5, "y2": 0.22},
+        ),
+        NormalizedDetection(
+            class_id=4,
+            class_name="NO-Safety Vest",
+            confidence=0.84,
+            bounding_box={"x1": 0.28, "y1": 0.35, "x2": 0.52, "y2": 0.65},
+        ),
+    )
+    baseline_nov26_raw = FakeDetector(
+        (
+            NormalizedDetection(
+                class_id=1,
+                class_name="gloves",
+                confidence=0.79,
+                bounding_box={"x1": 0.22, "y1": 0.52, "x2": 0.30, "y2": 0.62},
+            ),
+            NormalizedDetection(
+                class_id=3,
+                class_name="boots",
+                confidence=0.81,
+                bounding_box={"x1": 0.30, "y1": 0.85, "x2": 0.42, "y2": 0.94},
+            ),
+            NormalizedDetection(
+                class_id=4,
+                class_name="goggles",
+                confidence=0.45,
+                bounding_box={"x1": 0.34, "y1": 0.20, "x2": 0.46, "y2": 0.26},
+            ),
+        ),
+        sha="a" * 64,
+    )
+    specialist_raw = FakeDetector(
+        (
+            NormalizedDetection(
+                class_id=8,
+                class_name="no_gloves",
+                confidence=0.99,
+                bounding_box={"x1": 0.22, "y1": 0.52, "x2": 0.30, "y2": 0.62},
+            ),
+            NormalizedDetection(
+                class_id=9,
+                class_name="no_boots",
+                confidence=0.99,
+                bounding_box={"x1": 0.30, "y1": 0.85, "x2": 0.42, "y2": 0.94},
+            ),
+            NormalizedDetection(
+                class_id=7,
+                class_name="no_goggle",
+                confidence=0.88,
+                bounding_box={"x1": 0.34, "y1": 0.20, "x2": 0.46, "y2": 0.26},
+            ),
+        ),
+        sha="b" * 64,
+    )
+
+    det_5slot = PersonAnchoredPpeDetector(
+        ppe=SupplementalPpeDetector(
+            core=FakeDetector(core_dets, sha="c" * 64),
+            supplement=Nov26SupplementDetector(baseline_nov26_raw, emit_negatives=True),
+        ),
+        persons=FakeDetector((person_det,), sha="d" * 64),
+    )
+    det_6slot = PersonAnchoredPpeDetector(
+        ppe=SupplementalPpeDetector(
+            core=FakeDetector(core_dets, sha="c" * 64),
+            supplement=CompositeSupplementalDetector(
+                (
+                    Nov26SupplementDetector(
+                        baseline_nov26_raw, emit_negatives=True, include_goggles=False
+                    ),
+                    Nov26GogglesOnlySupplementDetector(specialist_raw, emit_negatives=True),
+                )
+            ),
+        ),
+        persons=FakeDetector((person_det,), sha="d" * 64),
+    )
+
+    def _run_pair(detector: DetectorProtocol):
+        pipe = Mf05Mf06Pipeline(
+            tracker=IoUPersonTracker(new_track_confidence=0.35, new_track_confirmation_frames=1),
+            ppe=_ppe_pipeline_for_runtime(
+                experimental_model_profile=None,
+                supplement_model_profile="nov26-12",
+                supplement_emit_negatives=True,
+                allow_mask=False,
+            ),
+            zones=RestrictedZonePipeline(),
+            ppe_region_id=ppe_region_id,
+            schema_version="1.1.0",
+            tracked_v17=True,
+            tracked_wire_version="1.7.0",
+        )
+        sid = uuid4()
+        ts = datetime(2026, 12, 10, 9, 0, 0, tzinfo=UTC)
+        fr = FrameEnvelope(
+            stream_id="cam-e2e",
+            session_id=sid,
+            camera_external_id="CAM-E2E",
+            captured_at=ts + timedelta(milliseconds=250),
+            width=640,
+            height=480,
+            sequence_number=1,
+            payload=bytes(640 * 480 * 3),
+        )
+        batch = asyncio.run(detector.detect(fr))
+        obs = pipe.observe_frame(batch, region_configuration=config, event_id=str(uuid4()))
+        overlay = encode_overlay_metadata_v2_tracked(
+            AnalysisFrame(
+                frame=fr,
+                observation=obs,
+                configuration=config,
+                ppe_region_id=ppe_region_id,
+                confirmed_ppe_items=frozenset(),
+                raw_detections=batch,
+            )
+        )
+        return obs, overlay
+
+    obs_5, ov_5 = _run_pair(det_5slot)
+    obs_6, ov_6 = _run_pair(det_6slot)
+
+    non_goggles_5 = [o for o in obs_5.observations if getattr(o, "ppe_item", None) != "GOGGLES"]
+    non_goggles_6 = [o for o in obs_6.observations if getattr(o, "ppe_item", None) != "GOGGLES"]
+    assert non_goggles_5 == non_goggles_6
+
+    ov_non_goggles_5 = [
+        d
+        for d in ov_5["modelObjects"]["detections"]
+        if d["className"] not in ("Goggles", "NO-Goggles")
+    ]
+    ov_non_goggles_6 = [
+        d
+        for d in ov_6["modelObjects"]["detections"]
+        if d["className"] not in ("Goggles", "NO-Goggles")
+    ]
+    assert ov_non_goggles_5 == ov_non_goggles_6
+
+    goggles_5 = [o for o in obs_5.observations if getattr(o, "ppe_item", None) == "GOGGLES"]
+    goggles_6 = [o for o in obs_6.observations if getattr(o, "ppe_item", None) == "GOGGLES"]
+    assert [(o.status, o.confidence) for o in goggles_5] == [("PRESENT", 0.45)]
+    assert [(o.status, o.confidence) for o in goggles_6] == [("MISSING", 0.88)]

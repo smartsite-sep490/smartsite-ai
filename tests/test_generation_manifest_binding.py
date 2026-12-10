@@ -29,7 +29,35 @@ def test_binding_changes_only_generation_file_and_preserves_original(tmp_path):
     expected = value.model_dump(by_alias=True)
     expected["cameras"][0]["generationCredentialFile"] = str(tmp_path / "fresh.json")
     assert actual == expected
+    assert "gogglesSupplementModelSpec" not in actual
+    assert "gogglesSupplementModelProfile" not in actual
     assert bind_generation_manifest(value, None, None, None) is value
+
+
+def test_binding_preserves_optional_goggles_specialist_fields_when_configured(tmp_path):
+    entry = _entry(
+        "a",
+        CAMERA_A,
+        "CAM-A",
+        source={"kind": "path", "path": "0"},
+        outbox=str(tmp_path / "outbox.sqlite3"),
+    )
+    doc = {
+        **_document(tmp_path, [entry]),
+        "observationSchemaVersion": "1.1.0",
+        "supplementModelSpec": str(tmp_path / "nov26.json"),
+        "supplementModelProfile": "nov26-12",
+        "supplementEmitNegatives": True,
+        "gogglesSupplementModelSpec": str(tmp_path / "goggles.json"),
+        "gogglesSupplementModelProfile": "nov26-goggles-only",
+    }
+    value = parse_manifest(doc)
+    bound = bind_generation_manifest(
+        value, tmp_path / "fresh.json", UUID(CAMERA_A), tmp_path / "outbox.sqlite3"
+    )
+    dumped = bound.model_dump(by_alias=True, mode="json")
+    assert dumped["gogglesSupplementModelSpec"] == str(tmp_path / "goggles.json")
+    assert dumped["gogglesSupplementModelProfile"] == "nov26-goggles-only"
 
 
 @pytest.mark.parametrize("mode", ["partial", "camera", "outbox", "relative", "multiple"])

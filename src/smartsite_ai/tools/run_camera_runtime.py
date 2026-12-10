@@ -27,12 +27,14 @@ from smartsite_ai.inference.loading import (
 )
 from smartsite_ai.inference.person_anchored import (
     CompositeSupplementalDetector,
+    Nov26GogglesOnlySupplementDetector,
     Nov26SupplementDetector,
     PersonAnchoredPpeDetector,
     PresentOnlyObjectSupplementDetector,
     SupplementalPpeDetector,
     Unified15MaskOnlySupplementDetector,
 )
+from smartsite_ai.inference.ppe_profiles import GOGGLES_SUPPLEMENT_PROFILES
 from smartsite_ai.inference.protocol import DetectorProtocol, EyeLandmarkExtractorProtocol
 from smartsite_ai.inference.ultralytics_runner import (
     UltralyticsYoloePresentOnlyRunner,
@@ -336,6 +338,7 @@ async def _run_manifest_report(
     backend_clients: list[BackendClient] = []
     runner: UltralyticsYoloRunner | None = None
     supplement_runner: UltralyticsYoloRunner | None = None
+    goggles_supplement_runner: UltralyticsYoloRunner | None = None
     mask_supplement_runner: UltralyticsYoloRunner | None = None
     present_only_runner: UltralyticsYoloePresentOnlyRunner | None = None
     person_runner: UltralyticsYoloRunner | None = None
@@ -436,7 +439,7 @@ async def _run_manifest_report(
         return failure
 
     async def open_model() -> DetectorProtocol:
-        nonlocal runner, supplement_runner, mask_supplement_runner
+        nonlocal runner, supplement_runner, goggles_supplement_runner, mask_supplement_runner
         nonlocal present_only_runner, person_runner, eye_landmark_extractor
         detector, loaded_runner, _artifact, _class_map = load_yolo11_detector(
             bound.model_spec,
@@ -444,6 +447,7 @@ async def _run_manifest_report(
             experimental_profile=bound.manifest.experimental_model_profile,
         )
         loaded_supplement_runner = None
+        loaded_goggles_supplement_runner = None
         loaded_mask_supplement_runner = None
         loaded_present_only_runner = None
         loaded_person_runner = None
@@ -466,6 +470,32 @@ async def _run_manifest_report(
                 supplements.append(
                     Nov26SupplementDetector(
                         raw_supplement,
+                        emit_negatives=bound.manifest.supplement_emit_negatives,
+                        include_goggles=(bound.goggles_supplement_model_spec is None),
+                    )
+                )
+            if bound.goggles_supplement_model_spec is not None:
+                if (
+                    bound.supplement_model_spec is None
+                    or bound.manifest.supplement_model_profile != "nov26-12"
+                    or bound.manifest.goggles_supplement_model_profile
+                    not in GOGGLES_SUPPLEMENT_PROFILES
+                ):
+                    raise CameraRuntimeError("camera runtime manifest is invalid")
+                raw_goggles, loaded_goggles_supplement_runner, _, _ = (
+                    load_yolo11_supplemental_detector(
+                        bound.goggles_supplement_model_spec,
+                        runner_factory=UltralyticsYoloRunner,
+                        profile="nov26-12",
+                    )
+                )
+                if not isinstance(loaded_goggles_supplement_runner, UltralyticsYoloRunner):
+                    raise TypeError(
+                        "runtime goggles supplement loader returned an unexpected runner"
+                    )
+                supplements.append(
+                    Nov26GogglesOnlySupplementDetector(
+                        raw_goggles,
                         emit_negatives=bound.manifest.supplement_emit_negatives,
                     )
                 )
@@ -545,6 +575,7 @@ async def _run_manifest_report(
                         for item in (
                             loaded_person_runner,
                             loaded_supplement_runner,
+                            loaded_goggles_supplement_runner,
                             loaded_mask_supplement_runner,
                             loaded_present_only_runner,
                         )
@@ -566,6 +597,7 @@ async def _run_manifest_report(
                 for candidate in (
                     loaded_runner,
                     loaded_supplement_runner,
+                    loaded_goggles_supplement_runner,
                     loaded_mask_supplement_runner,
                     loaded_present_only_runner,
                     loaded_person_runner,
@@ -575,6 +607,7 @@ async def _run_manifest_report(
             raise
         runner = loaded_runner
         supplement_runner = loaded_supplement_runner
+        goggles_supplement_runner = loaded_goggles_supplement_runner
         mask_supplement_runner = loaded_mask_supplement_runner
         present_only_runner = loaded_present_only_runner
         person_runner = loaded_person_runner
@@ -586,6 +619,7 @@ async def _run_manifest_report(
             for item in (
                 runner,
                 supplement_runner,
+                goggles_supplement_runner,
                 mask_supplement_runner,
                 present_only_runner,
                 person_runner,

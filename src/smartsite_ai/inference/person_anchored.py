@@ -140,6 +140,90 @@ class Nov26SupplementDetector:
         (8, "no_gloves"): (6, "NO-Gloves"),
         (9, "no_boots"): (8, "NO-Boots"),
     }
+    _GOGGLES_CANONICAL_IDS: ClassVar[frozenset[int]] = frozenset({9, 10})
+
+    def __init__(
+        self,
+        detector: DetectorProtocol,
+        *,
+        emit_negatives: bool = False,
+        include_goggles: bool = True,
+    ) -> None:
+        if type(emit_negatives) is not bool:
+            raise ValueError("emit_negatives must be an explicit boolean")
+        if type(include_goggles) is not bool:
+            raise ValueError("include_goggles must be an explicit boolean")
+        self._detector = detector
+        self._emit_negatives = emit_negatives
+        self._include_goggles = include_goggles
+
+    @property
+    def emits_negatives(self) -> bool:
+        return self._emit_negatives
+
+    @property
+    def includes_goggles(self) -> bool:
+        return self._include_goggles
+
+    async def detect(self, frame: FrameEnvelope) -> DetectionBatch:
+        raw = await self._detector.detect(frame)
+        PersonAnchoredPpeDetector._require_frame(raw, frame)
+        expected = dict(NOV26_12_CLASS_MAP)
+        mapped_detections: list[NormalizedDetection] = []
+        for detection in raw.detections:
+            if expected.get(detection.class_id) != detection.class_name:
+                raise ValueError("Supplemental class mapping must match nov26-12")
+            key = (detection.class_id, detection.class_name)
+            mapped = self._POSITIVE_TO_CANONICAL.get(key)
+            if mapped is None and self._emit_negatives:
+                mapped = self._NEGATIVE_TO_CANONICAL.get(key)
+            if mapped is None:
+                continue
+            canonical_id, canonical_name = mapped
+            if not self._include_goggles and canonical_id in self._GOGGLES_CANONICAL_IDS:
+                continue
+            mapped_detections.append(
+                NormalizedDetection(
+                    class_id=canonical_id,
+                    class_name=canonical_name,
+                    confidence=detection.confidence,
+                    bounding_box=detection.bounding_box,
+                )
+            )
+        provenance: dict[str, object] = {
+            "adapter": "nov26-supplement-gbg-v1",
+            "emitNegatives": self._emit_negatives,
+            "source": [raw.model_artifact_id, raw.model_version, raw.model_sha256],
+        }
+        if not self._include_goggles:
+            provenance["includeGoggles"] = False
+        digest = hashlib.sha256(
+            json.dumps(provenance, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        return DetectionBatch.from_frame(
+            frame,
+            model_artifact_id="nov26-supplement",
+            model_version="v1",
+            model_sha256=digest,
+            detections=tuple(mapped_detections),
+        )
+
+
+class Nov26GogglesOnlySupplementDetector:
+    """Adapt validated nov26 12-class specialist output strictly to Goggles/NO-Goggles.
+
+    Validates every raw detection against ``NOV26_12_CLASS_MAP`` and forwards only
+    ``4: goggles -> 9: Goggles`` and (when ``emit_negatives=True``)
+    ``7: no_goggle -> 10: NO-Goggles``. Drops Gloves, Boots, forklift and core classes
+    so baseline ownership is preserved verbatim; absence never emits ``NO-Goggles``.
+    """
+
+    _POSITIVE_TO_CANONICAL: ClassVar[dict[tuple[int, str], tuple[int, str]]] = {
+        (4, "goggles"): (9, "Goggles"),
+    }
+    _NEGATIVE_TO_CANONICAL: ClassVar[dict[tuple[int, str], tuple[int, str]]] = {
+        (7, "no_goggle"): (10, "NO-Goggles"),
+    }
 
     def __init__(self, detector: DetectorProtocol, *, emit_negatives: bool = False) -> None:
         if type(emit_negatives) is not bool:
@@ -175,7 +259,7 @@ class Nov26SupplementDetector:
                 )
             )
         provenance = {
-            "adapter": "nov26-supplement-gbg-v1",
+            "adapter": "nov26-goggles-only-v1",
             "emitNegatives": self._emit_negatives,
             "source": [raw.model_artifact_id, raw.model_version, raw.model_sha256],
         }
@@ -184,7 +268,7 @@ class Nov26SupplementDetector:
         ).hexdigest()
         return DetectionBatch.from_frame(
             frame,
-            model_artifact_id="nov26-supplement",
+            model_artifact_id="nov26-goggles-only-supplement",
             model_version="v1",
             model_sha256=digest,
             detections=tuple(mapped_detections),
@@ -395,6 +479,7 @@ class CompositeSupplementalDetector:
 
 __all__ = [
     "CompositeSupplementalDetector",
+    "Nov26GogglesOnlySupplementDetector",
     "Nov26SupplementDetector",
     "PersonAnchoredPpeDetector",
     "PresentOnlyObjectSupplementDetector",

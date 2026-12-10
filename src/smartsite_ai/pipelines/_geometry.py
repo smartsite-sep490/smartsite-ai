@@ -1,7 +1,111 @@
 """Geometry helpers shared by the PPE and restricted-zone pipelines."""
 
+from collections.abc import Mapping
+from dataclasses import dataclass
+from math import isfinite
+
 from smartsite_ai.domain.observations import BoundingBox
 from smartsite_ai.inference.models import NormalizedBoundingBox
+from smartsite_ai.tracking.iou_tracker import bounding_box_iou
+
+OwnerBoxKey = tuple[float, float, float, float]
+
+
+def owner_box_key(box: NormalizedBoundingBox) -> OwnerBoxKey:
+    """Return a stable hashable key for a normalized owner bounding box."""
+
+    return (box.x1, box.y1, box.x2, box.y2)
+
+
+@dataclass(frozen=True, slots=True)
+class FaceEyeMouthLandmarks:
+    """Normalized same-frame face and five-point landmark geometry."""
+
+    face_box: NormalizedBoundingBox
+    eye_mid: tuple[float, float]
+    nose: tuple[float, float]
+    mouth_mid: tuple[float, float]
+    eye_span: float
+    score: float
+
+    def __post_init__(self) -> None:
+        for point in (self.eye_mid, self.nose, self.mouth_mid):
+            if len(point) != 2:
+                raise ValueError("landmark point must contain 2 coordinates")
+            x, y = point
+            if not (isfinite(x) and isfinite(y) and 0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                raise ValueError("landmark coordinates must be finite and within [0, 1]")
+        if not (isfinite(self.eye_span) and 0.0 <= self.eye_span <= 1.0):
+            raise ValueError("eye_span must be finite and within [0, 1]")
+        if not (isfinite(self.score) and 0.0 < self.score <= 1.0):
+            raise ValueError("landmark score must be finite and in (0, 1]")
+
+
+def lookup_face_landmarks(
+    face_landmarks_by_owner: Mapping[OwnerBoxKey, FaceEyeMouthLandmarks] | None,
+    owner_box: NormalizedBoundingBox,
+    *,
+    min_iou: float = 0.90,
+) -> FaceEyeMouthLandmarks | None:
+    """Resolve same-frame landmarks by exact owner key or unique high-IoU match."""
+
+    if not face_landmarks_by_owner:
+        return None
+    exact = face_landmarks_by_owner.get(owner_box_key(owner_box))
+    if exact is not None:
+        return exact if box_contains_point(owner_box, box_center(exact.face_box)) else None
+    matches: list[tuple[float, FaceEyeMouthLandmarks]] = []
+    for (x1, y1, x2, y2), face in face_landmarks_by_owner.items():
+        iou = bounding_box_iou(
+            owner_box,
+            NormalizedBoundingBox(x1=x1, y1=y1, x2=x2, y2=y2),
+        )
+        if iou >= min_iou:
+            matches.append((iou, face))
+    if len(matches) != 1:
+        return None
+    face = matches[0][1]
+    return face if box_contains_point(owner_box, box_center(face.face_box)) else None
+
+
+def fits_goggles_face_landmarks(
+    face: FaceEyeMouthLandmarks,
+    detection_box: NormalizedBoundingBox,
+    detection_center: tuple[float, float] | None = None,
+) -> bool:
+    """Check whether a Goggles/NO-Goggles box aligns with detected eye landmarks vs nose/mouth.
+
+    Uses local eye-to-mouth and face dimensions so mouth/chin/neck/torso boxes are rejected
+    without relying on whole-body height fractions.
+    """
+
+    face_width = face.face_box.x2 - face.face_box.x1
+    face_height = face.face_box.y2 - face.face_box.y1
+    if face_width <= 0.0 or face_height <= 0.0:
+        return False
+    center = box_center(detection_box) if detection_center is None else detection_center
+    eye_x, eye_y = face.eye_mid
+    _nose_x, nose_y = face.nose
+    _mouth_x, mouth_y = face.mouth_mid
+
+    eye_to_mouth = max(mouth_y - eye_y, 0.20 * face_height)
+    eye_span = max(face.eye_span, 0.30 * face_width)
+    cx, cy = center
+    box_height = detection_box.y2 - detection_box.y1
+
+    if cy > nose_y + 0.15 * eye_to_mouth:
+        return False
+    if abs(cy - eye_y) >= abs(cy - mouth_y):
+        return False
+    if detection_box.y1 > eye_y + 0.50 * eye_to_mouth:
+        return False
+    if detection_box.y2 < eye_y - 0.50 * eye_to_mouth:
+        return False
+    if abs(cy - eye_y) > 1.0 * eye_to_mouth:
+        return False
+    if abs(cx - eye_x) > max(1.25 * eye_span, 0.75 * face_width):
+        return False
+    return box_height <= 1.25 * face_height
 
 
 def to_observation_bounding_box(box: NormalizedBoundingBox) -> BoundingBox:
@@ -186,12 +290,17 @@ __all__ = [
     "GOGGLES_EYE_REGION_MAX_RELATIVE_HEIGHT",
     "GOGGLES_EYE_REGION_MIN_UPPER_HALF_COVERAGE",
     "PPE_OWNER_MIN_COVERAGE",
+    "FaceEyeMouthLandmarks",
+    "OwnerBoxKey",
     "bottom_center",
     "box_center",
     "box_contains_point",
     "fits_gloves_hand_region",
     "fits_goggles_eye_region",
+    "fits_goggles_face_landmarks",
     "intersection_over_second",
+    "lookup_face_landmarks",
+    "owner_box_key",
     "point_in_polygon",
     "to_observation_bounding_box",
     "upper_half_box",

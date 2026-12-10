@@ -76,6 +76,9 @@ packages = ["src/smartsite_ai"]
 testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "-ra --strict-config --strict-markers"
+markers = [
+  "real_model: opt-in offline real-model validation excluded from default CI",
+]
 filterwarnings = [
   "error",
   # Starlette 1.6's TestClient uses this deprecated AnyIO compatibility alias.

@@ -36,6 +36,36 @@ may leave mismatched manifests; keep the backup and reconcile while stopped.
 This command does not activate a Backend release, authorize a model, or prove
 deployed camera/evidence/notification behavior.
 
+## Optional goggles localization
+
+An already configured PPE runtime can optionally set `eyeLocalizationModelSpec`
+to an absolute path to a private YuNet artifact-spec JSON. The field defaults to
+absent, preserving existing runtime behavior. The spec declares `modelFamily:
+"yunet"`, `device: "cpu"`, an existing local `.onnx` artifact, its SHA-256,
+version, source, license and dataset provenance. No model is downloaded or
+committed. OpenCV is loaded only when the explicitly enabled runtime opens the
+model; install the locked `vision` extra for this path.
+
+The guard uses eye/nose/mouth landmarks from the same frame to reject misplaced
+`Goggles` and `NO-Goggles` boxes around the mouth or chin. Both outcomes abstain
+rather than invent missing PPE. Landmarks must belong to one unambiguous person;
+detached PPE keeps its existing semantics. Missing landmarks or extraction errors
+retain the existing coarse spatial guard. This does not improve detector recall,
+prove correct wearing, recognize identity, or change Zone permissions.
+
+CPU work runs off the event loop, with at most eight owner crops and a maximum
+crop dimension of 320 pixels. The default 25 ms budget stops subsequent crops;
+it cannot interrupt a native inference call. Diagnostics separately record lock
+wait, compute time and total overruns. Cancellation drains active extraction
+before model cleanup.
+
+Default tests use deterministic adapters. Real-model validation is separately
+marked `real_model` and requires `SMARTSITE_AI_RUN_REAL_MODEL_TESTS=1`, a pinned
+local ONNX and permitted fixture paths. Run the marked test explicitly in the
+locked vision environment and record actual latency and artifact provenance.
+Dataset and model licensing require their own review; a code license alone does
+not establish rights to every training image or a commercial release.
+
 ## Staged additional PPE support
 
 The optional `nov26-12` supplement adds Gloves, Boots and Goggles detections while

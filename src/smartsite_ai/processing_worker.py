@@ -24,8 +24,9 @@ from smartsite_ai.domain.regions import CameraRegionConfiguration
 from smartsite_ai.domain.tracked_observations import TrackedScopeTransitionRequired
 from smartsite_ai.evidence.models import FrameBatchBindingError
 from smartsite_ai.evidence.protocol import EvidencePublisherProtocol
-from smartsite_ai.inference.models import DetectionBatch
-from smartsite_ai.inference.protocol import DetectorProtocol
+from smartsite_ai.inference.models import DetectionBatch, NormalizedBoundingBox
+from smartsite_ai.inference.protocol import DetectorProtocol, EyeLandmarkExtractorProtocol
+from smartsite_ai.inference.yunet_eye_landmarks import extract_goggles_eye_landmarks_async
 from smartsite_ai.ingestion.browser_uplink import (
     BROWSER_PUSH_MAX_FUTURE_SKEW_SECONDS,
     BROWSER_PUSH_MAX_PAST_AGE_SECONDS,
@@ -219,6 +220,7 @@ class HeadlessCameraProcessingWorker:
             Awaitable[EventDeliveryContext | None],
         ]
         | None = None,
+        eye_landmark_extractor: EyeLandmarkExtractorProtocol | None = None,
     ) -> None:
         if delivery_interval_seconds <= 0:
             raise ValueError("delivery interval must be positive")
@@ -266,6 +268,8 @@ class HeadlessCameraProcessingWorker:
         self._evidence_publisher = evidence_publisher
         self._partitioned_frame_delivery = partitioned_frame_delivery
         self._delivery_context_provider = delivery_context_provider
+        self._eye_landmark_extractor = eye_landmark_extractor
+        self._eye_landmark_warned_errors: set[str] = set()
         self._last_frame_event_count = 0
         self._last_frame_detect_seconds = 0.0
         self._discard_frame = False
@@ -998,18 +1002,52 @@ class HeadlessCameraProcessingWorker:
             observe = getattr(self._pipeline, "observe_frame", None)
         if observe is None:
             raise TypeError("Pipeline must provide observe or process")
-        event = observe(
-            batch,
-            region_configuration=configuration,
-            event_id=str(
-                uuid5(
-                    NAMESPACE_URL,
-                    "smartsite-headless:"
-                    f"{batch.camera_external_id}:{batch.stream_id}:"
-                    f"{batch.session_id}:{batch.sequence_number}",
+        tracker = getattr(self._pipeline, "_tracker", None)
+        person_min_conf = getattr(tracker, "_new_track_confidence", None)
+        confirmed_track_boxes: tuple[NormalizedBoundingBox, ...] = ()
+        confirmed_track_iou = float(getattr(tracker, "_iou_threshold", 0.3))
+        checkpoint_fn = getattr(tracker, "checkpoint_state", None)
+        if self._eye_landmark_extractor is not None and callable(checkpoint_fn):
+            tracker_state = checkpoint_fn()
+            if (
+                getattr(tracker_state, "source_key", None) == (batch.stream_id, batch.session_id)
+                and getattr(tracker_state, "camera_external_id", None) == batch.camera_external_id
+            ):
+                confirmed_track_boxes = tuple(
+                    track.detection.bounding_box
+                    for track in getattr(tracker_state, "tracks", ())
+                    if getattr(track, "confirmed", False)
                 )
-            ),
+        face_landmarks = await extract_goggles_eye_landmarks_async(
+            self._eye_landmark_extractor,
+            frame,
+            batch,
+            person_min_confidence=person_min_conf,
+            confirmed_track_boxes=confirmed_track_boxes,
+            confirmed_track_iou_threshold=confirmed_track_iou,
+            warned_error_ref=self._eye_landmark_warned_errors,
         )
+        event_id = str(
+            uuid5(
+                NAMESPACE_URL,
+                "smartsite-headless:"
+                f"{batch.camera_external_id}:{batch.stream_id}:"
+                f"{batch.session_id}:{batch.sequence_number}",
+            )
+        )
+        if face_landmarks:
+            event = observe(
+                batch,
+                region_configuration=configuration,
+                event_id=event_id,
+                face_landmarks_by_owner=face_landmarks,
+            )
+        else:
+            event = observe(
+                batch,
+                region_configuration=configuration,
+                event_id=event_id,
+            )
         active_track_ids: tuple[int, ...] = ()
         ppe_observations = ()
         if event is not None:
@@ -1119,11 +1157,8 @@ class HeadlessCameraProcessingWorker:
                         zone_anchor=getattr(self._pipeline, "zone_anchor", "BOTTOM_CENTER"),
                         raw_detections=batch if self._experimental_object_preview else None,
                         enforce_ppe_spatial_guards=True,
-                        person_min_confidence=getattr(
-                            getattr(self._pipeline, "_tracker", None),
-                            "_new_track_confidence",
-                            None,
-                        ),
+                        person_min_confidence=person_min_conf,
+                        face_landmarks_by_owner=tuple(face_landmarks.items()),
                     )
                 )
             except Exception:

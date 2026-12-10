@@ -8,6 +8,7 @@ from smartsite_ai.domain.observations import TechnicalObservationEvent
 from smartsite_ai.domain.regions import CameraRegionConfiguration
 from smartsite_ai.inference.models import DetectionBatch
 from smartsite_ai.ingestion.envelope import FrameEnvelope
+from smartsite_ai.pipelines._geometry import FaceEyeMouthLandmarks, OwnerBoxKey
 from smartsite_ai.pipelines.observation_frame import ObservationFrame
 
 
@@ -23,6 +24,7 @@ class AnalysisFrame:
     raw_detections: DetectionBatch | None = None
     enforce_ppe_spatial_guards: bool = False
     person_min_confidence: float | None = None
+    face_landmarks_by_owner: tuple[tuple[OwnerBoxKey, FaceEyeMouthLandmarks], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,3 +39,4 @@ class PreliminaryObjectFrame:
     person_min_confidence: float | None = None
     person_nms_iou_threshold: float | None = 0.5
     enforce_ppe_spatial_guards: bool = False
+    face_landmarks_by_owner: tuple[tuple[OwnerBoxKey, FaceEyeMouthLandmarks], ...] = ()

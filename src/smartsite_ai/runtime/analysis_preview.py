@@ -4,7 +4,7 @@ import asyncio
 import copy
 import json
 import math
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -16,11 +16,15 @@ from smartsite_ai.inference.models import NormalizedBoundingBox, NormalizedDetec
 from smartsite_ai.inference.ppe_profiles import UNIFIED_PPE_15_PROFILE
 from smartsite_ai.pipelines._geometry import (
     PPE_OWNER_MIN_COVERAGE,
+    FaceEyeMouthLandmarks,
+    OwnerBoxKey,
     box_center,
     box_contains_point,
     fits_gloves_hand_region,
     fits_goggles_eye_region,
+    fits_goggles_face_landmarks,
     intersection_over_second,
+    lookup_face_landmarks,
     point_in_polygon,
     to_observation_bounding_box,
 )
@@ -156,6 +160,7 @@ def _filter_preview_ppe_objects(
     candidates: list[tuple[NormalizedDetection, str, dict[str, Any]]],
     *,
     owner_person_boxes: list[NormalizedBoundingBox],
+    face_landmarks_by_owner: Mapping[OwnerBoxKey, FaceEyeMouthLandmarks] | None = None,
 ) -> list[tuple[NormalizedDetection, str, dict[str, Any]]]:
     """Drop impossible person-owned Goggles/Gloves while preserving detached objects."""
     if not owner_person_boxes:
@@ -175,11 +180,22 @@ def _filter_preview_ppe_objects(
             and box_contains_point(person_box, center)
         ]
         # Preserve detached-object semantics when no valid person owns the box.
-        # When one or more valid owners match, drop the PPE box only if it is
-        # spatially impossible for every owner's target body region.
-        region_check = fits_goggles_eye_region if is_goggles else fits_gloves_hand_region
-        if owners and not any(region_check(owner, det.bounding_box, center) for owner in owners):
-            continue
+        # When one or more valid owners match, use same-frame eye/nose/mouth landmarks
+        # when available for Goggles, else fall back to coarse spatial region checks.
+        if owners:
+            if is_goggles:
+                fits_any_owner = any(
+                    fits_goggles_face_landmarks(face, det.bounding_box, center)
+                    if (face := lookup_face_landmarks(face_landmarks_by_owner, owner)) is not None
+                    else fits_goggles_eye_region(owner, det.bounding_box, center)
+                    for owner in owners
+                )
+            else:
+                fits_any_owner = any(
+                    fits_gloves_hand_region(owner, det.bounding_box, center) for owner in owners
+                )
+            if not fits_any_owner:
+                continue
         guarded.append((det, name, box))
     return guarded
 
@@ -247,7 +263,13 @@ def _validated_model_objects(
                 if det.class_id == 0
                 and (effective_min_conf is None or float(det.confidence) >= effective_min_conf)
             ]
-        filtered = _filter_preview_ppe_objects(filtered, owner_person_boxes=owner_person_boxes)
+        filtered = _filter_preview_ppe_objects(
+            filtered,
+            owner_person_boxes=owner_person_boxes,
+            face_landmarks_by_owner=(
+                dict(item.face_landmarks_by_owner) if item.face_landmarks_by_owner else None
+            ),
+        )
     detections = [
         {
             "classId": d.class_id,

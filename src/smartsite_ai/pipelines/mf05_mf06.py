@@ -1,5 +1,6 @@
 """MF05/MF06 orchestration into the locked technical observation event."""
 
+from collections.abc import Mapping
 from typing import Literal
 from uuid import UUID
 
@@ -15,7 +16,11 @@ from smartsite_ai.domain.policy_configuration_bundle import CameraPolicyConfigur
 from smartsite_ai.domain.regions import CameraRegionConfiguration
 from smartsite_ai.domain.tracked_observations import TrackedScopeTransitionRequired
 from smartsite_ai.inference.models import DetectionBatch
-from smartsite_ai.pipelines._geometry import to_observation_bounding_box
+from smartsite_ai.pipelines._geometry import (
+    FaceEyeMouthLandmarks,
+    OwnerBoxKey,
+    to_observation_bounding_box,
+)
 from smartsite_ai.pipelines.observation_frame import ObservationFrame
 from smartsite_ai.pipelines.ppe import PpePipeline
 from smartsite_ai.pipelines.zones import RestrictedZonePipeline, ZoneTemporalState
@@ -106,10 +111,16 @@ class Mf05Mf06Pipeline:
         *,
         region_configuration: CameraRegionConfiguration | CameraBundle,
         event_id: str,
+        face_landmarks_by_owner: Mapping[OwnerBoxKey, FaceEyeMouthLandmarks] | None = None,
     ) -> TechnicalObservationEvent | None:
         """Create one technical event, or ``None`` when no person is observable."""
 
-        frame = self.observe(batch, region_configuration=region_configuration, event_id=event_id)
+        frame = self.observe(
+            batch,
+            region_configuration=region_configuration,
+            event_id=event_id,
+            face_landmarks_by_owner=face_landmarks_by_owner,
+        )
         return None if frame is None else frame.to_event()
 
     def observe(
@@ -118,11 +129,15 @@ class Mf05Mf06Pipeline:
         *,
         region_configuration: CameraRegionConfiguration | CameraBundle,
         event_id: str,
+        face_landmarks_by_owner: Mapping[OwnerBoxKey, FaceEyeMouthLandmarks] | None = None,
     ) -> ObservationFrame | None:
         """Observe the whole frame before transport capacity or delivery filtering."""
 
         frame = self.observe_frame(
-            batch, region_configuration=region_configuration, event_id=event_id
+            batch,
+            region_configuration=region_configuration,
+            event_id=event_id,
+            face_landmarks_by_owner=face_landmarks_by_owner,
         )
         return frame if frame.observations else None
 
@@ -132,6 +147,7 @@ class Mf05Mf06Pipeline:
         *,
         region_configuration: CameraRegionConfiguration | CameraBundle,
         event_id: str,
+        face_landmarks_by_owner: Mapping[OwnerBoxKey, FaceEyeMouthLandmarks] | None = None,
     ) -> ObservationFrame:
         """Keep captured-frame lifecycle internally, including no-person observations.
 
@@ -213,6 +229,9 @@ class Mf05Mf06Pipeline:
             )
             for person in tracked_frame.persons
         )
+        ppe_landmark_kwargs = (
+            {"face_landmarks_by_owner": face_landmarks_by_owner} if face_landmarks_by_owner else {}
+        )
         if is_policy_bundle:
             observations_by_region = []
             for region in region_configuration.regions:
@@ -220,7 +239,9 @@ class Mf05Mf06Pipeline:
                 if required:
                     observations_by_region.extend(
                         observation
-                        for observation in self._ppe.process(tracked_frame, region)
+                        for observation in self._ppe.process(
+                            tracked_frame, region, **ppe_landmark_kwargs
+                        )
                         if observation.ppe_item in required
                     )
                     if self._tracked_v17:
@@ -237,6 +258,7 @@ class Mf05Mf06Pipeline:
                         tracked_frame,
                         region_configuration.regions,
                         region_configuration.resolve_ppe_policy(()).required_ppe,
+                        **ppe_landmark_kwargs,
                     )
                 )
             ppe_observations = tuple(observations_by_region)
@@ -246,13 +268,13 @@ class Mf05Mf06Pipeline:
                 observation
                 for region in region_configuration.regions
                 if region.required_ppe
-                for observation in self._ppe.process(tracked_frame, region)
+                for observation in self._ppe.process(tracked_frame, region, **ppe_landmark_kwargs)
                 if observation.ppe_item in region.required_ppe
             )
             restricted_zone_configuration = region_configuration.to_region_configuration()
         else:
             assert ppe_region is not None
-            ppe_observations = self._ppe.process(tracked_frame, ppe_region)
+            ppe_observations = self._ppe.process(tracked_frame, ppe_region, **ppe_landmark_kwargs)
             restricted_zone_configuration = region_configuration.model_copy(
                 update={
                     "regions": tuple(

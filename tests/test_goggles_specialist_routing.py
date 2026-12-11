@@ -42,7 +42,7 @@ def _expected_legacy_nov26_sha(
 
 
 def test_goggles_supplement_profile_constant_is_pinned() -> None:
-    assert GOGGLES_SUPPLEMENT_PROFILES == ("nov26-goggles-only",)
+    assert GOGGLES_SUPPLEMENT_PROFILES == ("nov26-goggles-only", "nov26-goggles-two-scale")
 
 
 @pytest.mark.parametrize("emit_negatives", [False, True])
@@ -400,7 +400,8 @@ def test_default_absent_manifest_preserves_exact_pre_change_json_bytes_and_old_n
     assert reparsed.model_dump_json(by_alias=True) == _PRE_CHANGE_DEFAULT_JSON_STR
 
 
-def test_goggles_manifest_validation_binding_and_generation_round_trip(tmp_path) -> None:
+@pytest.mark.parametrize("profile", GOGGLES_SUPPLEMENT_PROFILES)
+def test_goggles_manifest_validation_binding_and_generation_round_trip(tmp_path, profile) -> None:
     from pathlib import Path
     from uuid import UUID
 
@@ -419,7 +420,7 @@ def test_goggles_manifest_validation_binding_and_generation_round_trip(tmp_path)
         modelSpec=str(core_spec),
         supplementModelSpec=str(nov26_spec),
         gogglesSupplementModelSpec=str(goggles_spec),
-        gogglesSupplementModelProfile="nov26-goggles-only",
+        gogglesSupplementModelProfile=profile,
         cameras=[
             {
                 "streamId": "cam-1",
@@ -434,11 +435,11 @@ def test_goggles_manifest_validation_binding_and_generation_round_trip(tmp_path)
     )
     parsed = parse_manifest(valid_doc)
     assert parsed.goggles_supplement_model_spec == str(goggles_spec)
-    assert parsed.goggles_supplement_model_profile == "nov26-goggles-only"
+    assert parsed.goggles_supplement_model_profile == profile
 
     dumped = parsed.model_dump(by_alias=True, mode="json")
     assert dumped["gogglesSupplementModelSpec"] == str(goggles_spec)
-    assert dumped["gogglesSupplementModelProfile"] == "nov26-goggles-only"
+    assert dumped["gogglesSupplementModelProfile"] == profile
     assert parse_manifest(json.loads(parsed.model_dump_json(by_alias=True))) == parsed
 
     # bind_manifest preserves exact path object semantics (no unrequested .resolve())
@@ -453,7 +454,7 @@ def test_goggles_manifest_validation_binding_and_generation_round_trip(tmp_path)
         tmp_path / "outbox.sqlite3",
     )
     assert rebound.goggles_supplement_model_spec == str(goggles_spec)
-    assert rebound.goggles_supplement_model_profile == "nov26-goggles-only"
+    assert rebound.goggles_supplement_model_profile == profile
 
     # Missing specialist spec file on disk fails closed in bind_manifest before any model opens
     missing_spec = tmp_path / "missing-goggles.json"
@@ -515,8 +516,9 @@ def test_goggles_manifest_validation_binding_and_generation_round_trip(tmp_path)
 
 
 @pytest.mark.parametrize("with_goggles_specialist", [False, True])
+@pytest.mark.parametrize("profile", GOGGLES_SUPPLEMENT_PROFILES)
 def test_camera_runtime_runner_lifecycle_five_vs_six_models_and_failure_cleanup(
-    tmp_path, monkeypatch, with_goggles_specialist: bool
+    tmp_path, monkeypatch, with_goggles_specialist: bool, profile
 ) -> None:
     from types import SimpleNamespace
 
@@ -563,7 +565,7 @@ def test_camera_runtime_runner_lifecycle_five_vs_six_models_and_failure_cleanup(
     )
     if with_goggles_specialist:
         doc["gogglesSupplementModelSpec"] = str(goggles_spec)
-        doc["gogglesSupplementModelProfile"] = "nov26-goggles-only"
+        doc["gogglesSupplementModelProfile"] = profile
     manifest_path = tmp_path / "runtime.json"
     manifest_path.write_text(json.dumps(doc), encoding="utf-8")
 
@@ -603,6 +605,13 @@ def test_camera_runtime_runner_lifecycle_five_vs_six_models_and_failure_cleanup(
 
     class _SpyGogglesOnly(orig_goggles_cls):
         def __init__(self, detector, **kwargs) -> None:
+            from smartsite_ai.inference.goggles_scale_consensus import (
+                GogglesScaleConsensusDetector,
+            )
+
+            assert isinstance(detector, GogglesScaleConsensusDetector) == (
+                profile == "nov26-goggles-two-scale"
+            )
             nonlocal goggles_only_init_count
             goggles_only_init_count += 1
             super().__init__(detector, **kwargs)

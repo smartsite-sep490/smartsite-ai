@@ -400,10 +400,19 @@ async def test_worker_stops_source_when_processing_fails(tmp_path: Path) -> None
 
 
 @pytest.mark.anyio
-async def test_worker_reports_source_failure_instead_of_false_success(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("terminal_state", "reason_code", "message"),
+    [
+        (StreamState.ERROR, "SOURCE_STREAM_ERROR", "error state"),
+        (StreamState.STOPPED, "SOURCE_NO_PROCESSABLE_FRAME", "without a processable frame"),
+    ],
+)
+async def test_worker_reports_source_failure_instead_of_false_success(
+    tmp_path: Path, terminal_state: StreamState, reason_code: str, message: str
+) -> None:
     store = RegionConfigurationStore()
     await store.apply(_configuration())
-    stream = FakeStream([], terminal_state=StreamState.ERROR)
+    stream = FakeStream([], terminal_state=terminal_state)
     outbox = SqliteEventOutbox((tmp_path / "outbox.sqlite3").resolve())
     async with BackendClient(
         "http://backend:3000",
@@ -420,8 +429,9 @@ async def test_worker_reports_source_failure_instead_of_false_success(tmp_path: 
             outbox=outbox,
             dispatcher=OutboxDispatcher(outbox, backend),
         )
-        with pytest.raises(ProcessingWorkerSourceError, match="error state"):
+        with pytest.raises(ProcessingWorkerSourceError, match=message) as raised:
             await worker.run()
+        assert raised.value.reason_code == reason_code
 
     assert stream.started is True
     assert stream.stopped is True

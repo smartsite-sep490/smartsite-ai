@@ -158,8 +158,22 @@ class ProcessingWorkerResult:
     outbox: OutboxCounts
 
 
+PROCESSING_FAILURE_REASONS = {
+    "SOURCE_STREAM_ERROR": "camera stream terminated in an error state",
+    "SOURCE_NO_PROCESSABLE_FRAME": "camera stream ended without a processable frame",
+    "TRACKED_POLICY_REQUIRED": "PPE policy v2 requires tracked v1.7 capture",
+    "TRACKED_CONTEXT_MISMATCH": "Tracked capture context is unavailable or changed",
+}
+
+
 class ProcessingWorkerSourceError(RuntimeError):
-    """The configured source could not sustain a processable stream."""
+    """A fixed terminal reason separates capture failure from tracked-policy failure."""
+
+    def __init__(self, reason_code: str) -> None:
+        if reason_code not in PROCESSING_FAILURE_REASONS:
+            raise ValueError("Invalid processing failure reason")
+        self.reason_code = reason_code
+        super().__init__(PROCESSING_FAILURE_REASONS[reason_code])
 
 
 @dataclass(frozen=True, slots=True)
@@ -705,9 +719,9 @@ class HeadlessCameraProcessingWorker:
 
         source_status = self._stream.snapshot()
         if source_status.state is StreamState.ERROR:
-            raise ProcessingWorkerSourceError("camera stream terminated in an error state")
+            raise ProcessingWorkerSourceError("SOURCE_STREAM_ERROR")
         if frames_processed == 0:
-            raise ProcessingWorkerSourceError("camera stream ended without a processable frame")
+            raise ProcessingWorkerSourceError("SOURCE_NO_PROCESSABLE_FRAME")
         return ProcessingWorkerResult(
             frames_processed=frames_processed,
             events_enqueued=events_enqueued,
@@ -1066,7 +1080,7 @@ class HeadlessCameraProcessingWorker:
                 or not isinstance(event, ObservationFrame)
                 or not event.requires_tracked_wire
             ):
-                raise ProcessingWorkerSourceError("PPE policy v2 requires tracked v1.7 capture")
+                raise ProcessingWorkerSourceError("TRACKED_POLICY_REQUIRED")
             if self._last_tracked_sequence is not None and (
                 not self._tracked_capture.continuity_policy.allows(self._last_tracked_batch, batch)
                 if self._tracked_capture.continuity_policy is not None
@@ -1183,9 +1197,7 @@ class HeadlessCameraProcessingWorker:
                 or delivery_context.source_kind
                 != ("LIVE" if self._stream.config.is_live else "REPLAY")
             ):
-                raise ProcessingWorkerSourceError(
-                    "Tracked capture context is unavailable or changed"
-                )
+                raise ProcessingWorkerSourceError("TRACKED_CONTEXT_MISMATCH")
 
             camera_external_id = frame.camera_external_id
             staging_queue = self._live_staging_queue

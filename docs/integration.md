@@ -528,3 +528,12 @@ including Site dispatch; bodies keep the existing 12 KB limit. Errors use stable
 redacted codes. Existing immutable observation contracts are unchanged. The
 source-control additions remain draft until Backend canonical types and paired
 consumer tests are reviewed; do not hand-edit vendored contract provenance.
+
+### Physical runtime terminal diagnostics
+
+The private physical-camera `runtime-outcome.json` retains a fixed `reasonCode` for
+`ProcessingWorkerSourceError`: `SOURCE_STREAM_ERROR` (ingestion ended in error),
+`SOURCE_NO_PROCESSABLE_FRAME` (no frame could be processed), `TRACKED_POLICY_REQUIRED`
+(policy/wire mismatch), or `TRACKED_CONTEXT_MISMATCH` (tracked delivery context mismatch).
+The latter two do not establish an RTSP/network failure. These diagnostics contain no
+exception messages or source URLs and do not alter retries, authorization or model behavior.

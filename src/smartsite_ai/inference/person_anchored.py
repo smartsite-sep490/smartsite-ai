@@ -6,6 +6,7 @@ from typing import ClassVar
 
 from smartsite_ai.inference.models import DetectionBatch, NormalizedDetection
 from smartsite_ai.inference.ppe_profiles import (
+    GLOVES_BOOTS_FOUR_CLASS_MAP,
     LEGACY_PPE_5_PROFILE,
     MASK_ONLY_SUPPLEMENT_CLASSES,
     MASK_SUPPLEMENT_PROFILES,
@@ -206,6 +207,54 @@ class Nov26SupplementDetector:
             model_version="v1",
             model_sha256=digest,
             detections=tuple(mapped_detections),
+        )
+
+
+class GlovesBootsSupplementDetector:
+    """Map the strict four-class replacement slot; no core, Goggles or Mask output."""
+
+    def __init__(self, detector: DetectorProtocol, *, emit_negatives: bool = False) -> None:
+        if type(emit_negatives) is not bool:
+            raise ValueError("emit_negatives must be an explicit boolean")
+        self._detector = detector
+        self._emit_negatives = emit_negatives
+
+    @property
+    def emits_negatives(self) -> bool:
+        return self._emit_negatives
+
+    async def detect(self, frame: FrameEnvelope) -> DetectionBatch:
+        raw = await self._detector.detect(frame)
+        PersonAnchoredPpeDetector._require_frame(raw, frame)
+        expected = dict(GLOVES_BOOTS_FOUR_CLASS_MAP)
+        mapped: list[NormalizedDetection] = []
+        for detection in raw.detections:
+            if expected.get(detection.class_id) != detection.class_name:
+                raise ValueError("Supplemental class mapping must match gloves-boots-four-class")
+            if detection.class_id in (1, 3) and not self._emit_negatives:
+                continue
+            mapped.append(
+                NormalizedDetection(
+                    class_id=detection.class_id + 5,
+                    class_name=detection.class_name,
+                    confidence=detection.confidence,
+                    bounding_box=detection.bounding_box,
+                )
+            )
+        provenance = {
+            "adapter": "gloves-boots-four-class-v1",
+            "emitNegatives": self._emit_negatives,
+            "source": [raw.model_artifact_id, raw.model_version, raw.model_sha256],
+        }
+        digest = hashlib.sha256(
+            json.dumps(provenance, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        return DetectionBatch.from_frame(
+            frame,
+            model_artifact_id="gloves-boots-four-class-supplement",
+            model_version="v1",
+            model_sha256=digest,
+            detections=tuple(mapped),
         )
 
 
@@ -481,6 +530,7 @@ __all__ = [
     "CompositeSupplementalDetector",
     "Nov26GogglesOnlySupplementDetector",
     "Nov26SupplementDetector",
+    "GlovesBootsSupplementDetector",
     "PersonAnchoredPpeDetector",
     "PresentOnlyObjectSupplementDetector",
     "SupplementalPpeDetector",

@@ -202,6 +202,16 @@ falling back silently after a configured artifact error. This source routing doe
 not activate any checkpoint, change thresholds, or resolve macro clear-glasses or
 black-gloves gaps.
 
+The optional `supplementModelProfile: "gloves-boots-four-class"` replaces the
+baseline supplement slot with an artifact whose exact class map is
+`0: Gloves, 1: NO-Gloves, 2: Boots, 3: NO-Boots`. It requires the paired
+`nov26-goggles-only` specialist above, so replacing this slot cannot silently
+remove Goggles support. `supplementEmitNegatives` still controls explicit
+negative observations; the core, Mask and present-only Harness/Hook runners are
+unchanged. The artifact must pass the existing checksum, license and source
+validation. This routing option does not activate a model or establish accuracy;
+compare all four classes against the running checkpoint before activation.
+
 SmartSite AI is the independent computer-vision and AI service for the SmartSite construction-site management platform.
 
 The service is responsible for camera ingestion, visual detection, tracking, PPE monitoring, restricted-zone monitoring, identity experiments, evidence generation, and supplementary OpenAI analysis. It does **not** own construction-site business authorization.

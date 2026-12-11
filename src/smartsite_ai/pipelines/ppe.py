@@ -18,6 +18,7 @@ from smartsite_ai.inference.models import NormalizedDetection
 from smartsite_ai.inference.ppe_profiles import (
     LEGACY_PPE_5_PROFILE,
     NATIVE_PPE_10_PROFILE,
+    SUPPLEMENTAL_PPE_PROFILES,
     UNIFIED_PPE_15_PROFILE,
     PpeModelProfile,
     SupplementalPpeProfile,
@@ -226,7 +227,7 @@ class PpePipeline:
         absent/unobservable faces), and ``FULL_BODY_HARNESS`` / ``LANYARD_HOOK``
         remain excluded.
         """
-        if profile != "nov26-12":
+        if profile not in SUPPLEMENTAL_PPE_PROFILES:
             raise ValueError("unsupported supplemental PPE profile")
         if type(emit_negatives) is not bool:
             raise ValueError("emit_negatives must be an explicit boolean")

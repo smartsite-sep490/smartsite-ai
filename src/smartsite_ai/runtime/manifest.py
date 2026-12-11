@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from smartsite_ai.inference.ppe_profiles import (
     GOGGLES_SUPPLEMENT_PROFILES,
     MASK_SUPPLEMENT_PROFILES,
+    SUPPLEMENTAL_PPE_PROFILES,
     ExperimentalPpeProfile,
     GogglesSupplementProfile,
     MaskSupplementProfile,
@@ -264,10 +265,15 @@ class CameraRuntimeManifest(_StrictModel):
             raise ValueError("camera runtime manifest is invalid")
         if self.goggles_supplement_model_spec is not None and (
             self.experimental_model_profile is not None
-            or self.supplement_model_profile != "nov26-12"
+            or self.supplement_model_profile not in SUPPLEMENTAL_PPE_PROFILES
             or self.goggles_supplement_model_profile not in GOGGLES_SUPPLEMENT_PROFILES
             or self.observation_schema_version != "1.1.0"
             or not _is_portable_absolute_path(self.goggles_supplement_model_spec)
+        ):
+            raise ValueError("camera runtime manifest is invalid")
+        if (
+            self.supplement_model_profile == "gloves-boots-four-class"
+            and self.goggles_supplement_model_spec is None
         ):
             raise ValueError("camera runtime manifest is invalid")
         if (self.present_only_object_model_spec is None) != (
@@ -285,7 +291,7 @@ class CameraRuntimeManifest(_StrictModel):
             raise ValueError("camera runtime manifest is invalid")
         if self.mask_supplement_model_spec is not None and (
             self.experimental_model_profile is not None
-            or self.supplement_model_profile != "nov26-12"
+            or self.supplement_model_profile not in SUPPLEMENTAL_PPE_PROFILES
             or not self.supplement_emit_negatives
             or self.observation_schema_version != "1.1.0"
             or not _is_portable_absolute_path(self.mask_supplement_model_spec)

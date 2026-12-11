@@ -555,6 +555,7 @@ async def _run_manifest_report(
                     PresentOnlyObjectSupplementDetector(
                         raw_present,
                         prompt_class_map=present_spec.artifact.class_map,
+                        fall_gear_detail=present_spec.fall_gear_detail,
                         prompt_embedding_sha256=present_spec.prompt_embedding_sha256,
                         include_mask=(getattr(bound, "mask_supplement_model_spec", None) is None),
                     )

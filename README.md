@@ -1609,8 +1609,10 @@ When YuNet localization is enabled, Mask and NO-Mask proposals also request same
 
 ## MF05 offline harness and hook detail evaluation
 
-For offline YOLOE evaluation only, pass `fall_gear_detail=True` to
-`PresentOnlyObjectSupplementDetector`. The default remains disabled. When
+For a reviewed YOLOE deployment set `fallGearDetail` to JSON boolean `true`
+in the pinned present-only model spec. Omit the field to restore the default
+(disabled) and before reverting to an older runtime. Verify the embedding hash
+and evaluate the extra inference cost before activation. When
 either object class is absent from the full frame, one 62.5% corner crop reuses the same
 detector. Four eligible analyzed frames cover all corners per stream and
 session (64 most recent). Only the current frame contributes boxes.

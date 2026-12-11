@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import copy
-import hashlib
+import logging
 import math
 from collections import deque
 from collections.abc import Callable
@@ -13,7 +12,12 @@ from contextlib import suppress
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, TypedDict
 
-from smartsite_ai.configuration_image import ConfigurationImagePayload, SourceKind
+from smartsite_ai.configuration_image import (
+    ConfigurationImagePayload,
+    SourceKind,
+    configuration_payload,
+    encode_configuration_image,
+)
 from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.ingestion.queue import PreviewFrameQueue, QueueClosedError
 from smartsite_ai.runtime.analysis_preview import AnalysisPreviewObserver
@@ -22,6 +26,8 @@ from smartsite_ai.runtime.supervisor import _finish_cleanup
 
 if TYPE_CHECKING:
     from smartsite_ai.runtime.preliminary_preview import PreliminaryObjectPreviewWorker
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class CameraMediaFrame(TypedDict):
@@ -104,6 +110,11 @@ class CameraPreviewObserver:
         self._stop_event = asyncio.Event()
         self._latest: CameraMediaFrame | None = None
         self._latest_time: datetime | None = None
+        self._configuration: ConfigurationImagePayload | None = None
+        self._configuration_time: datetime | None = None
+        self._configuration_revision = -1
+        self._configuration_encoded_at: float | None = None
+        self._configuration_encode_failed = False
         self._revision = -1
         self._recent_encoded: deque[tuple[datetime, CameraMediaFrame]] = deque(maxlen=16)
         self._subscribers: set[asyncio.Event] = set()
@@ -162,24 +173,16 @@ class CameraPreviewObserver:
 
     def configuration_image(self) -> ConfigurationImagePayload | None:
         frame = self.latest()
-        if frame is None or min(frame["width"], frame["height"]) < 64:
+        if (
+            frame is None
+            or self._configuration is None
+            or self._configuration_time is None
+            or self._configuration_revision != self._frames.revision
+            or not self._fresh(self._configuration_time)
+            or self._configuration["frame"]["sessionId"] != frame["sessionId"]
+        ):
             return None
-        jpeg = base64.b64decode(frame["imageDataUrl"].split(",", 1)[1], validate=True)
-        return {
-            "schemaVersion": 1,
-            "purpose": "REGION_CONFIGURATION",
-            "sourceKind": self.source_kind,
-            "frame": {
-                "cameraExternalId": frame["cameraExternalId"],
-                "sessionId": frame["sessionId"],
-                "sequenceNumber": frame["sequenceNumber"],
-                "capturedAt": frame["capturedAt"],
-                "width": frame["width"],
-                "height": frame["height"],
-                "imageDataUrl": frame["imageDataUrl"],
-                "imageSha256": hashlib.sha256(jpeg).hexdigest(),
-            },
-        }
+        return copy.deepcopy(self._configuration)
 
     async def _run(self) -> None:
         loop = asyncio.get_running_loop()
@@ -194,6 +197,24 @@ class CameraPreviewObserver:
                     continue
                 payload = await _finish_cleanup(asyncio.to_thread(self._encoder, frame))
                 self.encodes_completed += 1
+                configuration = None
+                # Authoring retains native geometry without making the 640px video lane larger.
+                if min(frame.width, frame.height) >= 64 and (
+                    self._configuration_encoded_at is None
+                    or loop.time() - self._configuration_encoded_at >= 0.5
+                ):
+                    self._configuration_encoded_at = loop.time()
+                    try:
+                        jpeg = await _finish_cleanup(
+                            asyncio.to_thread(encode_configuration_image, frame)
+                        )
+                        configuration = configuration_payload(frame, self.source_kind, jpeg)
+                        self._configuration_encode_failed = False
+                    except Exception:
+                        self._configuration = self._configuration_time = None
+                        if not self._configuration_encode_failed:
+                            _LOGGER.warning("configuration image encoding failed")
+                        self._configuration_encode_failed = True
                 if (
                     not self._stopping
                     and not self._frames.is_closed
@@ -208,6 +229,10 @@ class CameraPreviewObserver:
                     )
                     self._latest = encoded_copy
                     self._latest_time, self._revision = frame.captured_at, revision
+                    if configuration is not None:
+                        self._configuration = configuration
+                        self._configuration_time = frame.captured_at
+                        self._configuration_revision = revision
                     if prev_revision != -1 and prev_revision != revision:
                         self._recent_encoded.clear()
                         if self.analysis is not None:
@@ -236,6 +261,7 @@ class CameraPreviewObserver:
             self.state, self.reason = "FAILED", "preview_encoding_failed"
         finally:
             self._latest = self._latest_time = None
+            self._configuration = self._configuration_time = None
             self._recent_encoded.clear()
             self._frames.close()
             if self.state != "FAILED":
@@ -246,6 +272,7 @@ class CameraPreviewObserver:
         self._stopping = True
         self._stop_event.set()
         self._latest = self._latest_time = None
+        self._configuration = self._configuration_time = None
         self._recent_encoded.clear()
         self._frames.close()
         self._notify()

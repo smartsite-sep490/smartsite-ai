@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from pydantic import SecretStr
 
 from smartsite_ai.camera_media_api import camera_media_router
+from smartsite_ai.configuration_image import configuration_payload, encode_configuration_image
 from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.ingestion.queue import PreviewFrameQueue
 from smartsite_ai.ingestion.testing import make_test_frame
@@ -249,6 +250,87 @@ async def test_configuration_image_uses_the_existing_capture_observer_without_an
             assert (await client.get(path, headers=headers)).status_code == 503
         finally:
             await observer.stop()
+
+
+@pytest.mark.anyio
+async def test_authoring_image_matches_capture_native_geometry_without_changing_640_video() -> None:
+    queue = PreviewFrameQueue()
+    now = datetime.now(UTC)
+    frame = make_test_frame("media", 0, captured_at=now).model_copy(
+        update={"width": 1920, "height": 1080, "payload": bytes(1920 * 1080 * 3)}
+    )
+    expected = configuration_payload(frame, "LIVE", encode_configuration_image(frame))
+    observer = CameraPreviewObserver(
+        "ext-media", queue, source_kind="LIVE", is_streaming=lambda: True, clock=lambda: now
+    )
+    await observer.start()
+    queue.put(frame)
+    try:
+        await until(lambda: observer.latest() is not None)
+        assert (observer.latest()["width"], observer.latest()["height"]) == (640, 360)
+        assert observer.configuration_image() == expected
+        now += timedelta(seconds=2)
+        assert observer.configuration_image() is None
+    finally:
+        assert await observer.stop()
+    assert observer.configuration_image() is None
+
+
+@pytest.mark.anyio
+async def test_authoring_encoder_is_paced_and_cannot_publish_after_queue_invalidation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = PreviewFrameQueue()
+    now = datetime.now(UTC)
+    ticks = [0.0]
+    calls = []
+
+    def encode_configuration(frame):
+        calls.append(frame.sequence_number)
+        return encode_configuration_image(frame)
+
+    patch_asyncio = SimpleNamespace(
+        **{**vars(asyncio), "get_running_loop": lambda: SimpleNamespace(time=lambda: ticks[0])}
+    )
+    monkeypatch.setattr(media_preview, "asyncio", patch_asyncio)
+    monkeypatch.setattr(media_preview, "encode_configuration_image", encode_configuration)
+    observer = CameraPreviewObserver(
+        "ext-media", queue, source_kind="LIVE", is_streaming=lambda: True, clock=lambda: now
+    )
+    await observer.start()
+    frame = make_test_frame("media", 0, captured_at=now).model_copy(
+        update={"width": 64, "height": 64, "payload": bytes(64 * 64 * 3)}
+    )
+    try:
+        for sequence, tick in enumerate([0.0, 0.1, 0.5]):
+            ticks[0] = tick
+            queue.put(frame.model_copy(update={"sequence_number": sequence}))
+            await until(
+                lambda sequence=sequence: (
+                    observer.latest()["sequenceNumber"] == str(sequence)
+                    if observer.latest() is not None
+                    else False
+                )
+            )
+        assert calls == [0, 2]
+        image = observer.configuration_image()
+        image["frame"]["sequenceNumber"] = "999"
+        assert observer.configuration_image()["frame"]["sequenceNumber"] == "2"
+        queue.clear()
+        assert observer.configuration_image() is None
+        ticks[0] = 0.6
+        queue.put(frame.model_copy(update={"sequence_number": 3}))
+        await until(
+            lambda: (
+                observer.latest()["sequenceNumber"] == "3"
+                if observer.latest() is not None
+                else False
+            )
+        )
+        assert observer.configuration_image() is None
+        assert calls == [0, 2]
+    finally:
+        assert await observer.stop()
 
 
 @pytest.mark.anyio

@@ -110,6 +110,7 @@ def _assert_no_store_and_no_authority_leaks(response: httpx.Response) -> dict[st
 def test_resolve_timeout_returns_aborted_and_holds_single_slot_until_task_completes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    default_timeout = mf06_identity_api.VERIFICATION_TIMEOUT_SECONDS
     monkeypatch.setattr(mf06_identity_api, "VERIFICATION_TIMEOUT_SECONDS", 0.03)
     recognizer = _BlockingFaceRecognizer()
     app = _make_app(recognizer)
@@ -155,6 +156,8 @@ def test_resolve_timeout_returns_aborted_and_holds_single_slot_until_task_comple
         client.portal.call(recognizer.release_and_wait_settled)
         assert recognizer.in_flight == 0
 
+        # This request tests slot recovery, not another 30ms scheduling deadline.
+        monkeypatch.setattr(mf06_identity_api, "VERIFICATION_TIMEOUT_SECONDS", default_timeout)
         third_res = client.post(
             ENDPOINT,
             json=_make_payload(invocation=third_invocation),

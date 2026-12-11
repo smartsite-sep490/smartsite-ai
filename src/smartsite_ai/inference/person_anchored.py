@@ -411,10 +411,10 @@ class PresentOnlyObjectSupplementDetector:
                 d.class_id == 2
                 and not has_harness
                 and (
-                    (x > 0 and b.x1 == 0)
-                    or (y > 0 and b.y1 == 0)
-                    or (x + tw < w and b.x2 == 1)
-                    or (y + th < h and b.y2 == 1)
+                    (x > 0 and b.x1 * tw <= 1)
+                    or (y > 0 and b.y1 * th <= 1)
+                    or (x + tw < w and b.x2 * tw >= tw - 1)
+                    or (y + th < h and b.y2 * th >= th - 1)
                 )
             ):
                 continue
@@ -482,7 +482,7 @@ class PresentOnlyObjectSupplementDetector:
             "source": [raw.model_artifact_id, raw.model_version, raw.model_sha256],
         }
         if self._fall_gear_detail:
-            provenance["fallGearDetail"] = "rotating-corner-625-v3"
+            provenance["fallGearDetail"] = "rotating-corner-625-v4"
             # A hook plus its tether may enclose a second, tighter box on the hook.
             hooks = [row.bounding_box for row in mapped_detections if row.class_id == 14]
             mapped_detections = [

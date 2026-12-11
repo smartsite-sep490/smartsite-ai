@@ -1620,7 +1620,7 @@ the smaller area keep the higher score. This can merge adjacent objects.
 Experimental hook proposals require confidence 0.50, or 0.90 for boxes
 covering at least one eighth of the source view (full frame or crop).
 A rejected full-frame proposal does not prevent detail recovery. A crop-only
-hook touching a synthetic boundary requires a harness proposal in the same
+hook within one pixel of a synthetic boundary requires a harness proposal in the same
 frame or crop. This is a context heuristic, not person association. It may
 miss clipped hooks or admit unrelated objects when a harness is nearby.
 For nested hooks, discard the larger box when it covers at least 95% of the

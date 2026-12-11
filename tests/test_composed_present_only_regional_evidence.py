@@ -1210,7 +1210,7 @@ async def test_detail_drops_hook_cut_by_artificial_edge_without_gear_context() -
         class_id=2,
         class_name="carabiner",
         confidence=0.94,
-        bounding_box={"x1": 0.5, "y1": 0.2, "x2": 1.0, "y2": 0.9},
+        bounding_box={"x1": 0.5, "y1": 0.2, "x2": 0.9999, "y2": 0.9},
     )
     for context in ((), (HARNESS_DET,)):
 

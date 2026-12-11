@@ -240,12 +240,13 @@ def test_landmark_guard_accepts_frontal_side_face_and_tight_cropped_eye_tps() ->
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("det_name", ["Goggles", "NO-Goggles"])
 @pytest.mark.parametrize("emit_missing", [False, True])
+@pytest.mark.parametrize("bounds", [(0.45, 0.22, 0.55, 0.25), (0.35, 0.075, 0.65, 0.245)])
 def test_ppe_pipeline_mouth_goggles_and_no_goggles_abstain_unknown_without_missing_fabrication(
-    det_name: str, emit_missing: bool
+    det_name: str, emit_missing: bool, bounds: tuple[float, float, float, float]
 ) -> None:
     person_det = detection("Person", (0.35, 0.10, 0.65, 0.90), 0.90)
     # Misplaced on mouth (y=0.22..0.25) -> coarse upper-half passes, YuNet rejects
-    mouth_det = _det(det_name, (0.45, 0.22, 0.55, 0.25), conf=0.82)
+    mouth_det = _det(det_name, bounds, conf=0.82)
     # Valid gloves / vest / hardhat / mask alongside to verify zero side effects
     hardhat_det = _det("Hardhat", (0.42, 0.10, 0.58, 0.17), conf=0.90)
     vest_det = _det("Safety Vest", (0.38, 0.35, 0.62, 0.65), conf=0.90)
@@ -306,12 +307,15 @@ def test_ppe_pipeline_mouth_goggles_and_no_goggles_abstain_unknown_without_missi
         assert items_with[k] == items_fb[k]
 
 
-def test_preview_and_event_parity_detached_preserved_and_no_low_conf_owner_leak() -> None:
+@pytest.mark.parametrize("bounds", [(0.45, 0.22, 0.55, 0.25), (0.35, 0.075, 0.65, 0.245)])
+def test_preview_and_event_parity_detached_preserved_and_no_low_conf_owner_leak(
+    bounds: tuple[float, float, float, float],
+) -> None:
     # Person A (0.85, confirmed, inside cfg triangle bottom_center=(0.50,0.90)) has mouth goggles
     # Person B (0.30, below 0.6 min conf junk) sits apart; detached_gog sits outside both
     p_good = _det("Person", (0.35, 0.10, 0.65, 0.90), conf=0.85)
     p_junk = _det("Person", (0.70, 0.10, 0.95, 0.90), conf=0.30)
-    mouth_gog = _det("Goggles", (0.45, 0.22, 0.55, 0.25), conf=0.78)
+    mouth_gog = _det("Goggles", bounds, conf=0.78)
     valid_eye_no_gog = _det("NO-Goggles", (0.45, 0.15, 0.55, 0.175), conf=0.74)
     detached_gog = _det("Goggles", (0.05, 0.70, 0.12, 0.74), conf=0.66)
 

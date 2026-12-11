@@ -92,6 +92,7 @@ def fits_goggles_face_landmarks(
     eye_span = max(face.eye_span, 0.30 * face_width)
     cx, cy = center
     box_height = detection_box.y2 - detection_box.y1
+    box_width = detection_box.x2 - detection_box.x1
 
     if cy > nose_y + 0.15 * eye_to_mouth:
         return False
@@ -105,7 +106,8 @@ def fits_goggles_face_landmarks(
         return False
     if abs(cx - eye_x) > max(1.25 * eye_span, 0.75 * face_width):
         return False
-    return box_height <= 1.25 * face_height
+    # shortcut: bound both dimensions; this rejects oversized boxes, not model class errors.
+    return box_height <= 1.25 * face_height and box_width <= 1.25 * face_width
 
 
 def to_observation_bounding_box(box: NormalizedBoundingBox) -> BoundingBox:

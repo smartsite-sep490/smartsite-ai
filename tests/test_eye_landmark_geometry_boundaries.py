@@ -68,3 +68,14 @@ def test_distant_person_does_not_borrow_another_person_face_landmarks() -> None:
     owner = NormalizedBoundingBox(x1=0.05, y1=0.05, x2=0.25, y2=0.9)
     other = NormalizedBoundingBox(x1=0.6, y1=0.05, x2=0.9, y2=0.9)
     assert lookup_face_landmarks({owner_box_key(other): _face()}, owner) is None
+
+
+def test_eye_center_does_not_validate_a_box_spanning_more_than_two_faces() -> None:
+    face = _face()
+    # Reproduced failure shape: width 2.15 * face width, height 1.23 * face height.
+    # A plausible eye center and the existing height limit cannot reject it.
+    oversized = NormalizedBoundingBox(x1=0.285, y1=0.037, x2=0.715, y2=0.283)
+    assert not fits_goggles_face_landmarks(face, oversized)
+    assert fits_goggles_face_landmarks(
+        face, NormalizedBoundingBox(x1=0.38, y1=0.13, x2=0.62, y2=0.19)
+    )

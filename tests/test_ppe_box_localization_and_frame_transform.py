@@ -57,6 +57,40 @@ SESSION_ID = UUID("00000000-0000-4000-8000-000000000512")
 CLASS_ID_BY_NAME = {name: class_id for class_id, name in UNIFIED_PPE_15_PROFILE.class_map}
 
 
+@pytest.mark.parametrize("name", ["Mask", "NO-Mask"])
+def test_whole_body_mask_box_abstains_in_pipeline_and_guarded_preview(name: str) -> None:
+    person = _det("Person", (0.10, 0.04, 0.95, 0.99), 0.95)
+    invalid = _det(name, (0.2776, 0.1212, 0.7429, 0.9615), 0.4091)
+    frame, cfg, det_batch = _frame_and_batch((person, invalid))
+    tracked = IoUPersonTracker().update(det_batch)
+    pipeline = PpePipeline.for_model_profile(UNIFIED_PPE_15_PROFILE, allow_mask=True)
+    assert not any(o.ppe_item == "MASK" for o in pipeline.process(tracked, region()))
+    payload = encode_overlay_metadata_v2_tracked(
+        AnalysisFrame(
+            frame=frame,
+            observation=None,
+            configuration=cfg,
+            ppe_region_id="ppe",  # type: ignore[arg-type]
+            confirmed_ppe_items=frozenset(),
+            raw_detections=det_batch,
+            enforce_ppe_spatial_guards=True,
+        )
+    )
+    assert [obj["className"] for obj in payload["modelObjects"]["detections"]] == ["Person"]
+
+
+@pytest.mark.parametrize("name,status", [("Mask", "PRESENT"), ("NO-Mask", "MISSING")])
+def test_mouth_sized_mask_evidence_remains_explicit(name: str, status: str) -> None:
+    person = _det("Person", (0.10, 0.04, 0.95, 0.99), 0.95)
+    mouth = _det(name, (0.40, 0.27, 0.60, 0.38), 0.90)
+    _frame, _cfg, det_batch = _frame_and_batch((person, mouth))
+    tracked = IoUPersonTracker().update(det_batch)
+    pipeline = PpePipeline.for_model_profile(UNIFIED_PPE_15_PROFILE, allow_mask=True)
+    assert [
+        (o.ppe_item, o.status) for o in pipeline.process(tracked, region()) if o.ppe_item == "MASK"
+    ] == [("MASK", status)]
+
+
 def _det(
     name: str, bounds: tuple[float, float, float, float], conf: float = 0.75
 ) -> NormalizedDetection:

@@ -1,5 +1,19 @@
 # SmartSite AI
 
+## Mask box localization
+
+Person-owned Mask and NO-Mask evidence now share a coarse size guard in PPE
+association and guarded preview output. Boxes taller than 35 percent of their
+owner are omitted as unknown; rejection never creates missing-Mask evidence.
+The same rule applies to regional positive Mask observations. Model weights,
+class mapping, confidence thresholds and other PPE rules are unchanged.
+
+This bounds the reproduced whole-head/body Mask box on close-up framing. It is
+not mouth localization or a detector accuracy result: whole-head boxes on a
+full-body owner can pass, and tight face-only framing can omit a valid mask.
+Unowned raw object semantics remain unchanged. Per-class real-camera acceptance
+is still required before claiming reliable Mask detection.
+
 ## Bounded inference execution
 
 The multi-camera runtime owns one dedicated prediction thread for all composed

@@ -39,6 +39,7 @@ from smartsite_ai.integrations.worker_generation import (
     GenerationBoundSource,
     WorkerGenerationCredential,
 )
+from smartsite_ai.processing_worker import PROCESSING_FAILURE_REASONS
 from smartsite_ai.runtime.manifest import load_manifest_bytes
 from smartsite_ai.runtime.source_control_child import _require_live_source
 from smartsite_ai.runtime.supervisor import _finish_cleanup
@@ -542,6 +543,13 @@ def _sanitize_runtime_outcome(
             error_class = entry.get("errorClass")
             if isinstance(error_class, str) and _OUTCOME_IDENT_RE.fullmatch(error_class):
                 item["errorClass"] = error_class
+            reason_code = entry.get("reasonCode")
+            if (
+                error_class == "ProcessingWorkerSourceError"
+                and isinstance(reason_code, str)
+                and reason_code in PROCESSING_FAILURE_REASONS
+            ):
+                item["reasonCode"] = reason_code
             sanitized_cameras.append(item)
         result: dict[str, object] = {"cameras": sanitized_cameras}
         for flag in ("modelLoaded", "modelClosed"):

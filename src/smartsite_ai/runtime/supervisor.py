@@ -10,7 +10,7 @@ from typing import Protocol
 
 from smartsite_ai.inference.protocol import DetectorProtocol
 from smartsite_ai.integrations.outbox import OutboxCounts
-from smartsite_ai.processing_worker import ProcessingWorkerResult
+from smartsite_ai.processing_worker import ProcessingWorkerResult, ProcessingWorkerSourceError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -49,6 +49,7 @@ class CameraOutcome:
     events_enqueued: int = 0
     outbox: OutboxCounts | None = None
     error_class: str | None = None
+    reason_code: str | None = None
 
 
 @dataclass(slots=True)
@@ -75,12 +76,15 @@ def not_started(stream_id: str, camera_external_id: str) -> CameraOutcome:
     )
 
 
-def failed(stream_id: str, camera_external_id: str, error_class: str) -> CameraOutcome:
+def failed(
+    stream_id: str, camera_external_id: str, error_class: str, reason_code: str | None = None
+) -> CameraOutcome:
     return CameraOutcome(
         stream_id=stream_id,
         camera_external_id=camera_external_id,
         status="failed",
         error_class=error_class,
+        reason_code=reason_code,
     )
 
 
@@ -261,6 +265,8 @@ def report_payload(report: RuntimeReport) -> dict[str, object]:
             }
         if camera.error_class is not None:
             payload["errorClass"] = camera.error_class
+        if camera.reason_code is not None:
+            payload["reasonCode"] = camera.reason_code
         cameras.append(payload)
     return {
         "modelLoaded": report.model_loaded,
@@ -305,7 +311,12 @@ def _outcome_from_result(session: CameraSession, result: object) -> CameraOutcom
                 "error_class": type(result).__name__,
             },
         )
-        return failed(session.stream_id, session.camera_external_id, type(result).__name__)
+        return failed(
+            session.stream_id,
+            session.camera_external_id,
+            type(result).__name__,
+            result.reason_code if isinstance(result, ProcessingWorkerSourceError) else None,
+        )
     raise RuntimeError("camera session returned an unexpected result")
 
 

@@ -607,9 +607,11 @@ class PresentOnlyArtifactSpec:
     artifact: ModelArtifactSpec
     prompt_embedding_path: Path
     prompt_embedding_sha256: str
+    fall_gear_detail: bool = False
 
 
 class _PresentOnlySpecDocument(_StrictFrozenModel):
+    fall_gear_detail: bool = Field(False, alias="fallGearDetail", strict=True)
     artifact_id: str = Field(
         alias="artifactId", min_length=1, max_length=128, pattern=_NO_NUL_PATTERN
     )
@@ -718,6 +720,7 @@ def load_present_only_artifact_spec(
         artifact=artifact_spec,
         prompt_embedding_path=Path(document.prompt_embedding_path),
         prompt_embedding_sha256=document.prompt_embedding_sha256,
+        fall_gear_detail=document.fall_gear_detail,
     )
 
 

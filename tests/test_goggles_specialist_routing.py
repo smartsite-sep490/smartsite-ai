@@ -716,6 +716,7 @@ def test_camera_runtime_runner_lifecycle_five_vs_six_models_and_failure_cleanup(
         run_camera_runtime,
         "load_present_only_artifact_spec",
         lambda *_a, **_kw: SimpleNamespace(
+            fall_gear_detail=False,
             artifact=SimpleNamespace(class_map=prompts_3),
             prompt_embedding_path=pe_path,
             prompt_embedding_sha256=pe_sha,

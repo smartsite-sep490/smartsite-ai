@@ -841,6 +841,7 @@ def test_browser_worker_and_run_camera_runtime_preserve_and_cleanup_composed_sup
         "load_present_only_artifact_spec",
         lambda *_a, **_kw: SimpleNamespace(
             artifact=SimpleNamespace(class_map=_PROMPTS_3),
+            fall_gear_detail=True,
             prompt_embedding_path=tmp_path / "pe.npy",
             prompt_embedding_sha256="c" * 64,
         ),
@@ -1154,3 +1155,14 @@ def test_prompt_embedding_verification_hardening_parity_in_loading_and_runner(
     assert shape == (1, 3, 512)
     assert len(values) == 3 * 512
     assert compare_calls == [(pe_sha, pe_sha), (pe_sha, pe_sha)]
+
+
+def test_fall_gear_detail_requires_explicit_boolean(tmp_path: Path) -> None:
+    path, *_ = _write_valid_yoloe_spec(tmp_path)
+    assert load_present_only_artifact_spec(path).fall_gear_detail is False
+    path, *_ = _write_valid_yoloe_spec(tmp_path, fallGearDetail=True)
+    assert load_present_only_artifact_spec(path).fall_gear_detail is True
+    for invalid in ("true", 1, None):
+        path, *_ = _write_valid_yoloe_spec(tmp_path, fallGearDetail=invalid)
+        with pytest.raises(ArtifactValidationError):
+            load_present_only_artifact_spec(path)

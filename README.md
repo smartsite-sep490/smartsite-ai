@@ -1606,3 +1606,27 @@ flow. An empty list grants no additional access.
 
 ### Mask localization
 When YuNet localization is enabled, Mask and NO-Mask proposals also request same-frame landmarks. A matched proposal must contain the mouth midpoint below the eyes and fit the lower face. Invalid boxes abstain in both preview and PPE observation. Missing landmarks retain the coarse size guard. Boxes are never synthesized. This does not verify respirator fit or identity.
+
+## MF05 offline harness and hook detail evaluation
+
+For a reviewed YOLOE deployment set `fallGearDetail` to JSON boolean `true`
+in the pinned present-only model spec. Omit the field to restore the default
+(disabled) and before reverting to an older runtime. Verify the embedding hash
+and evaluate the extra inference cost before activation. When
+either object class is absent from the full frame, one 62.5% corner crop reuses the same
+detector. Four eligible analyzed frames cover all corners per stream and
+session (64 most recent). Only the current frame contributes boxes.
+Brief appearances can be missed between turns. Only absent classes can
+contribute extra positive boxes. Same-class crops overlapping at least half
+the smaller area keep the higher score. This can merge adjacent objects.
+Experimental hook proposals require confidence 0.50, or 0.90 for boxes
+covering at least one eighth of the source view (full frame or crop).
+A rejected full-frame proposal does not prevent detail recovery. A crop-only
+hook within one pixel of a synthetic boundary requires a harness proposal in the same
+frame or crop. This is a context heuristic, not person association. It may
+miss clipped hooks or admit unrelated objects when a harness is nearby.
+For nested hooks, discard the larger box when it covers at least 95% of the
+smaller one and has at least twice its area. This may hide overlapping hooks.
+A visible hook gives no evidence that it is attached. No missing classes,
+permissions or violation decisions are added. Qualify latency and false
+positives before connecting this option to a shared camera runtime.

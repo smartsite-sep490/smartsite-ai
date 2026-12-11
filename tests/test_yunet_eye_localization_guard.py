@@ -1332,3 +1332,30 @@ def test_real_staged_yunet_head_roi_320_cpu_and_real_wrong_mouth_fixtures(
         )
     finally:
         extractor.close()
+
+
+@pytest.mark.parametrize("name", ["Mask", "NO-Mask"])
+@pytest.mark.parametrize(
+    "bounds,valid",
+    [
+        ((0.43, 0.14, 0.57, 0.28), False),
+        ((0.46, 0.16, 0.54, 0.20), False),
+        ((0.44, 0.21, 0.56, 0.28), True),
+        ((0.44, 0.32, 0.56, 0.39), False),
+    ],
+)
+def test_mask_must_cover_mouth_without_eyes(name, bounds, valid):
+    from smartsite_ai.runtime.analysis_preview import _filter_preview_ppe_objects
+
+    person = detection("Person", (0.35, 0.1, 0.65, 0.90), 0.9)
+    mask = _det(name, bounds)
+    sample = batch(person, mask)
+    face = {owner_box_key(person.bounding_box): _landmarks_for_full_body()}
+    pipe = PpePipeline.for_supplemental_profile("nov26-12", emit_negatives=True, allow_mask=True)
+    obs = pipe.process(IoUPersonTracker().update(sample), region(), face_landmarks_by_owner=face)
+    assert any(o.ppe_item == "MASK" for o in obs) == valid
+    preview = _filter_preview_ppe_objects(
+        [(mask, name, {})], owner_person_boxes=[person.bounding_box], face_landmarks_by_owner=face
+    )
+    assert bool(preview) == valid
+    assert collect_goggles_owner_boxes(sample) == (person.bounding_box,)

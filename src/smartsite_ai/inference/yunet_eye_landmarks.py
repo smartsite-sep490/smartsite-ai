@@ -35,7 +35,7 @@ _LOGGER = logging.getLogger(__name__)
 MAX_EYE_LANDMARK_OWNERS_PER_FRAME = 8
 MAX_HEAD_ROI_DIMENSION = 320
 DEFAULT_MAX_FRAME_CPU_BUDGET_MS = 25.0
-_GOGGLES_CLASS_NAMES = frozenset({"goggles", "no-goggles"})
+_FACE_PPE_CLASS_NAMES = frozenset({"goggles", "no-goggles", "mask", "no-mask"})
 _MIN_ROI_PIXELS = 16
 
 
@@ -69,7 +69,7 @@ def _collect_goggles_owners_and_valid_persons(
     if not valid_persons:
         return (), ()
     goggles_dets = [
-        det for det in batch.detections if det.class_name.casefold() in _GOGGLES_CLASS_NAMES
+        det for det in batch.detections if det.class_name.casefold() in _FACE_PPE_CLASS_NAMES
     ]
     if not goggles_dets:
         return (), valid_persons
@@ -170,7 +170,7 @@ def collect_goggles_owner_boxes(
     confirmed_track_boxes: Sequence[NormalizedBoundingBox] = (),
     confirmed_track_iou_threshold: float = 0.3,
 ) -> tuple[NormalizedBoundingBox, ...]:
-    """Return unique valid Person boxes owning at least one Goggles/NO-Goggles detection."""
+    """Return unique valid Person boxes owning at least one goggles or mask detection."""
 
     owners, _valid_persons = _collect_goggles_owners_and_valid_persons(
         batch,

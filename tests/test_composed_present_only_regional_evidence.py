@@ -1098,3 +1098,52 @@ async def test_nontracked_legacy_v11_pipeline_with_yoloe_never_emits_regional_su
     assert [(o.ppe_item, o.status) for o in event.observations if o.type == "PPE"] == [
         ("HARD_HAT", "PRESENT")
     ]
+
+
+@pytest.mark.anyio
+async def test_fall_gear_detail_preserves_full_frame_and_remaps_only_missing_class() -> None:
+    frame = _frame(1, datetime(2026, 12, 6, 5, 0, 1, tzinfo=UTC))
+    frame = frame.model_copy(update={"width": 8, "height": 8, "payload": bytes(range(192))})
+
+    class Detail:
+        async def detect(self, source):
+            if source.width == 8:
+                return await FakeDetector((HARNESS_DET,)).detect(source)
+            assert source.width == source.height == 5
+            assert len(source.payload) == 75
+            assert source.payload[0] in (0, 9, 72, 81)
+            rows = (HOOK_DET, HOOK_DET, OUTSIDE_HARNESS_DET) if source.payload[0] == 81 else ()
+            return await FakeDetector(rows).detect(source)
+
+    detector = PresentOnlyObjectSupplementDetector(
+        Detail(),
+        prompt_class_map=_PROMPTS_3,
+        prompt_embedding_sha256="f" * 64,
+        fall_gear_detail=True,
+    )
+    result = await detector.detect(frame)
+    assert [r.class_id for r in result.detections] == [13, 14]
+    assert result.detections[0].bounding_box == HARNESS_DET.bounding_box
+    assert result.detections[1].bounding_box.x1 == pytest.approx((3 + 5 * 0.26) / 8)
+    assert result.detections[1].bounding_box.y2 == pytest.approx((3 + 5 * 0.48) / 8)
+
+
+@pytest.mark.anyio
+async def test_fall_gear_detail_rejects_changed_artifact() -> None:
+    frame = _frame(1, datetime(2026, 12, 6, 5, 0, 1, tzinfo=UTC))
+    frame = frame.model_copy(update={"width": 8, "height": 8, "payload": bytes(192)})
+
+    class Changed:
+        async def detect(self, source):
+            return await FakeDetector((), sha=("a" if source.width == 8 else "b") * 64).detect(
+                source
+            )
+
+    detector = PresentOnlyObjectSupplementDetector(
+        Changed(),
+        prompt_class_map=_PROMPTS_3,
+        prompt_embedding_sha256="f" * 64,
+        fall_gear_detail=True,
+    )
+    with pytest.raises(ValueError, match="Detail model changed"):
+        await detector.detect(frame)

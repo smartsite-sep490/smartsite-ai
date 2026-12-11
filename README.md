@@ -1606,3 +1606,15 @@ flow. An empty list grants no additional access.
 
 ### Mask localization
 When YuNet localization is enabled, Mask and NO-Mask proposals also request same-frame landmarks. A matched proposal must contain the mouth midpoint below the eyes and fit the lower face. Invalid boxes abstain in both preview and PPE observation. Missing landmarks retain the coarse size guard. Boxes are never synthesized. This does not verify respirator fit or identity.
+
+## MF05 offline harness and hook detail evaluation
+
+For offline YOLOE evaluation only, pass `fall_gear_detail=True` to
+`PresentOnlyObjectSupplementDetector`. The default remains disabled. When
+either object class is absent from the full frame, four overlapping 62.5%
+corner crops reuse the same detector sequentially. Only absent classes can
+contribute extra positive boxes. Same-class crops overlapping at least half
+the smaller area keep the higher score. This can merge adjacent objects.
+A visible hook gives no evidence that it is attached. No missing classes,
+permissions or violation decisions are added. Qualify latency and false
+positives before connecting this option to a shared camera runtime.

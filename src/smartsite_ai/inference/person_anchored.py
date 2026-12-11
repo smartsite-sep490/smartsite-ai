@@ -4,7 +4,7 @@ import hashlib
 import json
 from typing import ClassVar
 
-from smartsite_ai.inference.models import DetectionBatch, NormalizedDetection
+from smartsite_ai.inference.models import DetectionBatch, NormalizedBoundingBox, NormalizedDetection
 from smartsite_ai.inference.ppe_profiles import (
     GLOVES_BOOTS_FOUR_CLASS_MAP,
     LEGACY_PPE_5_PROFILE,
@@ -344,6 +344,7 @@ class PresentOnlyObjectSupplementDetector:
         prompt_class_map: tuple[tuple[int, str], ...],
         prompt_embedding_sha256: str,
         include_mask: bool = True,
+        fall_gear_detail: bool = False,
     ) -> None:
         if type(include_mask) is not bool:
             raise ValueError("include_mask must be an explicit boolean")
@@ -359,6 +360,55 @@ class PresentOnlyObjectSupplementDetector:
         self._prompt_class_map = dict(prompt_class_map)
         self._prompt_embedding_sha256 = prompt_embedding_sha256
         self._include_mask = include_mask
+        if type(fall_gear_detail) is not bool:
+            raise ValueError("fall_gear_detail must be an explicit boolean")
+        self._fall_gear_detail = fall_gear_detail
+
+    async def _detail(self, frame: FrameEnvelope, raw: DetectionBatch) -> list[NormalizedDetection]:
+        missing = {1, 2}.difference(d.class_id for d in raw.detections)
+        w, h = frame.width, frame.height
+        if not missing or min(w, h) < 4:
+            return []
+        tw, th = round(w * 0.625), round(h * 0.625)
+        candidates = []
+        for x in (0, w - tw):
+            for y in (0, h - th):
+                payload = b"".join(
+                    frame.payload[start : start + 3 * tw]
+                    for start in range(3 * (y * w + x), 3 * ((y + th) * w + x), 3 * w)
+                )
+                tile = frame.model_copy(update={"width": tw, "height": th, "payload": payload})
+                batch = await self._detector.detect(tile)
+                PersonAnchoredPpeDetector._require_frame(batch, tile)
+                if (batch.model_artifact_id, batch.model_version, batch.model_sha256) != (
+                    raw.model_artifact_id,
+                    raw.model_version,
+                    raw.model_sha256,
+                ):
+                    raise ValueError("Detail model changed within a frame")
+                for d in batch.detections:
+                    if d.class_id not in missing:
+                        continue
+                    if self._prompt_class_map[d.class_id] != d.class_name:
+                        raise ValueError("Invalid detail prompt")
+                    b = d.bounding_box
+                    box = NormalizedBoundingBox(
+                        x1=(x + tw * b.x1) / w,
+                        x2=(x + tw * b.x2) / w,
+                        y1=(y + th * b.y1) / h,
+                        y2=(y + th * b.y2) / h,
+                    )
+                    candidates.append(d.model_copy(update={"bounding_box": box}))
+        kept: list[NormalizedDetection] = []
+        for d in sorted(candidates, key=lambda row: -row.confidence):
+            if not any(
+                k.class_id == d.class_id and _overlapping_detail(d.bounding_box, k.bounding_box)
+                for k in kept
+            ):
+                kept.append(d)
+            if len(kept) + len(raw.detections) >= 1024:
+                break
+        return kept
 
     @property
     def includes_mask(self) -> bool:
@@ -368,7 +418,12 @@ class PresentOnlyObjectSupplementDetector:
         raw = await self._detector.detect(frame)
         PersonAnchoredPpeDetector._require_frame(raw, frame)
         mapped_detections: list[NormalizedDetection] = []
-        for detection in raw.detections:
+        detail = (
+            await self._detail(frame, raw)
+            if self._fall_gear_detail and len(raw.detections) < 1024
+            else []
+        )
+        for detection in (*raw.detections, *detail):
             expected_prompt = self._prompt_class_map.get(detection.class_id)
             canonical = self._CANONICAL_BY_INDEX.get(detection.class_id)
             if (
@@ -398,6 +453,8 @@ class PresentOnlyObjectSupplementDetector:
             "promptEmbeddingSha256": self._prompt_embedding_sha256,
             "source": [raw.model_artifact_id, raw.model_version, raw.model_sha256],
         }
+        if self._fall_gear_detail:
+            provenance["fallGearDetail"] = "four-corners-625-v1"
         if not self._include_mask:
             provenance["includeMask"] = False
         digest = hashlib.sha256(
@@ -536,3 +593,9 @@ __all__ = [
     "SupplementalPpeDetector",
     "Unified15MaskOnlySupplementDetector",
 ]
+
+
+def _overlapping_detail(a: NormalizedBoundingBox, b: NormalizedBoundingBox) -> bool:
+    # A tile can truncate one copy of the same object.
+    overlap = max(0, min(a.x2, b.x2) - max(a.x1, b.x1)) * max(0, min(a.y2, b.y2) - max(a.y1, b.y1))
+    return overlap >= 0.5 * min((a.x2 - a.x1) * (a.y2 - a.y1), (b.x2 - b.x1) * (b.y2 - b.y1))

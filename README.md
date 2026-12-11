@@ -1,5 +1,17 @@
 # SmartSite AI
 
+## Terminal camera diagnostics
+
+Terminal source failures retain measured processed/enqueued work counts and an
+optional fixed `sourceErrorReason` in the private runtime outcome. The reason
+distinguishes EOF, read, connection, timeout and identity/sequence errors without
+retaining raw exception text or camera URLs. Unrecognized reasons are omitted.
+Counts measure completed processing, not all decoded frames or persisted alerts.
+
+This adds diagnostics only: capture retries, trusted generation renewal, model
+loading and camera recovery are unchanged. It does not establish the cause of an
+earlier failure whose detailed reason was not recorded.
+
 ## Goggles landmark bounds
 
 When optional same-frame eye landmarks are enabled, Goggles and NO-Goggles boxes

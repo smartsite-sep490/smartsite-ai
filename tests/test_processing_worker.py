@@ -77,6 +77,7 @@ class FakeStream:
         self.started = False
         self.stopped = False
         self.terminal_state = terminal_state
+        self.last_error: str | None = None
 
     async def start(self) -> None:
         self.started = True
@@ -91,7 +92,9 @@ class FakeStream:
         self.stopped = True
 
     def snapshot(self) -> SimpleNamespace:
-        return SimpleNamespace(state=self.terminal_state)
+        return SimpleNamespace(
+            state=self.terminal_state, metrics=SimpleNamespace(last_error=self.last_error)
+        )
 
 
 class FakeDetector:
@@ -397,6 +400,40 @@ async def test_worker_stops_source_when_processing_fails(tmp_path: Path) -> None
             await worker.run()
 
     assert stream.stopped is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("last_error", ["connection_closed_eof", "read_error", "rtsp://u:p@host"])
+async def test_terminal_source_report_retains_work_counts_but_not_arbitrary_error_text(
+    tmp_path: Path, last_error: str
+) -> None:
+    store = RegionConfigurationStore()
+    await store.apply(_configuration())
+    stream = FakeStream([_frame(0), _frame(1)], terminal_state=StreamState.ERROR)
+    stream.last_error = last_error
+    outbox = SqliteEventOutbox((tmp_path / "outbox.sqlite3").resolve())
+    async with BackendClient(
+        "http://backend:3000",
+        "token",
+        transport=httpx.MockTransport(lambda _: httpx.Response(500)),
+        max_retries=0,
+    ) as backend:
+        worker = HeadlessCameraProcessingWorker(
+            stream=stream,
+            detector=FakeDetector(),
+            pipeline=RecordingPipeline(),
+            ppe_region_id=REGION_ID,
+            configurations=store,
+            outbox=outbox,
+            dispatcher=OutboxDispatcher(outbox, backend),
+        )
+        with pytest.raises(ProcessingWorkerSourceError) as raised:
+            await worker.run()
+    assert raised.value.frames_processed == 2
+    assert raised.value.events_enqueued == 2
+    assert raised.value.source_error_reason == (last_error if "rtsp" not in last_error else None)
+    assert "rtsp" not in str(raised.value)
+    assert stream.stopped
 
 
 @pytest.mark.anyio

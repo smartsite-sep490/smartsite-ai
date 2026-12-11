@@ -1918,8 +1918,32 @@ async def test_paced_detect_ahead_overlaps_slow_deliveries_while_keeping_250ms_f
 @pytest.mark.anyio
 async def test_paced_detect_ahead_wakes_immediately_when_delivery_speeds_up_without_wasted_sleep(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ):
-    fix = await _make_fixture(tmp_path)
+    # Model service durations; host scheduling pauses are not a delivery slowdown.
+    modeled_seconds = 0.0
+    wall_origin = datetime.now(UTC)
+
+    def clock() -> datetime:
+        return wall_origin + timedelta(seconds=modeled_seconds)
+
+    async def modeled_sleep(seconds: float) -> None:
+        nonlocal modeled_seconds
+        deadline = modeled_seconds + seconds
+        await asyncio.sleep(seconds)
+        modeled_seconds = max(modeled_seconds, deadline)
+
+    monkeypatch.setattr(
+        processing_worker_module,
+        "asyncio",
+        SimpleNamespace(
+            **(
+                vars(asyncio)
+                | {"get_running_loop": lambda: SimpleNamespace(time=lambda: modeled_seconds)}
+            )
+        ),
+    )
+    fix = await _make_fixture(tmp_path, clock=clock)
     parts_by_frame: dict[str, list[dict]] = {}
     delivered_sequences: list[str] = []
     preview_sequences: list[int] = []
@@ -1931,6 +1955,7 @@ async def test_paced_detect_ahead_wakes_immediately_when_delivery_speeds_up_with
     deliver_started = {3: asyncio.Event(), 5: asyncio.Event()}
     detect_entered = {k: asyncio.Event() for k in (2, 4, 6)}
     overlap_verified = {3: asyncio.Event(), 5: asyncio.Event()}
+    pending_pacing: tuple[float, asyncio.Event | None] = (0.0, None)
 
     class FastDetector:
         async def detect(self, source: FrameEnvelope):
@@ -1945,7 +1970,7 @@ async def test_paced_detect_ahead_wakes_immediately_when_delivery_speeds_up_with
                 detect_entered[seq].set()
             if seq in (4, 6):
                 await asyncio.wait_for(overlap_verified[seq - 1].wait(), timeout=2.0)
-            await asyncio.sleep(0.025)
+            await modeled_sleep(0.025)
             return fix.template.model_copy(
                 update={
                     "camera_external_id": source.camera_external_id,
@@ -1967,14 +1992,14 @@ async def test_paced_detect_ahead_wakes_immediately_when_delivery_speeds_up_with
             try:
                 if seq_int == 1:
                     await asyncio.wait_for(detect_entered[2].wait(), timeout=2.0)
-                    await asyncio.sleep(0.45)
+                    await modeled_sleep(0.45)
                 elif seq_int == 3:
                     deliver_started[3].set()
                     await asyncio.wait_for(detect_entered[4].wait(), timeout=2.0)
                     overlap_verified[3].set()
-                    await asyncio.sleep(0.05)
+                    await modeled_sleep(0.05)
                 elif seq_int == 4:
-                    await asyncio.sleep(0.01)
+                    await modeled_sleep(0.01)
                 elif seq_int == 5:
                     deliver_started[5].set()
                     await asyncio.wait_for(detect_entered[6].wait(), timeout=2.0)
@@ -1988,10 +2013,14 @@ async def test_paced_detect_ahead_wakes_immediately_when_delivery_speeds_up_with
     next_seq = 0
 
     async def get_frame() -> FrameEnvelope:
-        nonlocal next_seq
+        nonlocal next_seq, modeled_seconds
         next_seq += 1
         if next_seq > 6:
             raise QueueClosedError("done")
+        delay, wake = pending_pacing
+        # Count elapsed pacing before capture, excluding delays woken early.
+        if wake is not None and not wake.is_set():
+            modeled_seconds += delay
         return fix.make_frame(next_seq)
 
     stream = SimpleNamespace(
@@ -2053,7 +2082,9 @@ async def test_paced_detect_ahead_wakes_immediately_when_delivery_speeds_up_with
             start_delay_seconds: float = 0.0,
             wake_event: asyncio.Event | None = None,
         ):
+            nonlocal pending_pacing
             observed_start_delays.append(start_delay_seconds)
+            pending_pacing = (start_delay_seconds, wake_event)
             return await orig_detect_ahead_one(
                 start_delay_seconds=start_delay_seconds,
                 wake_event=wake_event,

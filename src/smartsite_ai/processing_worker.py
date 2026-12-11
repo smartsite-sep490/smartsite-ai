@@ -164,15 +164,48 @@ PROCESSING_FAILURE_REASONS = {
     "TRACKED_POLICY_REQUIRED": "PPE policy v2 requires tracked v1.7 capture",
     "TRACKED_CONTEXT_MISMATCH": "Tracked capture context is unavailable or changed",
 }
+PROCESSING_SOURCE_ERROR_REASONS = frozenset(
+    {
+        "authentication_failed",
+        "timeout",
+        "session_sequence_error",
+        "frame_integrity_error",
+        "read_error",
+        "connection_error",
+        "ingestion_error",
+        "connection_closed_eof",
+        "shutdown_timeout",
+    }
+)
 
 
 class ProcessingWorkerSourceError(RuntimeError):
     """A fixed terminal reason separates capture failure from tracked-policy failure."""
 
-    def __init__(self, reason_code: str) -> None:
+    def __init__(
+        self,
+        reason_code: str,
+        *,
+        source_error_reason: str | None = None,
+        frames_processed: int = 0,
+        events_enqueued: int = 0,
+    ) -> None:
         if reason_code not in PROCESSING_FAILURE_REASONS:
             raise ValueError("Invalid processing failure reason")
+        if any(
+            type(count) is not int or count < 0 for count in (frames_processed, events_enqueued)
+        ):
+            raise ValueError("Invalid processing work counts")
         self.reason_code = reason_code
+        self.source_error_reason = (
+            source_error_reason
+            if reason_code == "SOURCE_STREAM_ERROR"
+            and isinstance(source_error_reason, str)
+            and source_error_reason in PROCESSING_SOURCE_ERROR_REASONS
+            else None
+        )
+        self.frames_processed = frames_processed
+        self.events_enqueued = events_enqueued
         super().__init__(PROCESSING_FAILURE_REASONS[reason_code])
 
 
@@ -719,7 +752,12 @@ class HeadlessCameraProcessingWorker:
 
         source_status = self._stream.snapshot()
         if source_status.state is StreamState.ERROR:
-            raise ProcessingWorkerSourceError("SOURCE_STREAM_ERROR")
+            raise ProcessingWorkerSourceError(
+                "SOURCE_STREAM_ERROR",
+                source_error_reason=source_status.metrics.last_error,
+                frames_processed=frames_processed,
+                events_enqueued=events_enqueued,
+            )
         if frames_processed == 0:
             raise ProcessingWorkerSourceError("SOURCE_NO_PROCESSABLE_FRAME")
         return ProcessingWorkerResult(

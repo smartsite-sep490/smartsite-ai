@@ -1032,6 +1032,7 @@ def test_run_camera_runtime_loads_mask_suppresses_yoloe_mask_and_cleans_up(
         run_camera_runtime,
         "load_present_only_artifact_spec",
         lambda *_a, **_kw: SimpleNamespace(
+            fall_gear_detail=False,
             artifact=SimpleNamespace(class_map=_PROMPTS_3),
             prompt_embedding_path=pe_path,
             prompt_embedding_sha256=pe_sha,

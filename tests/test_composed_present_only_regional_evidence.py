@@ -1105,13 +1105,15 @@ async def test_fall_gear_detail_preserves_full_frame_and_remaps_only_missing_cla
     frame = _frame(1, datetime(2026, 12, 6, 5, 0, 1, tzinfo=UTC))
     frame = frame.model_copy(update={"width": 8, "height": 8, "payload": bytes(range(192))})
 
+    corners = []
+
     class Detail:
         async def detect(self, source):
             if source.width == 8:
                 return await FakeDetector((HARNESS_DET,)).detect(source)
             assert source.width == source.height == 5
             assert len(source.payload) == 75
-            assert source.payload[0] in (0, 9, 72, 81)
+            corners.append(source.payload[0])
             rows = (HOOK_DET, HOOK_DET, OUTSIDE_HARNESS_DET) if source.payload[0] == 81 else ()
             return await FakeDetector(rows).detect(source)
 
@@ -1121,7 +1123,12 @@ async def test_fall_gear_detail_preserves_full_frame_and_remaps_only_missing_cla
         prompt_embedding_sha256="f" * 64,
         fall_gear_detail=True,
     )
-    result = await detector.detect(frame)
+    for i in range(4):
+        result = await detector.detect(frame.model_copy(update={"sequence_number": i * 8}))
+        assert len(corners) == i + 1
+        if i < 3:
+            assert [r.class_id for r in result.detections] == [13]
+    assert corners == [0, 72, 9, 81]
     assert [r.class_id for r in result.detections] == [13, 14]
     assert result.detections[0].bounding_box == HARNESS_DET.bounding_box
     assert result.detections[1].bounding_box.x1 == pytest.approx((3 + 5 * 0.26) / 8)
@@ -1147,3 +1154,24 @@ async def test_fall_gear_detail_rejects_changed_artifact() -> None:
     )
     with pytest.raises(ValueError, match="Detail model changed"):
         await detector.detect(frame)
+
+
+@pytest.mark.anyio
+async def test_detail_limits_nested_hook_to_localized_box_and_preserves_other_items() -> None:
+    frame = _frame(1, datetime(2026, 12, 6, 5, 0, 1, tzinfo=UTC))
+    outer = NormalizedDetection(
+        class_id=2, class_name="carabiner", confidence=0.90, bounding_box=IN_REGION
+    )
+    rows = (HARNESS_DET, outer, HOOK_DET, OUTSIDE_HOOK_DET)
+    for detail in (False, True):
+        detector = PresentOnlyObjectSupplementDetector(
+            FakeDetector(rows),
+            prompt_class_map=_PROMPTS_3,
+            prompt_embedding_sha256="f" * 64,
+            fall_gear_detail=detail,
+        )
+        result = await detector.detect(frame)
+        expected = (HARNESS_DET, HOOK_DET, OUTSIDE_HOOK_DET) if detail else rows
+        assert sorted((d.bounding_box for d in result.detections), key=lambda b: b.x1) == sorted(
+            (d.bounding_box for d in expected), key=lambda b: b.x1
+        )

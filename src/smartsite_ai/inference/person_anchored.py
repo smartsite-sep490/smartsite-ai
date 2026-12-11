@@ -2,7 +2,9 @@
 
 import hashlib
 import json
+from collections import OrderedDict
 from typing import ClassVar
+from uuid import UUID
 
 from smartsite_ai.inference.models import DetectionBatch, NormalizedBoundingBox, NormalizedDetection
 from smartsite_ai.inference.ppe_profiles import (
@@ -363,6 +365,7 @@ class PresentOnlyObjectSupplementDetector:
         if type(fall_gear_detail) is not bool:
             raise ValueError("fall_gear_detail must be an explicit boolean")
         self._fall_gear_detail = fall_gear_detail
+        self._corners: OrderedDict[tuple[str, UUID], tuple[int, int]] = OrderedDict()
 
     async def _detail(self, frame: FrameEnvelope, raw: DetectionBatch) -> list[NormalizedDetection]:
         missing = {1, 2}.difference(d.class_id for d in raw.detections)
@@ -371,34 +374,42 @@ class PresentOnlyObjectSupplementDetector:
             return []
         tw, th = round(w * 0.625), round(h * 0.625)
         candidates = []
-        for x in (0, w - tw):
-            for y in (0, h - th):
-                payload = b"".join(
-                    frame.payload[start : start + 3 * tw]
-                    for start in range(3 * (y * w + x), 3 * ((y + th) * w + x), 3 * w)
-                )
-                tile = frame.model_copy(update={"width": tw, "height": th, "payload": payload})
-                batch = await self._detector.detect(tile)
-                PersonAnchoredPpeDetector._require_frame(batch, tile)
-                if (batch.model_artifact_id, batch.model_version, batch.model_sha256) != (
-                    raw.model_artifact_id,
-                    raw.model_version,
-                    raw.model_sha256,
-                ):
-                    raise ValueError("Detail model changed within a frame")
-                for d in batch.detections:
-                    if d.class_id not in missing:
-                        continue
-                    if self._prompt_class_map[d.class_id] != d.class_name:
-                        raise ValueError("Invalid detail prompt")
-                    b = d.bounding_box
-                    box = NormalizedBoundingBox(
-                        x1=(x + tw * b.x1) / w,
-                        x2=(x + tw * b.x2) / w,
-                        y1=(y + th * b.y1) / h,
-                        y2=(y + th * b.y2) / h,
-                    )
-                    candidates.append(d.model_copy(update={"bounding_box": box}))
+        # Rotate on analyzed frames: source sequence numbers can advance by multiples of four.
+        key = (frame.stream_id, frame.session_id)
+        previous, corner = self._corners.pop(key, (-1, -1))
+        if previous != frame.sequence_number:
+            corner = (corner + 1) % 4
+        self._corners[key] = (frame.sequence_number, corner)
+        if len(self._corners) > 64:
+            self._corners.popitem(last=False)
+        x = w - tw if corner >= 2 else 0
+        y = h - th if corner % 2 else 0
+        payload = b"".join(
+            frame.payload[start : start + 3 * tw]
+            for start in range(3 * (y * w + x), 3 * ((y + th) * w + x), 3 * w)
+        )
+        tile = frame.model_copy(update={"width": tw, "height": th, "payload": payload})
+        batch = await self._detector.detect(tile)
+        PersonAnchoredPpeDetector._require_frame(batch, tile)
+        if (batch.model_artifact_id, batch.model_version, batch.model_sha256) != (
+            raw.model_artifact_id,
+            raw.model_version,
+            raw.model_sha256,
+        ):
+            raise ValueError("Detail model changed within a frame")
+        for d in batch.detections:
+            if d.class_id not in missing:
+                continue
+            if self._prompt_class_map[d.class_id] != d.class_name:
+                raise ValueError("Invalid detail prompt")
+            b = d.bounding_box
+            box = NormalizedBoundingBox(
+                x1=(x + tw * b.x1) / w,
+                x2=(x + tw * b.x2) / w,
+                y1=(y + th * b.y1) / h,
+                y2=(y + th * b.y2) / h,
+            )
+            candidates.append(d.model_copy(update={"bounding_box": box}))
         kept: list[NormalizedDetection] = []
         for d in sorted(candidates, key=lambda row: -row.confidence):
             if not any(
@@ -454,7 +465,15 @@ class PresentOnlyObjectSupplementDetector:
             "source": [raw.model_artifact_id, raw.model_version, raw.model_sha256],
         }
         if self._fall_gear_detail:
-            provenance["fallGearDetail"] = "four-corners-625-v1"
+            provenance["fallGearDetail"] = "rotating-corner-625-v2"
+            # A hook plus its tether may enclose a second, tighter box on the hook.
+            hooks = [row.bounding_box for row in mapped_detections if row.class_id == 14]
+            mapped_detections = [
+                row
+                for row in mapped_detections
+                if row.class_id != 14
+                or not any(_encloses_hook(row.bounding_box, inner) for inner in hooks)
+            ]
         if not self._include_mask:
             provenance["includeMask"] = False
         digest = hashlib.sha256(
@@ -599,3 +618,13 @@ def _overlapping_detail(a: NormalizedBoundingBox, b: NormalizedBoundingBox) -> b
     # A tile can truncate one copy of the same object.
     overlap = max(0, min(a.x2, b.x2) - max(a.x1, b.x1)) * max(0, min(a.y2, b.y2) - max(a.y1, b.y1))
     return overlap >= 0.5 * min((a.x2 - a.x1) * (a.y2 - a.y1), (b.x2 - b.x1) * (b.y2 - b.y1))
+
+
+def _encloses_hook(outer: NormalizedBoundingBox, inner: NormalizedBoundingBox) -> bool:
+    area = (inner.x2 - inner.x1) * (inner.y2 - inner.y1)
+    if (outer.x2 - outer.x1) * (outer.y2 - outer.y1) < 2 * area:
+        return False
+    overlap = max(0, min(outer.x2, inner.x2) - max(outer.x1, inner.x1)) * max(
+        0, min(outer.y2, inner.y2) - max(outer.y1, inner.y1)
+    )
+    return overlap >= 0.95 * area

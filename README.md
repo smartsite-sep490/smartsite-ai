@@ -1611,10 +1611,14 @@ When YuNet localization is enabled, Mask and NO-Mask proposals also request same
 
 For offline YOLOE evaluation only, pass `fall_gear_detail=True` to
 `PresentOnlyObjectSupplementDetector`. The default remains disabled. When
-either object class is absent from the full frame, four overlapping 62.5%
-corner crops reuse the same detector sequentially. Only absent classes can
+either object class is absent from the full frame, one 62.5% corner crop reuses the same
+detector. Four eligible analyzed frames cover all corners per stream and
+session (64 most recent). Only the current frame contributes boxes.
+Brief appearances can be missed between turns. Only absent classes can
 contribute extra positive boxes. Same-class crops overlapping at least half
 the smaller area keep the higher score. This can merge adjacent objects.
+For nested hooks, discard the larger box when it covers at least 95% of the
+smaller one and has at least twice its area. This may hide overlapping hooks.
 A visible hook gives no evidence that it is attached. No missing classes,
 permissions or violation decisions are added. Qualify latency and false
 positives before connecting this option to a shared camera runtime.

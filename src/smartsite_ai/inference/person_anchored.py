@@ -368,7 +368,7 @@ class PresentOnlyObjectSupplementDetector:
         self._corners: OrderedDict[tuple[str, UUID], tuple[int, int]] = OrderedDict()
 
     async def _detail(self, frame: FrameEnvelope, raw: DetectionBatch) -> list[NormalizedDetection]:
-        missing = {1, 2}.difference(d.class_id for d in raw.detections)
+        missing = {1, 2}.difference(d.class_id for d in raw.detections if _eligible_proposal(d))
         w, h = frame.width, frame.height
         if not missing or min(w, h) < 4:
             return []
@@ -397,12 +397,27 @@ class PresentOnlyObjectSupplementDetector:
             raw.model_sha256,
         ):
             raise ValueError("Detail model changed within a frame")
+        has_harness = 1 not in missing or any(d.class_id == 1 for d in batch.detections)
         for d in batch.detections:
             if d.class_id not in missing:
                 continue
             if self._prompt_class_map[d.class_id] != d.class_name:
                 raise ValueError("Invalid detail prompt")
+            if not _eligible_proposal(d):
+                continue
             b = d.bounding_box
+            # A tile can cut a wheel into a hook shape. Only guard artificial edges.
+            if (
+                d.class_id == 2
+                and not has_harness
+                and (
+                    (x > 0 and b.x1 == 0)
+                    or (y > 0 and b.y1 == 0)
+                    or (x + tw < w and b.x2 == 1)
+                    or (y + th < h and b.y2 == 1)
+                )
+            ):
+                continue
             box = NormalizedBoundingBox(
                 x1=(x + tw * b.x1) / w,
                 x2=(x + tw * b.x2) / w,
@@ -446,6 +461,8 @@ class PresentOnlyObjectSupplementDetector:
                     "Supplemental class mapping must match pinned present-only taxonomy"
                 )
             canonical_id, canonical_name = canonical
+            if self._fall_gear_detail and not _eligible_proposal(detection):
+                continue
             if canonical_id == 11 and not self._include_mask:
                 continue
             mapped_detections.append(
@@ -465,7 +482,7 @@ class PresentOnlyObjectSupplementDetector:
             "source": [raw.model_artifact_id, raw.model_version, raw.model_sha256],
         }
         if self._fall_gear_detail:
-            provenance["fallGearDetail"] = "rotating-corner-625-v2"
+            provenance["fallGearDetail"] = "rotating-corner-625-v3"
             # A hook plus its tether may enclose a second, tighter box on the hook.
             hooks = [row.bounding_box for row in mapped_detections if row.class_id == 14]
             mapped_detections = [
@@ -618,6 +635,15 @@ def _overlapping_detail(a: NormalizedBoundingBox, b: NormalizedBoundingBox) -> b
     # A tile can truncate one copy of the same object.
     overlap = max(0, min(a.x2, b.x2) - max(a.x1, b.x1)) * max(0, min(a.y2, b.y2) - max(a.y1, b.y1))
     return overlap >= 0.5 * min((a.x2 - a.x1) * (a.y2 - a.y1), (b.x2 - b.x1) * (b.y2 - b.y1))
+
+
+def _eligible_proposal(detection: NormalizedDetection) -> bool:
+    if detection.class_id != 2:
+        return True
+    # Large lookalikes (wheels, rope coils) can score highly even on the full image.
+    box = detection.bounding_box
+    area = (box.x2 - box.x1) * (box.y2 - box.y1)
+    return detection.confidence >= (0.90 if area >= 0.125 else 0.50)
 
 
 def _encloses_hook(outer: NormalizedBoundingBox, inner: NormalizedBoundingBox) -> bool:

@@ -1617,6 +1617,12 @@ session (64 most recent). Only the current frame contributes boxes.
 Brief appearances can be missed between turns. Only absent classes can
 contribute extra positive boxes. Same-class crops overlapping at least half
 the smaller area keep the higher score. This can merge adjacent objects.
+Experimental hook proposals require confidence 0.50, or 0.90 for boxes
+covering at least one eighth of the source view (full frame or crop).
+A rejected full-frame proposal does not prevent detail recovery. A crop-only
+hook touching a synthetic boundary requires a harness proposal in the same
+frame or crop. This is a context heuristic, not person association. It may
+miss clipped hooks or admit unrelated objects when a harness is nearby.
 For nested hooks, discard the larger box when it covers at least 95% of the
 smaller one and has at least twice its area. This may hide overlapping hooks.
 A visible hook gives no evidence that it is attached. No missing classes,

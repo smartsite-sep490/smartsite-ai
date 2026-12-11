@@ -1175,3 +1175,56 @@ async def test_detail_limits_nested_hook_to_localized_box_and_preserves_other_it
         assert sorted((d.bounding_box for d in result.detections), key=lambda b: b.x1) == sorted(
             (d.bounding_box for d in expected), key=lambda b: b.x1
         )
+
+
+@pytest.mark.anyio
+async def test_detail_rejects_weak_and_oversized_hook_without_blocking_recovery() -> None:
+    frame = _frame(1, datetime(2026, 12, 6, 5, 0, 1, tzinfo=UTC))
+    frame = frame.model_copy(update={"width": 8, "height": 8, "payload": bytes(192)})
+    large = NormalizedDetection(
+        class_id=2, class_name="carabiner", confidence=0.75, bounding_box=IN_REGION
+    )
+    weak = HOOK_DET.model_copy(update={"confidence": 0.40})
+
+    class Detail:
+        async def detect(self, source):
+            rows = (HARNESS_DET, large, weak) if source.width == 8 else (large, weak, HOOK_DET)
+            return await FakeDetector(rows).detect(source)
+
+    detector = PresentOnlyObjectSupplementDetector(
+        Detail(),
+        prompt_class_map=_PROMPTS_3,
+        prompt_embedding_sha256="f" * 64,
+        fall_gear_detail=True,
+    )
+    result = await detector.detect(frame)
+    assert [(d.class_id, d.confidence) for d in result.detections] == [(13, 0.84), (14, 0.82)]
+    assert result.detections[1].bounding_box.x1 == pytest.approx(0.26 * 5 / 8)
+
+
+@pytest.mark.anyio
+async def test_detail_drops_hook_cut_by_artificial_edge_without_gear_context() -> None:
+    frame = _frame(1, datetime(2026, 12, 6, 5, 0, 1, tzinfo=UTC))
+    frame = frame.model_copy(update={"width": 8, "height": 8, "payload": bytes(192)})
+    clipped = NormalizedDetection(
+        class_id=2,
+        class_name="carabiner",
+        confidence=0.94,
+        bounding_box={"x1": 0.5, "y1": 0.2, "x2": 1.0, "y2": 0.9},
+    )
+    for context in ((), (HARNESS_DET,)):
+
+        class Detail:
+            async def detect(self, source, context=context):
+                return await FakeDetector(context if source.width == 8 else (clipped,)).detect(
+                    source
+                )
+
+        detector = PresentOnlyObjectSupplementDetector(
+            Detail(),
+            prompt_class_map=_PROMPTS_3,
+            prompt_embedding_sha256="f" * 64,
+            fall_gear_detail=True,
+        )
+        result = await detector.detect(frame)
+        assert sorted(d.class_id for d in result.detections) == ([13, 14] if context else [])

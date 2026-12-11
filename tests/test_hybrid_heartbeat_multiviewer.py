@@ -161,9 +161,12 @@ async def test_hybrid_ws_http_fallback_across_gt_2s_heartbeat_windows_and_stale_
         http_cursors.append(after_sequence)
         for seq in sorted(http_queue):
             if seq > after_sequence:
-                packet = http_queue.pop(seq)
-                if delay := http_delivery_delays.pop(seq, 0.0):
+                packet = http_queue[seq]
+                if delay := http_delivery_delays.get(seq, 0.0):
                     await asyncio.sleep(delay)
+                # A cancelled transport read must not consume the fixture's queued response.
+                http_queue.pop(seq)
+                http_delivery_delays.pop(seq, None)
                 return packet
         return None
 

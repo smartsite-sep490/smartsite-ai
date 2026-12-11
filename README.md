@@ -1603,3 +1603,6 @@ explicit port and a single path segment. Run the relay on the AI host, bind its
 listener to loopback, protect the manifest, and keep camera credentials in the
 relay's secret store. Apply the source through the usual probe and activation
 flow. An empty list grants no additional access.
+
+### Mask localization
+When YuNet localization is enabled, Mask and NO-Mask proposals also request same-frame landmarks. A matched proposal must contain the mouth midpoint below the eyes and fit the lower face. Invalid boxes abstain in both preview and PPE observation. Missing landmarks retain the coarse size guard. Boxes are never synthesized. This does not verify respirator fit or identity.

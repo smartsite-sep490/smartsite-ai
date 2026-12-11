@@ -199,7 +199,11 @@ def _filter_preview_ppe_objects(
                     for owner in owners
                 )
             elif is_mask:
-                fits_any_owner = any(fits_mask_region(owner, det.bounding_box) for owner in owners)
+                fits_any_owner = len(owners) == 1 and fits_mask_region(
+                    owners[0],
+                    det.bounding_box,
+                    lookup_face_landmarks(face_landmarks_by_owner, owners[0]),
+                )
             elif is_gloves:
                 fits_any_owner = any(
                     fits_gloves_hand_region(owner, det.bounding_box, center) for owner in owners

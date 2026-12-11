@@ -480,7 +480,11 @@ class PpePipeline:
                 if not goggles_fit:
                     abstained_spatial.add((person.track_id, item))
                     continue
-            if item == "MASK" and not fits_mask_region(person.bounding_box, detection.bounding_box):
+            if item == "MASK" and not fits_mask_region(
+                person.bounding_box,
+                detection.bounding_box,
+                lookup_face_landmarks(face_landmarks_by_owner, person.bounding_box),
+            ):
                 abstained_spatial.add((person.track_id, item))
                 continue
             if item == "GLOVES" and not fits_gloves_hand_region(

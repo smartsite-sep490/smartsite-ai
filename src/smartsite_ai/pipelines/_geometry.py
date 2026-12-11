@@ -255,12 +255,24 @@ def fits_goggles_eye_region(
 def fits_mask_region(
     person_box: NormalizedBoundingBox,
     detection_box: NormalizedBoundingBox,
+    face: FaceEyeMouthLandmarks | None = None,
 ) -> bool:
     """Reject whole-head/body Mask and NO-Mask boxes on close-up owners.
 
     shortcut: coarse size guard only; use evaluated mouth localization for full-body
     views, where a whole-head box can still fit this limit. Rejection is UNKNOWN.
     """
+    if face is not None:
+        eye_y = face.eye_mid[1]
+        mouth_y = face.mouth_mid[1]
+        if not (
+            eye_y < face.nose[1] < mouth_y
+            and detection_box.y1 > eye_y
+            and box_contains_point(detection_box, face.mouth_mid)
+            and detection_box.y2 <= face.face_box.y2 + (mouth_y - eye_y) * 0.5
+            and detection_box.x2 - detection_box.x1 <= 1.2 * (face.face_box.x2 - face.face_box.x1)
+        ):
+            return False
     height = person_box.y2 - person_box.y1
     return height > 0.0 and (
         (detection_box.y2 - detection_box.y1) / height <= MASK_MAX_RELATIVE_HEIGHT

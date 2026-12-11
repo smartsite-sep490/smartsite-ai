@@ -35,10 +35,12 @@ from smartsite_ai.inference.artifacts import (
     verify_model_artifact,
 )
 from smartsite_ai.inference.ppe_profiles import (
+    GLOVES_BOOTS_FOUR_CLASS_MAP,
     LEGACY_PPE_5_PROFILE,
     MASK_TWO_CLASS_MAP,
     NATIVE_PPE_10_PROFILE,
     NOV26_12_CLASS_MAP,
+    SUPPLEMENTAL_PPE_PROFILES,
     UNIFIED_PPE_15_PROFILE,
     ExperimentalPpeProfile,
     MaskSupplementProfile,
@@ -216,6 +218,10 @@ class _ArtifactSpecDocument(_StrictFrozenModel):
             if value != _NOV26_12_JSON_CLASS_MAP:
                 raise ValueError("classMap must match the exact nov26-12 taxonomy")
             return value
+        if context.get("taxonomy") == "gloves-boots-four-class":
+            if value != {str(key): name for key, name in GLOVES_BOOTS_FOUR_CLASS_MAP}:
+                raise ValueError("classMap must match the exact gloves-boots-four-class taxonomy")
+            return value
         profile = context.get("experimental_profile")
         if profile is None:
             if value != _CANONICAL_PPE_JSON_CLASS_MAP:
@@ -338,9 +344,9 @@ def load_supplemental_artifact_spec(
 ) -> ModelArtifactSpec:
     """Read a strict opt-in supplemental PPE artifact specification."""
 
-    if profile != "nov26-12":
+    if profile not in SUPPLEMENTAL_PPE_PROFILES:
         raise ArtifactValidationError("unsupported supplemental PPE profile")
-    return _load_validated_spec(path, context={"taxonomy": "nov26-12"})
+    return _load_validated_spec(path, context={"taxonomy": profile})
 
 
 def load_mask_supplement_artifact_spec(

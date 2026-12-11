@@ -16,8 +16,11 @@ from smartsite_ai.domain.mask_policy_configuration_bundle import MaskCameraPolic
 from smartsite_ai.domain.policy_configuration_bundle import CameraPolicyConfigurationBundle
 from smartsite_ai.evidence.local_publisher import LocalEvidencePublisher
 from smartsite_ai.inference.ppe_profiles import (
+    GOGGLES_SUPPLEMENT_PROFILES,
     MASK_SUPPLEMENT_PROFILES,
+    SUPPLEMENTAL_PPE_PROFILES,
     ExperimentalPpeProfile,
+    GogglesSupplementProfile,
     MaskSupplementProfile,
     PresentOnlyObjectProfile,
     SupplementalPpeProfile,
@@ -90,7 +93,7 @@ def _ppe_pipeline_for_runtime(
         raise CameraRuntimeError("unsupported present-only object profile")
     if mask_supplement_model_profile is not None and (
         experimental_model_profile is not None
-        or supplement_model_profile != "nov26-12"
+        or supplement_model_profile not in SUPPLEMENTAL_PPE_PROFILES
         or not supplement_emit_negatives
     ):
         raise CameraRuntimeError(
@@ -332,6 +335,7 @@ def assemble_sessions(
     delivery_interval_seconds: float,
     experimental_model_profile: ExperimentalPpeProfile | None = None,
     supplement_model_profile: SupplementalPpeProfile | None = None,
+    goggles_supplement_model_profile: GogglesSupplementProfile | None = None,
     supplement_emit_negatives: bool = False,
     present_only_object_model_profile: PresentOnlyObjectProfile | None = None,
     mask_supplement_model_profile: MaskSupplementProfile | None = None,
@@ -367,8 +371,13 @@ def assemble_sessions(
         raise CameraRuntimeError("Preview registry must be an empty per-runtime dictionary")
     if experimental_model_profile not in (None, "native-ppe-10", "unified-ppe-15"):
         raise CameraRuntimeError("unsupported experimental PPE profile")
-    if supplement_model_profile not in (None, "nov26-12"):
+    if supplement_model_profile not in (None, *SUPPLEMENTAL_PPE_PROFILES):
         raise CameraRuntimeError("unsupported supplemental PPE profile")
+    if (
+        supplement_model_profile == "gloves-boots-four-class"
+        and goggles_supplement_model_profile not in GOGGLES_SUPPLEMENT_PROFILES
+    ):
+        raise CameraRuntimeError("gloves-boots-four-class requires the paired goggles specialist")
     if present_only_object_model_profile not in (None, "yoloe-present-mhh-3"):
         raise CameraRuntimeError("unsupported present-only object profile")
     if mask_supplement_model_profile not in (None, *MASK_SUPPLEMENT_PROFILES):
@@ -384,7 +393,7 @@ def assemble_sessions(
             "Supplemental profiles cannot combine with experimental PPE profile"
         )
     if mask_supplement_model_profile is not None and (
-        supplement_model_profile != "nov26-12" or not supplement_emit_negatives
+        supplement_model_profile not in SUPPLEMENTAL_PPE_PROFILES or not supplement_emit_negatives
     ):
         raise CameraRuntimeError(
             "Mask supplement profile requires supplemental nov26-12 with emit_negatives"
@@ -605,7 +614,7 @@ def assemble_sessions(
             analysis_observer=analysis.offer if analysis is not None else None,
             experimental_object_preview=(
                 experimental_model_profile == "unified-ppe-15"
-                or supplement_model_profile == "nov26-12"
+                or supplement_model_profile in SUPPLEMENTAL_PPE_PROFILES
                 or mask_supplement_model_profile in MASK_SUPPLEMENT_PROFILES
                 or present_only_object_model_profile == "yoloe-present-mhh-3"
             ),

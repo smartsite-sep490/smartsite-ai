@@ -27,6 +27,7 @@ from smartsite_ai.inference.loading import (
 )
 from smartsite_ai.inference.person_anchored import (
     CompositeSupplementalDetector,
+    GlovesBootsSupplementDetector,
     Nov26GogglesOnlySupplementDetector,
     Nov26SupplementDetector,
     PersonAnchoredPpeDetector,
@@ -34,7 +35,10 @@ from smartsite_ai.inference.person_anchored import (
     SupplementalPpeDetector,
     Unified15MaskOnlySupplementDetector,
 )
-from smartsite_ai.inference.ppe_profiles import GOGGLES_SUPPLEMENT_PROFILES
+from smartsite_ai.inference.ppe_profiles import (
+    GOGGLES_SUPPLEMENT_PROFILES,
+    SUPPLEMENTAL_PPE_PROFILES,
+)
 from smartsite_ai.inference.protocol import DetectorProtocol, EyeLandmarkExtractorProtocol
 from smartsite_ai.inference.ultralytics_runner import (
     UltralyticsYoloePresentOnlyRunner,
@@ -468,7 +472,11 @@ async def _run_manifest_report(
                 if not isinstance(loaded_supplement_runner, UltralyticsYoloRunner):
                     raise TypeError("runtime supplemental loader returned an unexpected runner")
                 supplements.append(
-                    Nov26SupplementDetector(
+                    GlovesBootsSupplementDetector(
+                        raw_supplement, emit_negatives=bound.manifest.supplement_emit_negatives
+                    )
+                    if supplement_profile == "gloves-boots-four-class"
+                    else Nov26SupplementDetector(
                         raw_supplement,
                         emit_negatives=bound.manifest.supplement_emit_negatives,
                         include_goggles=(bound.goggles_supplement_model_spec is None),
@@ -477,7 +485,7 @@ async def _run_manifest_report(
             if bound.goggles_supplement_model_spec is not None:
                 if (
                     bound.supplement_model_spec is None
-                    or bound.manifest.supplement_model_profile != "nov26-12"
+                    or bound.manifest.supplement_model_profile not in SUPPLEMENTAL_PPE_PROFILES
                     or bound.manifest.goggles_supplement_model_profile
                     not in GOGGLES_SUPPLEMENT_PROFILES
                 ):
@@ -665,6 +673,7 @@ async def _run_manifest_report(
             delivery_interval_seconds=bound.manifest.delivery_interval_seconds,
             experimental_model_profile=bound.manifest.experimental_model_profile,
             supplement_model_profile=bound.manifest.supplement_model_profile,
+            goggles_supplement_model_profile=bound.manifest.goggles_supplement_model_profile,
             supplement_emit_negatives=bound.manifest.supplement_emit_negatives,
             present_only_object_model_profile=bound.manifest.present_only_object_model_profile,
             mask_supplement_model_profile=bound.manifest.mask_supplement_model_profile,

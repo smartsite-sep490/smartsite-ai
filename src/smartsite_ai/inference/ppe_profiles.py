@@ -4,7 +4,9 @@ from dataclasses import dataclass
 from typing import Literal
 
 ExperimentalPpeProfile = Literal["native-ppe-10", "unified-ppe-15"]
-SupplementalPpeProfile = Literal["nov26-12"]
+SupplementalPpeProfile = Literal["nov26-12", "gloves-boots-four-class"]
+SUPPLEMENTAL_PPE_PROFILES = ("nov26-12", "gloves-boots-four-class")
+GLOVES_BOOTS_FOUR_CLASS_MAP = ((0, "Gloves"), (1, "NO-Gloves"), (2, "Boots"), (3, "NO-Boots"))
 GogglesSupplementProfile = Literal["nov26-goggles-only"]
 GOGGLES_SUPPLEMENT_PROFILES = ("nov26-goggles-only",)
 PresentOnlyObjectProfile = Literal["yoloe-present-mhh-3"]
@@ -159,7 +161,7 @@ def composed_runtime_capabilities(
 
     wearer_items: list[str] = ["HARD_HAT", "SAFETY_VEST"]
     preview_only_items: list[str] = []
-    if supplement_model_profile == "nov26-12":
+    if supplement_model_profile in SUPPLEMENTAL_PPE_PROFILES:
         if supplement_emit_negatives:
             wearer_items.extend(("GLOVES", "BOOTS", "GOGGLES"))
         else:
@@ -168,8 +170,13 @@ def composed_runtime_capabilities(
         raise ValueError("unsupported supplemental PPE profile")
 
     if mask_supplement_model_profile in MASK_SUPPLEMENT_PROFILES:
-        if supplement_model_profile != "nov26-12" or not supplement_emit_negatives:
-            raise ValueError("mask supplement profile requires nov26-12 with emit_negatives=True")
+        if (
+            supplement_model_profile not in SUPPLEMENTAL_PPE_PROFILES
+            or not supplement_emit_negatives
+        ):
+            raise ValueError(
+                "mask supplement profile requires a supplemental profile with emit_negatives=True"
+            )
         wearer_items.append("MASK")
     elif mask_supplement_model_profile is not None:
         raise ValueError("unsupported mask supplement PPE profile")

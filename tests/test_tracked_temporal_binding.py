@@ -86,3 +86,30 @@ def test_tracked_delivery_requires_exact_current_frame_candidate(mismatch):
     selected = tracked_delivery_frame(current, confirmed)
     assert [item.type for item in selected.observations] == ["PERSON"]
     assert selected.subject_segments == current.subject_segments
+
+
+def test_camera_helmet_one_omission_preserves_but_never_confirms_evidence():
+    gate = TemporalPpeCandidateGate()
+    missing = (
+        frame().observations[1].model_copy(update={"ppe_item": "HARD_HAT", "status": "MISSING"})
+    )
+    assert not step(gate, 0, missing, version=1)
+    assert not step(gate, 1, missing, version=1)
+    assert not step(gate, 2, version=1)
+    assert len(step(gate, 3, missing, version=1)) == 1
+    assert not step(gate, 4, missing, version=1)
+
+
+@pytest.mark.parametrize("case", ["positive", "conflict", "long", "two", "version", "vest"])
+def test_camera_helmet_gap_does_not_borrow_evidence(case):
+    gate = TemporalPpeCandidateGate()
+    item = "SAFETY_VEST" if case == "vest" else "HARD_HAT"
+    missing = frame().observations[1].model_copy(update={"ppe_item": item, "status": "MISSING"})
+    present = missing.model_copy(update={"status": "PRESENT"})
+    assert not step(gate, 0, missing, version=1)
+    assert not step(gate, 1, missing, version=1)
+    middle = {"positive": (present,), "conflict": (present, missing)}.get(case, ())
+    assert not step(gate, 2, *middle, version=2 if case == "version" else 1)
+    if case == "two":
+        assert not step(gate, 3, version=1)
+    assert not step(gate, 12 if case == "long" else 4, missing, version=1)

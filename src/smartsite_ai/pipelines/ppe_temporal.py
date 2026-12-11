@@ -43,6 +43,7 @@ class _TrackItemState:
     consecutive_clear: int = 0
     first_seen_at: datetime | None = None
     confirmed: bool = False
+    bridged_omission: bool = False
 
 
 class TemporalPpeCandidateGate:
@@ -178,6 +179,19 @@ class TemporalPpeCandidateGate:
                     self._states[state_key] = state
                 state.last_seen_at = observed_at
 
+                # One omission can pause a camera helmet run. Never count it as evidence.
+                if not state.consecutive_missing:
+                    state.bridged_omission = False
+                if (
+                    not state.confirmed
+                    and state.bridged_omission
+                    and state.first_seen_at is not None
+                    and observed_at - state.first_seen_at > timedelta(seconds=1)
+                ):
+                    state.consecutive_missing = 0
+                    state.first_seen_at = None
+                    state.bridged_omission = False
+
                 if obs is not None and obs.status == "MISSING":
                     state.consecutive_missing += 1
                     state.consecutive_clear = 0
@@ -221,9 +235,18 @@ class TemporalPpeCandidateGate:
                         state.first_seen_at = None
                         state.confirmed = False
                 else:
-                    # No observation for this item means UNKNOWN. It breaks a pending
-                    # consecutive-evidence streak, but cannot clear an already confirmed
-                    # episode. Track expiry remains the fallback for a vanished person.
+                    if (
+                        item == "HARD_HAT"
+                        and region_id is None
+                        and camera_configuration_version == geometry_version
+                        and binding not in conflicting_items
+                        and not state.confirmed
+                        and state.consecutive_missing > 0
+                        and not state.bridged_omission
+                    ):
+                        state.bridged_omission = True
+                        continue
+                    # Other unknowns break pending evidence but never prove compliance.
                     state.consecutive_clear = 0
                     if not state.confirmed:
                         state.consecutive_missing = 0

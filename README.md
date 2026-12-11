@@ -407,7 +407,8 @@ Implemented:
 - PPE-to-person association with explicit `PRESENT`/`MISSING` evidence; boxes fitting multiple
   current person tracks remain unknown, including competitors outside the observation region.
   Ambiguous items cannot use the legacy absence fallback; independent clear items still emit.
-  Unknown evidence, including a processed frame without the person, interrupts pending
+  Camera-scoped HARD_HAT can pause once for an omitted item on an active track within a one-second window from first to final evidence. Three explicit missing observations are still required by default. Conflicting evidence, person loss or configuration changes break the run.
+  Other unknown evidence, including a processed frame without the person, interrupts pending
   confirmation and consecutive clearing evidence but does not clear an already
   confirmed missing episode or establish Worker identity;
 - configured polygon restricted-zone transition detection with geometry-version handling;

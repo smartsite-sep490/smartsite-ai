@@ -290,7 +290,11 @@ async def test_worker_forwards_exact_raw_detections_only_when_opted_in(
                         class_id=class_id,
                         class_name=class_name,
                         confidence=0.9,
-                        bounding_box={"x1": 0.35, "y1": 0.1, "x2": 0.65, "y2": 0.5},
+                        bounding_box=(
+                            {"x1": 0.43, "y1": 0.2, "x2": 0.57, "y2": 0.28}
+                            if class_id in {11, 12}
+                            else {"x1": 0.35, "y1": 0.1, "x2": 0.65, "y2": 0.5}
+                        ),
                     )
                     for class_id, class_name in raw_classes
                 ),

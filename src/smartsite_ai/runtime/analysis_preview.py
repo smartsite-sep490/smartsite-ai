@@ -24,6 +24,7 @@ from smartsite_ai.pipelines._geometry import (
     fits_gloves_hand_region,
     fits_goggles_eye_region,
     fits_goggles_face_landmarks,
+    fits_mask_region,
     intersection_over_second,
     lookup_face_landmarks,
     point_in_polygon,
@@ -45,6 +46,7 @@ PRELIMINARY_OBJECT_CLASS_IDS = frozenset({0, 1, 3, 5, 7, 9, 11, 13, 14})
 _GLOVES_PREVIEW_CLASS_IDS = frozenset({5, 6})
 _BOOTS_PREVIEW_CLASS_IDS = frozenset({7, 8})
 _GOGGLES_PREVIEW_CLASS_IDS = frozenset({9, 10})
+_MASK_PREVIEW_CLASS_IDS = frozenset({11, 12})
 _MAX_SESSION_FRONTIERS = 16
 
 
@@ -164,15 +166,18 @@ def _filter_preview_ppe_objects(
     owner_person_boxes: list[NormalizedBoundingBox],
     face_landmarks_by_owner: Mapping[OwnerBoxKey, FaceEyeMouthLandmarks] | None = None,
 ) -> list[tuple[NormalizedDetection, str, dict[str, Any]]]:
-    """Drop impossible person-owned Goggles/Gloves/Boots while preserving detached objects."""
-    if not owner_person_boxes:
-        return candidates
+    """Bound Mask size and drop impossible person-owned PPE in guarded previews."""
+    frame_bounds = NormalizedBoundingBox(x1=0.0, y1=0.0, x2=1.0, y2=1.0)
     guarded: list[tuple[NormalizedDetection, str, dict[str, Any]]] = []
     for det, name, box in candidates:
         is_goggles = det.class_id in _GOGGLES_PREVIEW_CLASS_IDS
         is_gloves = det.class_id in _GLOVES_PREVIEW_CLASS_IDS
         is_boots = det.class_id in _BOOTS_PREVIEW_CLASS_IDS
-        if not is_goggles and not is_gloves and not is_boots:
+        is_mask = det.class_id in _MASK_PREVIEW_CLASS_IDS
+        # A missing Person must not bypass the oversized-Mask guard shown on a live view.
+        if is_mask and not fits_mask_region(frame_bounds, det.bounding_box):
+            continue
+        if not is_goggles and not is_gloves and not is_boots and not is_mask:
             guarded.append((det, name, box))
             continue
         center = box_center(det.bounding_box)
@@ -193,6 +198,8 @@ def _filter_preview_ppe_objects(
                     else fits_goggles_eye_region(owner, det.bounding_box, center)
                     for owner in owners
                 )
+            elif is_mask:
+                fits_any_owner = any(fits_mask_region(owner, det.bounding_box) for owner in owners)
             elif is_gloves:
                 fits_any_owner = any(
                     fits_gloves_hand_region(owner, det.bounding_box, center) for owner in owners

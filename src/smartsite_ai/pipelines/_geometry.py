@@ -204,6 +204,7 @@ def _point_on_segment(
 PPE_OWNER_MIN_COVERAGE = 0.25
 GOGGLES_EYE_REGION_MIN_UPPER_HALF_COVERAGE = 0.75
 GOGGLES_EYE_REGION_MAX_RELATIVE_HEIGHT = 0.35
+MASK_MAX_RELATIVE_HEIGHT = 0.35
 GLOVES_HAND_REGION_MAX_RELATIVE_WIDTH = 0.60
 GLOVES_HAND_REGION_MAX_RELATIVE_HEIGHT = 0.45
 GLOVES_HAND_REGION_MAX_RELATIVE_AREA = 0.22
@@ -246,6 +247,21 @@ def fits_goggles_eye_region(
         box_contains_point(upper_half, center)
         and intersection_over_second(upper_half, detection_box) >= min_upper_half_coverage
         and relative_height <= max_relative_height
+    )
+
+
+def fits_mask_region(
+    person_box: NormalizedBoundingBox,
+    detection_box: NormalizedBoundingBox,
+) -> bool:
+    """Reject whole-head/body Mask and NO-Mask boxes on close-up owners.
+
+    shortcut: coarse size guard only; use evaluated mouth localization for full-body
+    views, where a whole-head box can still fit this limit. Rejection is UNKNOWN.
+    """
+    height = person_box.y2 - person_box.y1
+    return height > 0.0 and (
+        (detection_box.y2 - detection_box.y1) / height <= MASK_MAX_RELATIVE_HEIGHT
     )
 
 
@@ -332,6 +348,7 @@ __all__ = [
     "fits_gloves_hand_region",
     "fits_goggles_eye_region",
     "fits_goggles_face_landmarks",
+    "fits_mask_region",
     "intersection_over_second",
     "lookup_face_landmarks",
     "lower_half_box",

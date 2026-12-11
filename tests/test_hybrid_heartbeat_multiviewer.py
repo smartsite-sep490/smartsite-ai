@@ -52,6 +52,7 @@ from smartsite_ai.ingestion.browser_uplink import (
     encode_browser_push_binary_frame,
 )
 from smartsite_ai.ingestion.config import StreamConfig
+from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.ingestion.queue import PreviewFrameQueue
 from smartsite_ai.ingestion.status import StreamState
 from smartsite_ai.ingestion.worker import StreamWorker
@@ -65,7 +66,7 @@ from smartsite_ai.runtime.analysis_preview import (
     AnalysisPreviewObserver,
 )
 from smartsite_ai.runtime.media_host import run_with_camera_preview
-from smartsite_ai.runtime.media_preview import CameraPreviewObserver
+from smartsite_ai.runtime.media_preview import CameraPreviewObserver, encode_media_frame
 from smartsite_ai.runtime.supervisor import CameraSession, RuntimePlan
 
 
@@ -154,12 +155,16 @@ async def test_hybrid_ws_http_fallback_across_gt_2s_heartbeat_windows_and_stale_
 
     http_cursors: list[int] = []
     http_queue: dict[int, dict[str, object]] = {}
+    http_delivery_delays: dict[int, float] = {}
 
     async def read_packet(after_sequence: int) -> dict[str, object] | None:
         http_cursors.append(after_sequence)
         for seq in sorted(http_queue):
             if seq > after_sequence:
-                return http_queue.pop(seq)
+                packet = http_queue.pop(seq)
+                if delay := http_delivery_delays.pop(seq, 0.0):
+                    await asyncio.sleep(delay)
+                return packet
         return None
 
     push = BrowserPushFrameSource(
@@ -196,17 +201,39 @@ async def test_hybrid_ws_http_fallback_across_gt_2s_heartbeat_windows_and_stale_
         preview_frames=queue,
         browser_uplink_session_id=lease,
     )
+    encoded_sequences: list[int] = []
+
+    def encode_preview(frame: FrameEnvelope):
+        encoded_sequences.append(frame.sequence_number)
+        return encode_media_frame(frame)
+
     observer = CameraPreviewObserver(
         external,
         queue,
         source_kind="LIVE",
         is_streaming=lambda: stream.state == StreamState.STREAMING,
+        encoder=encode_preview,
         min_encode_interval_seconds=0.05,
     )
     observers: dict[str, CameraPreviewObserver] = {}
     stop, bound = asyncio.Event(), asyncio.Event()
     ports: list[int] = []
     seen_seqs: list[int] = []
+    received: dict[int, asyncio.Event] = {}
+    preview_changed = asyncio.Event()
+    observer.subscribe(preview_changed)
+
+    async def wait_received(sequence: int) -> None:
+        await asyncio.wait_for(received.setdefault(sequence, asyncio.Event()).wait(), timeout=2.0)
+
+    async def wait_preview(sequence: int) -> None:
+        async with asyncio.timeout(2.0):
+            while True:
+                preview_changed.clear()
+                latest = observer.latest()
+                if latest is not None and int(latest["sequenceNumber"]) >= sequence:
+                    return
+                await preview_changed.wait()
 
     class Worker:
         async def run(self):
@@ -216,6 +243,7 @@ async def test_hybrid_ws_http_fallback_across_gt_2s_heartbeat_windows_and_stale_
                     try:
                         frame = await asyncio.wait_for(stream.get_frame(), timeout=0.05)
                         seen_seqs.append(frame.sequence_number)
+                        received.setdefault(frame.sequence_number, asyncio.Event()).set()
                     except TimeoutError:
                         continue
                 return replace(_clean_result(), frames_processed=len(seen_seqs))
@@ -321,13 +349,8 @@ async def test_hybrid_ws_http_fallback_across_gt_2s_heartbeat_windows_and_stale_
                 height=48,
                 color=(20, 210, 30),
             )
-            await until(lambda target=http_seq: target in seen_seqs)
-            await until(
-                lambda target=http_seq: (
-                    observer.latest() is not None
-                    and int(observer.latest()["sequenceNumber"]) >= target
-                )
-            )
+            await wait_received(http_seq)
+            await wait_preview(http_seq)
             latest_http = observer.latest()
             assert latest_http is not None
             r, g, b = _decode_rgb_center(latest_http["imageDataUrl"])
@@ -346,6 +369,8 @@ async def test_hybrid_ws_http_fallback_across_gt_2s_heartbeat_windows_and_stale_
 
         # Stale (>=2s old) HTTP frame must be rejected fail-closed by observer freshness gate.
         stale_http_seq = fallback_start_seq + 5
+        # This transport delay exceeds the old 200ms test poll, within the production 2s read.
+        http_delivery_delays[stale_http_seq] = 0.25
         http_queue[stale_http_seq] = _http_packet(
             camera_external_id=external,
             lease_id=lease,
@@ -355,8 +380,10 @@ async def test_hybrid_ws_http_fallback_across_gt_2s_heartbeat_windows_and_stale_
             color=(220, 220, 20),
             captured_at=datetime.now(UTC) - timedelta(seconds=2.5),
         )
-        await until(lambda: stale_http_seq in seen_seqs)
-        await asyncio.sleep(0.08)
+        # Inference uses a latest-frame queue and may drop a frame; verify ingestion instead.
+        async with asyncio.timeout(2.0):
+            while (stream.latest_ingested_sequence(lease) or 0) < stale_http_seq:
+                await asyncio.sleep(0.01)
         latest_after_stale_http = observer.latest()
         if latest_after_stale_http is not None:
             assert int(latest_after_stale_http["sequenceNumber"]) < stale_http_seq
@@ -371,12 +398,9 @@ async def test_hybrid_ws_http_fallback_across_gt_2s_heartbeat_windows_and_stale_
             height=48,
             color=(20, 210, 30),
         )
-        await until(
-            lambda: (
-                observer.latest() is not None
-                and int(observer.latest()["sequenceNumber"]) == fresh_http_seq
-            )
-        )
+        await wait_received(fresh_http_seq)
+        await wait_preview(fresh_http_seq)
+        assert stale_http_seq not in encoded_sequences
 
         # Phase 3: WS reconnect after >2s -> HTTP polling ceases immediately, monotonic sequence.
         async with websockets.connect(ws_url, additional_headers=ws_headers, proxy=None) as ws2:

@@ -21,14 +21,17 @@ def observe(
     extras=True,
     competing=False,
     negative_mask=False,
+    mask_bounds=(0.4, 0.32, 0.48, 0.4),
 ):
     batch = scene_batch()
     objects = list(batch.detections)
     if extras:
         for name in ("Mask", "fullbody-Harness", "Lanyard-Hook"):
-            objects.append(detection(name, (0.4, 0.32, 0.48, 0.5)))
+            objects.append(
+                detection(name, mask_bounds if name == "Mask" else (0.4, 0.32, 0.48, 0.5))
+            )
     if negative_mask:
-        objects.append(detection("NO-Mask", (0.4, 0.32, 0.48, 0.5)))
+        objects.append(detection("NO-Mask", mask_bounds))
     if competing:
         objects.append(detection("person", (0.36, 0.2, 0.56, 0.6)))
     batch = batch.model_copy(update={"detections": tuple(objects)})
@@ -45,6 +48,11 @@ def observe(
         region_configuration=policy_bundle(mode, outside=outside),
         event_id="00000000-0000-4000-8000-000000000055",
     )
+
+
+def test_regional_presence_omits_oversized_mask_without_fabricating_missing():
+    _batch, frame = observe(mask_bounds=(0.35, 0.20, 0.55, 0.60))
+    assert not any(o.type == "PPE" and o.ppe_item == "MASK" for o in frame.observations)
 
 
 @pytest.mark.parametrize("mode", ["INHERIT", "EXPLICIT"])

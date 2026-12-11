@@ -33,6 +33,7 @@ from smartsite_ai.pipelines._geometry import (
     fits_gloves_hand_region,
     fits_goggles_eye_region,
     fits_goggles_face_landmarks,
+    fits_mask_region,
     intersection_over_second,
     lookup_face_landmarks,
     point_in_polygon,
@@ -479,6 +480,9 @@ class PpePipeline:
                 if not goggles_fit:
                     abstained_spatial.add((person.track_id, item))
                     continue
+            if item == "MASK" and not fits_mask_region(person.bounding_box, detection.bounding_box):
+                abstained_spatial.add((person.track_id, item))
+                continue
             if item == "GLOVES" and not fits_gloves_hand_region(
                 person.bounding_box, detection.bounding_box, detection_center
             ):

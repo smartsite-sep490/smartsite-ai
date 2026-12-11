@@ -241,16 +241,21 @@ async def test_hybrid_ws_http_fallback_across_gt_2s_heartbeat_windows_and_stale_
     class Worker:
         async def run(self):
             await stream.start()
+            pending_frame = asyncio.create_task(stream.get_frame())
             try:
                 while not stop.is_set():
-                    try:
-                        frame = await asyncio.wait_for(stream.get_frame(), timeout=0.05)
-                        seen_seqs.append(frame.sequence_number)
-                        received.setdefault(frame.sequence_number, asyncio.Event()).set()
-                    except TimeoutError:
+                    # Poll shutdown without cancelling a queue read at the delivery boundary.
+                    done, _ = await asyncio.wait((pending_frame,), timeout=0.05)
+                    if not done:
                         continue
+                    frame = pending_frame.result()
+                    seen_seqs.append(frame.sequence_number)
+                    received.setdefault(frame.sequence_number, asyncio.Event()).set()
+                    pending_frame = asyncio.create_task(stream.get_frame())
                 return replace(_clean_result(), frames_processed=len(seen_seqs))
             finally:
+                pending_frame.cancel()
+                await asyncio.gather(pending_frame, return_exceptions=True)
                 await stream.stop()
 
     async def preflight():
@@ -401,11 +406,7 @@ async def test_hybrid_ws_http_fallback_across_gt_2s_heartbeat_windows_and_stale_
             height=48,
             color=(20, 210, 30),
         )
-        # Transport recovery must reach ingestion and preview; the independent
-        # latest-frame inference queue may legitimately drop this particular frame.
-        async with asyncio.timeout(2.0):
-            while (stream.latest_ingested_sequence(lease) or 0) < fresh_http_seq:
-                await asyncio.sleep(0.01)
+        await wait_received(fresh_http_seq)
         await wait_preview(fresh_http_seq)
         assert stale_http_seq not in encoded_sequences
 

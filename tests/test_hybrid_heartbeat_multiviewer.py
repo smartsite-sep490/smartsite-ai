@@ -401,7 +401,11 @@ async def test_hybrid_ws_http_fallback_across_gt_2s_heartbeat_windows_and_stale_
             height=48,
             color=(20, 210, 30),
         )
-        await wait_received(fresh_http_seq)
+        # Transport recovery must reach ingestion and preview; the independent
+        # latest-frame inference queue may legitimately drop this particular frame.
+        async with asyncio.timeout(2.0):
+            while (stream.latest_ingested_sequence(lease) or 0) < fresh_http_seq:
+                await asyncio.sleep(0.01)
         await wait_preview(fresh_http_seq)
         assert stale_http_seq not in encoded_sequences
 

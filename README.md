@@ -11,8 +11,10 @@ class mapping, confidence thresholds and other PPE rules are unchanged.
 This bounds the reproduced whole-head/body Mask box on close-up framing. It is
 not mouth localization or a detector accuracy result: whole-head boxes on a
 full-body owner can pass, and tight face-only framing can omit a valid mask.
-Unowned raw object semantics remain unchanged. Per-class real-camera acceptance
-is still required before claiming reliable Mask detection.
+Guarded previews apply the same size limit against the frame when no Person is
+available; normal-sized detached objects remain raw objects, never wearing
+evidence. Other PPE detached-object semantics stay unchanged. Per-class
+real-camera acceptance is still required before claiming reliable Mask detection.
 
 ## Bounded inference execution
 

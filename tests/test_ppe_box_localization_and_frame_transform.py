@@ -91,6 +91,29 @@ def test_mouth_sized_mask_evidence_remains_explicit(name: str, status: str) -> N
     ] == [("MASK", status)]
 
 
+@pytest.mark.parametrize("name", ["Mask", "NO-Mask"])
+@pytest.mark.parametrize("height,visible", [(0.84, False), (0.12, True)])
+def test_guarded_preview_bounds_mask_size_even_without_a_person(
+    name: str, height: float, visible: bool
+) -> None:
+    raw = _det(name, (0.27, 0.12, 0.74, 0.12 + height))
+    frame, cfg, det_batch = _frame_and_batch((raw,))
+    payload = encode_overlay_metadata_v2_tracked(
+        AnalysisFrame(
+            frame=frame,
+            observation=None,
+            configuration=cfg,
+            ppe_region_id="ppe",  # type: ignore[arg-type]
+            confirmed_ppe_items=frozenset(),
+            raw_detections=det_batch,
+            enforce_ppe_spatial_guards=True,
+        )
+    )
+    assert [obj["className"] for obj in payload["modelObjects"]["detections"]] == (
+        [name] if visible else []
+    )
+
+
 def _det(
     name: str, bounds: tuple[float, float, float, float], conf: float = 0.75
 ) -> NormalizedDetection:

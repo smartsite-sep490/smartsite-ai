@@ -166,15 +166,17 @@ def _filter_preview_ppe_objects(
     owner_person_boxes: list[NormalizedBoundingBox],
     face_landmarks_by_owner: Mapping[OwnerBoxKey, FaceEyeMouthLandmarks] | None = None,
 ) -> list[tuple[NormalizedDetection, str, dict[str, Any]]]:
-    """Drop impossible person-owned PPE while preserving detached objects."""
-    if not owner_person_boxes:
-        return candidates
+    """Bound Mask size and drop impossible person-owned PPE in guarded previews."""
+    frame_bounds = NormalizedBoundingBox(x1=0.0, y1=0.0, x2=1.0, y2=1.0)
     guarded: list[tuple[NormalizedDetection, str, dict[str, Any]]] = []
     for det, name, box in candidates:
         is_goggles = det.class_id in _GOGGLES_PREVIEW_CLASS_IDS
         is_gloves = det.class_id in _GLOVES_PREVIEW_CLASS_IDS
         is_boots = det.class_id in _BOOTS_PREVIEW_CLASS_IDS
         is_mask = det.class_id in _MASK_PREVIEW_CLASS_IDS
+        # A missing Person must not bypass the oversized-Mask guard shown on a live view.
+        if is_mask and not fits_mask_region(frame_bounds, det.bounding_box):
+            continue
         if not is_goggles and not is_gloves and not is_boots and not is_mask:
             guarded.append((det, name, box))
             continue

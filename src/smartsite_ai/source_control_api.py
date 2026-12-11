@@ -112,7 +112,14 @@ def source_control_router(
                     kind
                     for kind, enabled in (
                         ("WEBCAM", bool(policy.webcams)),
-                        ("RTSP", bool(policy.networks or policy.local_relay_endpoints)),
+                        (
+                            "RTSP",
+                            bool(
+                                policy.networks
+                                or policy.local_relay_endpoints
+                                or policy.rtsp_address_policy == "UNICAST"
+                            ),
+                        ),
                         ("VIDEO", bool(policy.videos)),
                     )
                     if enabled

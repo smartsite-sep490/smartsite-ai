@@ -382,12 +382,11 @@ def test_read_frame_copies_non_contiguous_frames(monkeypatch: pytest.MonkeyPatch
     assert envelope.payload == packed
 
 
-async def wait_until(predicate: Callable[[], bool], max_iterations: int = 2000) -> None:
-    for _ in range(max_iterations):
-        if predicate():
-            return
-        await asyncio.sleep(0)
-    raise TimeoutError("Predicate condition not met within bounded cooperative iterations")
+async def wait_until(predicate: Callable[[], bool]) -> None:
+    # Native adapter threads need elapsed scheduling time, not a count of event-loop turns.
+    async with asyncio.timeout(3):
+        while not predicate():
+            await asyncio.sleep(0.001)
 
 
 @pytest.mark.anyio

@@ -1251,6 +1251,22 @@ processes. Source/generation secrets stay in encrypted state and filtered child
 environment, never browser responses or command arguments. The configured runtime
 must expose a fresh session-matching preview and wait for new geometry/PPE before
 inference. Replay activation and browser ingestion remain unavailable.
+For a shared processor accepting user-configured camera addresses, an operator
+may set `"rtsp_address_policy": "UNICAST"` in the private host manifest once.
+This admits literal IPv4/IPv6 Internet addresses, RFC1918 LANs, IPv6 ULA and
+shared-address VPN networks without maintaining one CIDR entry per camera.
+Existing manifests default to `APPROVED_NETWORKS` and keep their `networks`
+allowlist. UNICAST still rejects loopback, link-local/metadata, multicast,
+unspecified, reserved/documentation, IPv4-mapped and transition IPv6 addresses,
+and known cloud platform endpoints. An exact `local_relay_endpoints` pin is
+still required for any loopback relay. Authentication, camera/Site scope,
+separate credentials and scope-bound probe receipts remain mandatory.
+Do not enable this on an unrestricted server network: the processor's egress
+rules must isolate camera networks from sensitive services. This mode does not
+discover an IP, bypass router isolation/NAT, establish a VPN or verify a stream.
+After DHCP changes, use the camera's current device-information IP. An off-site
+private camera requires an approved route/VPN or a processor at that site.
+
 Native RTSP redirects/SDP egress still require external network enforcement and
 real-device validation; the URL allowlist alone is not a production egress fence.
 

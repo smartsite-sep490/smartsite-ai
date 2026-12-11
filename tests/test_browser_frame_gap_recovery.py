@@ -122,7 +122,9 @@ async def test_browser_push_close_reconnect_preserves_live_ws_but_revoke_clears_
 
 
 @pytest.mark.anyio
-async def test_live_ws_short_gap_avoids_reconnect_and_http_fallback_until_recovery() -> None:
+async def test_live_ws_short_gap_avoids_reconnect_and_http_fallback_until_recovery(
+    monkeypatch,
+) -> None:
     camera_id, generation_id, lease = str(uuid4()), str(uuid4()), uuid4()
     external = "cam-ws-short-gap"
     generation = _generation_credential(
@@ -146,6 +148,18 @@ async def test_live_ws_short_gap_avoids_reconnect_and_http_fallback_until_recove
         failing_http, stream_id="stream-ws-gap", camera_external_id=external, session_id=lease
     )
     hybrid = HybridBrowserFrameSource(push_source=push, fallback_source=fallback)
+    original_read = hybrid.read_frame
+    first_read = True
+
+    async def read_established_stream():
+        nonlocal first_read
+        if first_read:
+            # This case measures gaps after establishment; startup has separate coverage.
+            await asyncio.wait_for(push.wait_ws_streaming(), timeout=3)
+            first_read = False
+        return await original_read()
+
+    monkeypatch.setattr(hybrid, "read_frame", read_established_stream)
     bound_source = GenerationBoundSource(hybrid, generation, browser_uplink_session_id=lease)
     stream = StreamWorker(
         StreamConfig(

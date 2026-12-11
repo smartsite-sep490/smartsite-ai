@@ -12,6 +12,15 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 _LOCAL_WEBCAM_RE = re.compile(r"0|[1-9][0-9]*")
 _INVALID_PHYSICAL_SOURCE_MSG = "Invalid physical source identity"
+_CAMERA_PRIVATE_NETWORKS = tuple(
+    ip_network(cidr)
+    for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")
+)
+_CLOUD_PLATFORM_ADDRESSES = {
+    ip_address("100.100.100.200"),
+    ip_address("168.63.129.16"),
+    ip_address("fd00:ec2::254"),
+}
 
 
 class SourceRejected(ValueError):
@@ -36,6 +45,7 @@ class SourcePolicy:
     networks: tuple[str, ...]
 
     local_relay_endpoints: tuple[str, ...] = ()
+    rtsp_address_policy: Literal["APPROVED_NETWORKS", "UNICAST"] = "APPROVED_NETWORKS"
 
     def resolve(self, draft: SourceDraft) -> str:
         fields = draft.model_fields_set - {"kind"}
@@ -65,6 +75,16 @@ class SourcePolicy:
             url = urlsplit(endpoint)
             address = ip_address(url.hostname or "")
             allowed = any(address in ip_network(net, strict=True) for net in self.networks)
+            if self.rtsp_address_policy == "UNICAST":
+                allowed = (
+                    (address.is_global or any(address in net for net in _CAMERA_PRIVATE_NETWORKS))
+                    and not address.is_multicast
+                    and not address.is_reserved
+                    and address not in _CLOUD_PLATFORM_ADDRESSES
+                    and getattr(address, "ipv4_mapped", None) is None
+                    and getattr(address, "sixtofour", None) is None
+                    and getattr(address, "teredo", None) is None
+                )
             if not allowed and endpoint in self.local_relay_endpoints:
                 allowed = (
                     fields == {"endpoint"}

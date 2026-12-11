@@ -15,6 +15,7 @@ from uuid import UUID
 from smartsite_ai.browser_push_ingest_api import BrowserPushIngestBinding
 from smartsite_ai.config import Settings
 from smartsite_ai.inference.execution import inference_execution
+from smartsite_ai.inference.goggles_scale_consensus import GogglesScaleConsensusDetector
 from smartsite_ai.inference.loading import (
     PresentOnlyArtifactSpec,
     load_present_only_artifact_spec,
@@ -503,7 +504,10 @@ async def _run_manifest_report(
                     )
                 supplements.append(
                     Nov26GogglesOnlySupplementDetector(
-                        raw_goggles,
+                        GogglesScaleConsensusDetector(raw_goggles)
+                        if bound.manifest.goggles_supplement_model_profile
+                        == "nov26-goggles-two-scale"
+                        else raw_goggles,
                         emit_negatives=bound.manifest.supplement_emit_negatives,
                     )
                 )

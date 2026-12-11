@@ -1,5 +1,24 @@
 # SmartSite AI
 
+## Optional two-scale Goggles recovery
+
+`gogglesSupplementModelProfile: "nov26-goggles-two-scale"` reuses the configured
+nov26 Goggles checkpoint. The default `nov26-goggles-only` path is unchanged.
+When direct inference contains neither Goggles nor NO-Goggles, two sequential
+640-square passes place the aspect-preserved source at one quarter and one sixth
+of canvas size. Only positive boxes with unique mutual IoU >=0.5 agreement and
+at least90% source-content coverage are projected back once. Confidence is the
+lower of the two scores. This never creates missing-eyewear evidence; normal
+person ownership, observability and eye-region guards still apply downstream.
+
+The adapter preserves direct outputs and other PPE classes, binds every pass to
+the same source frame/artifact and adds no model instance. It can add two model
+passes and resizing work on frames without eyewear evidence; shared-camera
+latency/resource qualification is required before activation. A repeatedly
+inspected230-input offline screen recovered one close-up case without additional
+false boxes in that screen. This is a hypothesis/regression result, not independent
+accuracy or real-camera acceptance. Scale agreement can still repeat class errors.
+
 ## Terminal camera diagnostics
 
 Terminal source failures retain measured processed/enqueued work counts and an

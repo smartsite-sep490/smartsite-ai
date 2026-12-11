@@ -1384,8 +1384,32 @@ async def test_delayed_seal_over_500ms_custom_route_discards_and_preserves_ring_
 @pytest.mark.anyio
 async def test_slow_delivery_discards_stale_prefetched_frame_and_adaptively_resumes(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ):
-    fix = await _make_fixture(tmp_path)
+    # Model detector/delivery time so scheduler pauses cannot select serialized capture.
+    modeled_seconds = 0.0
+    wall_origin = datetime.now(UTC)
+
+    def clock() -> datetime:
+        return wall_origin + timedelta(seconds=modeled_seconds)
+
+    async def modeled_sleep(seconds: float) -> None:
+        nonlocal modeled_seconds
+        deadline = modeled_seconds + seconds
+        await asyncio.sleep(seconds)
+        modeled_seconds = max(modeled_seconds, deadline)
+
+    monkeypatch.setattr(
+        processing_worker_module,
+        "asyncio",
+        SimpleNamespace(
+            **(
+                vars(asyncio)
+                | {"get_running_loop": lambda: SimpleNamespace(time=lambda: modeled_seconds)}
+            )
+        ),
+    )
+    fix = await _make_fixture(tmp_path, clock=clock)
     parts_by_frame: dict[str, list[dict]] = {}
     delivered_sequences: list[str] = []
     preview_sequences: list[int] = []
@@ -1396,6 +1420,7 @@ async def test_slow_delivery_discards_stale_prefetched_frame_and_adaptively_resu
     deliver4_started = asyncio.Event()
     detect5_entered = asyncio.Event()
     overlap5_verified = asyncio.Event()
+    prefetched_sequences: list[int] = []
 
     class Detector:
         async def detect(self, source: FrameEnvelope):
@@ -1411,7 +1436,7 @@ async def test_slow_delivery_discards_stale_prefetched_frame_and_adaptively_resu
                 detect5_entered.set()
                 await asyncio.wait_for(overlap5_verified.wait(), timeout=2.0)
             else:
-                await asyncio.sleep(0.025)
+                await modeled_sleep(0.025)
                 if deliver_active > 0 and seq not in overlap_sequences:
                     overlap_sequences.append(seq)
             return fix.template.model_copy(
@@ -1432,7 +1457,7 @@ async def test_slow_delivery_discards_stale_prefetched_frame_and_adaptively_resu
                 seq = original["framePartition"]["sequenceNumber"]
                 if seq == "1":
                     await asyncio.wait_for(detect2_entered.wait(), timeout=2.0)
-                    await asyncio.sleep(0.30)
+                    await modeled_sleep(0.30)
                 elif seq == "4":
                     deliver4_started.set()
                     await asyncio.wait_for(detect5_entered.wait(), timeout=2.0)
@@ -1504,9 +1529,19 @@ async def test_slow_delivery_discards_stale_prefetched_frame_and_adaptively_resu
             tracked_detect_ahead_max_age_seconds=0.25,
             analysis_observer=lambda af: preview_sequences.append(af.frame.sequence_number),
         )
+        original_detect_ahead_one = worker._detect_ahead_one
+
+        async def detect_ahead_one(**kwargs):
+            prefetched = await original_detect_ahead_one(**kwargs)
+            if prefetched is not None:
+                prefetched_sequences.append(prefetched.frame.sequence_number)
+            return prefetched
+
+        monkeypatch.setattr(worker, "_detect_ahead_one", detect_ahead_one)
         result = await asyncio.wait_for(worker.run(), timeout=5.0)
 
     assert 2 in detected_sequences
+    assert 2 in prefetched_sequences
     assert "2" not in delivered_sequences
     assert 2 not in preview_sequences
     assert delivered_sequences == ["1", "3", "4", "5"]

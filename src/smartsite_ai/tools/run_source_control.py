@@ -6,6 +6,7 @@ import os
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -80,11 +81,18 @@ class HostManifest(BaseModel):
     webcams: dict[str, int] = Field(default_factory=dict, max_length=32)
     videos: dict[str, Path] = Field(default_factory=dict, max_length=128)
     networks: tuple[str, ...] = ()
+    rtsp_address_policy: Literal["APPROVED_NETWORKS", "UNICAST"] = "APPROVED_NETWORKS"
     local_relay_endpoints: tuple[str, ...] = Field(default=(), max_length=16, repr=False)
     active_sources: list[ActiveSource] = Field(default_factory=list, max_length=16)
 
     def source_policy(self) -> SourcePolicy:
-        return SourcePolicy(self.webcams, self.videos, self.networks, self.local_relay_endpoints)
+        return SourcePolicy(
+            self.webcams,
+            self.videos,
+            self.networks,
+            self.local_relay_endpoints,
+            self.rtsp_address_policy,
+        )
 
     @field_validator("scopes")
     @classmethod

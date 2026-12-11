@@ -380,7 +380,10 @@ async def test_hybrid_ws_http_fallback_across_gt_2s_heartbeat_windows_and_stale_
             color=(220, 220, 20),
             captured_at=datetime.now(UTC) - timedelta(seconds=2.5),
         )
-        await wait_received(stale_http_seq)
+        # Inference uses a latest-frame queue and may drop a frame; verify ingestion instead.
+        async with asyncio.timeout(2.0):
+            while (stream.latest_ingested_sequence(lease) or 0) < stale_http_seq:
+                await asyncio.sleep(0.01)
         latest_after_stale_http = observer.latest()
         if latest_after_stale_http is not None:
             assert int(latest_after_stale_http["sequenceNumber"]) < stale_http_seq

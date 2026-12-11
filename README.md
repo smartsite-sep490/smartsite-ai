@@ -1,5 +1,18 @@
 # SmartSite AI
 
+## Goggles landmark bounds
+
+When optional same-frame eye landmarks are enabled, Goggles and NO-Goggles boxes
+must fit within 1.25 times the detected face width as well as height. A box centered
+on the eyes can otherwise span the entire head and pass the height-only check.
+PPE evidence and guarded tracked/preliminary previews use the same predicate;
+rejection abstains rather than inventing missing-PPE evidence.
+
+This is a conservative geometry heuristic, not an accuracy calibration: a narrow
+or cropped face estimate can omit valid wide goggles. It does not recover missed
+glasses, fix glove class confusion, or enable the optional landmark model. Keep
+camera evaluation and explicit model activation separate from this source change.
+
 ## Mask box localization
 
 Person-owned Mask and NO-Mask evidence now share a coarse size guard in PPE

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 from smartsite_ai.inference.protocol import DetectorProtocol
@@ -50,6 +50,7 @@ class CameraOutcome:
     outbox: OutboxCounts | None = None
     error_class: str | None = None
     reason_code: str | None = None
+    source_error_reason: str | None = None
 
 
 @dataclass(slots=True)
@@ -267,6 +268,8 @@ def report_payload(report: RuntimeReport) -> dict[str, object]:
             payload["errorClass"] = camera.error_class
         if camera.reason_code is not None:
             payload["reasonCode"] = camera.reason_code
+        if camera.source_error_reason is not None:
+            payload["sourceErrorReason"] = camera.source_error_reason
         cameras.append(payload)
     return {
         "modelLoaded": report.model_loaded,
@@ -311,11 +314,21 @@ def _outcome_from_result(session: CameraSession, result: object) -> CameraOutcom
                 "error_class": type(result).__name__,
             },
         )
-        return failed(
+        outcome = failed(
             session.stream_id,
             session.camera_external_id,
             type(result).__name__,
             result.reason_code if isinstance(result, ProcessingWorkerSourceError) else None,
+        )
+        return (
+            replace(
+                outcome,
+                frames_processed=result.frames_processed,
+                events_enqueued=result.events_enqueued,
+                source_error_reason=result.source_error_reason,
+            )
+            if isinstance(result, ProcessingWorkerSourceError)
+            else outcome
         )
     raise RuntimeError("camera session returned an unexpected result")
 

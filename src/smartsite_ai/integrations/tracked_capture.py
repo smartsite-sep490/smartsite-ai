@@ -142,7 +142,7 @@ async def stage_tracked_capture(
                         if predecessor is not None:
                             break
                         raise TimeoutError(message) from None
-                    wait_limit = min(remaining, lease_deadline - clock())
+                    wait_limit = min(remaining, lease_deadline - clock(), 2 * wait_limit)
                     if wait_limit <= 0:
                         raise TimeoutError(message) from None
     parts, references = encode_complete_tracked_frame(

@@ -79,6 +79,7 @@ class ConfigurationCaptureRuntime:
         lock_directory: Path,
         service_token: SecretStr,
         worker_generation_id: str | None = None,
+        live_video: bool = False,
         source_factory: SourceFactory = _opencv_source,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         stop_timeout: float = 2.0,
@@ -89,8 +90,27 @@ class ConfigurationCaptureRuntime:
             raise ValueError("Configuration replay must be explicitly paced")
         self._process_lease = ConfigurationProcessLease(lock_directory, resource_id)
         source = _DeferredSource(stream, source_factory)
+        self._preview = None
+        frames = None
+        if live_video:
+            if source_kind != "LIVE" or not worker_generation_id:
+                raise ValueError("Live video requires a bound live generation")
+            from smartsite_ai.camera_media_api import camera_media_router
+            from smartsite_ai.ingestion.queue import PreviewFrameQueue
+            from smartsite_ai.runtime.media_preview import CameraPreviewObserver
+
+            frames = PreviewFrameQueue()
+            self._preview = CameraPreviewObserver(
+                stream.camera_external_id,
+                frames,
+                source_kind=source_kind,
+                is_streaming=lambda: self.state == "RUNNING",
+                clock=clock,
+                min_encode_interval_seconds=0.1,
+            )
         self._capture = ConfigurationCapture(
             ConfigurationSourceLease(source, stream.camera_external_id, source_kind=source_kind),
+            preview_frames=frames,
             clock=clock,
             stop_timeout=stop_timeout,
         )
@@ -100,6 +120,16 @@ class ConfigurationCaptureRuntime:
                 self._capture, service_token, worker_generation_id=worker_generation_id
             )
         )
+        if self._preview is not None:
+            self.app.include_router(
+                camera_media_router(
+                    {stream.camera_external_id: self._preview},
+                    service_token,
+                    worker_generation_ids={stream.camera_external_id: worker_generation_id},
+                    allow_overlay_v2=True,
+                    video_only=True,
+                )
+            )
         self._started = False
         self._stop_requested = False
 
@@ -118,8 +148,12 @@ class ConfigurationCaptureRuntime:
             return
         self._process_lease.acquire()
         try:
+            if self._preview is not None:
+                await self._preview.start()
             await self._capture.start()
         except BaseException:
+            if self._preview is not None:
+                await self._preview.stop()
             self._process_lease.release()
             raise
         self._started = True
@@ -127,6 +161,8 @@ class ConfigurationCaptureRuntime:
     async def stop(self) -> bool:
         self._stop_requested = True
         released = await self._capture.stop()
+        if self._preview is not None and not await self._preview.stop():
+            await self._preview.wait_for_release()
         if released:
             self._process_lease.release()
         return released

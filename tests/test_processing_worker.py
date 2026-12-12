@@ -372,6 +372,47 @@ async def test_worker_requires_configuration_before_opening_source(tmp_path: Pat
 
 
 @pytest.mark.anyio
+async def test_live_detector_recovers_on_next_frame_without_closing_capture(tmp_path: Path) -> None:
+    from smartsite_ai.inference.yolo import DetectorUnavailableError
+
+    attempts = []
+
+    class FailingDetector(FakeDetector):
+        async def detect(self, frame: FrameEnvelope) -> DetectionBatch:
+            attempts.append(frame.sequence_number)
+            if len(attempts) == 1:
+                raise DetectorUnavailableError("prediction failed")
+            assert not stream.stopped
+            return await super().detect(frame)
+
+    store = RegionConfigurationStore()
+    await store.apply(_configuration())
+    stream = FakeStream([_frame(0), _frame(1)])
+    stream.config = stream.config.model_copy(update={"is_live": True})
+    outbox = SqliteEventOutbox((tmp_path / "outbox.sqlite3").resolve())
+    async with BackendClient(
+        "http://backend:3000",
+        "token",
+        transport=httpx.MockTransport(lambda _: httpx.Response(500)),
+        max_retries=0,
+    ) as backend:
+        worker = HeadlessCameraProcessingWorker(
+            stream=stream,  # type: ignore[arg-type]
+            detector=FailingDetector(),
+            pipeline=RecordingPipeline(),
+            ppe_region_id=REGION_ID,
+            configurations=store,
+            outbox=outbox,
+            dispatcher=OutboxDispatcher(outbox, backend),
+        )
+        result = await worker.run()
+        assert attempts == [0, 1]
+        assert result.frames_processed == 1
+
+    assert stream.stopped is True
+
+
+@pytest.mark.anyio
 async def test_worker_stops_source_when_processing_fails(tmp_path: Path) -> None:
     class FailingDetector(FakeDetector):
         async def detect(self, frame: FrameEnvelope) -> DetectionBatch:

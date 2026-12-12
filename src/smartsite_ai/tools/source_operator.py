@@ -726,6 +726,7 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
             runtime = load_manifest_bytes(_read_document(profile.runtime_manifest, 65_536))
             capture_options = {}
             if runtime.cameras[0].assigned_configuration:
+                capture_options["live_video"] = True
                 capture_options["source_factory"] = lambda stream: GenerationBoundSource(
                     _opencv_source(stream), credential
                 )

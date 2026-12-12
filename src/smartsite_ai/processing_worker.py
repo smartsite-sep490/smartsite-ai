@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -26,6 +27,7 @@ from smartsite_ai.evidence.models import FrameBatchBindingError
 from smartsite_ai.evidence.protocol import EvidencePublisherProtocol
 from smartsite_ai.inference.models import DetectionBatch, NormalizedBoundingBox
 from smartsite_ai.inference.protocol import DetectorProtocol, EyeLandmarkExtractorProtocol
+from smartsite_ai.inference.yolo import DetectorUnavailableError
 from smartsite_ai.inference.yunet_eye_landmarks import extract_goggles_eye_landmarks_async
 from smartsite_ai.ingestion.browser_uplink import (
     BROWSER_PUSH_MAX_FUTURE_SKEW_SECONDS,
@@ -558,6 +560,18 @@ class HeadlessCameraProcessingWorker:
         last_tracked_captured_clock: datetime | None = None
         last_tracked_session_id: UUID | None = None
         last_tracked_sequence: int | None = None
+        detector_failures = 0
+
+        async def wait_for_detector() -> None:
+            nonlocal detector_failures
+            detector_failures += 1
+            if detector_failures == 1:
+                _LOGGER.warning("live detector unavailable; keeping capture active")
+            delay = min(4.0, 0.25 * 2 ** min(detector_failures - 1, 4))
+            await asyncio.sleep(delay * random.uniform(0.8, 1.0))
+            if self._tracked_capture is not None:
+                self._tracked_capture.credential.ensure_current(self._tracked_clock_now())
+
         try:
             while True:
                 if self._tracked_capture is not None and (
@@ -584,7 +598,14 @@ class HeadlessCameraProcessingWorker:
 
                 prefetched: _DetectedFrame | None = None
                 if detect_ahead_task is not None:
-                    prefetched = await detect_ahead_task
+                    try:
+                        prefetched = await detect_ahead_task
+                    except DetectorUnavailableError:
+                        if not self._stream.config.is_live:
+                            raise
+                        detect_ahead_task = None
+                        await wait_for_detector()
+                        continue
                     detect_ahead_task = None
                     if prefetched is None:
                         if self._live_staging_queue is not None:
@@ -624,8 +645,18 @@ class HeadlessCameraProcessingWorker:
                     # already be old on arrival over WAN; do not grant it a fresh local
                     # bridge interval while its predecessor waits for Backend admission.
                     frame_captured_clock = frame.captured_at
-                    await self._process_frame(frame)
+                    try:
+                        await self._process_frame(frame)
+                    except DetectorUnavailableError:
+                        if not self._stream.config.is_live or self._durably_committed:
+                            raise
+                        # _process_frame restored the pre-frame state. Never replay stale pixels.
+                        await wait_for_detector()
+                        continue
 
+                if detector_failures and not self._discard_frame:
+                    _LOGGER.info("live detector resumed after %d failures", detector_failures)
+                    detector_failures = 0
                 frame_sequence = getattr(frame_for_anchor, "sequence_number", None)
                 if (
                     self._tracked_capture is not None

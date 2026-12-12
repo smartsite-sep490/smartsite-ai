@@ -65,6 +65,7 @@ def camera_media_router(
     max_stream_seconds: float = 600,
     worker_generation_ids: Mapping[str, str] | None = None,
     allow_overlay_v2: bool = False,
+    video_only: bool = False,
 ) -> APIRouter:
     token = service_token.get_secret_value()
     if not 32 <= len(token) <= 4096 or not token.isascii() or any(c.isspace() for c in token):
@@ -163,29 +164,33 @@ def camera_media_router(
             else:
                 del active[camera]
 
-    @router.get("/v1/realtime/configuration-image", include_in_schema=False)
-    async def configuration_image(
-        observer: Annotated[CameraPreviewObserver, Depends(resolve)],
-    ) -> JSONResponse:
-        payload = observer.configuration_image()
-        if payload is None:
-            fail(503, "CONFIGURATION_IMAGE_UNAVAILABLE")
-        headers = dict(_HEADERS)
-        if observer.camera_external_id in generations:
-            headers["X-SmartSite-Worker-Generation"] = generations[observer.camera_external_id]
-        return JSONResponse(payload, headers=headers)
+    if not video_only:
 
-    @router.get("/v1/realtime/preview/latest", include_in_schema=False)
-    async def analysis_preview(
-        observer: Annotated[CameraPreviewObserver, Depends(resolve)],
-    ) -> JSONResponse:
-        frame = await observer.analysis.latest() if observer.analysis is not None else None
-        if frame is None:
-            fail(503, "ANALYZED_PREVIEW_UNAVAILABLE")
-        headers = dict(_HEADERS)
-        if observer.camera_external_id in generations:
-            headers["X-SmartSite-Worker-Generation"] = generations[observer.camera_external_id]
-        return JSONResponse({"sourceKind": observer.source_kind, "frame": frame}, headers=headers)
+        @router.get("/v1/realtime/configuration-image", include_in_schema=False)
+        async def configuration_image(
+            observer: Annotated[CameraPreviewObserver, Depends(resolve)],
+        ) -> JSONResponse:
+            payload = observer.configuration_image()
+            if payload is None:
+                fail(503, "CONFIGURATION_IMAGE_UNAVAILABLE")
+            headers = dict(_HEADERS)
+            if observer.camera_external_id in generations:
+                headers["X-SmartSite-Worker-Generation"] = generations[observer.camera_external_id]
+            return JSONResponse(payload, headers=headers)
+
+        @router.get("/v1/realtime/preview/latest", include_in_schema=False)
+        async def analysis_preview(
+            observer: Annotated[CameraPreviewObserver, Depends(resolve)],
+        ) -> JSONResponse:
+            frame = await observer.analysis.latest() if observer.analysis is not None else None
+            if frame is None:
+                fail(503, "ANALYZED_PREVIEW_UNAVAILABLE")
+            headers = dict(_HEADERS)
+            if observer.camera_external_id in generations:
+                headers["X-SmartSite-Worker-Generation"] = generations[observer.camera_external_id]
+            return JSONResponse(
+                {"sourceKind": observer.source_kind, "frame": frame}, headers=headers
+            )
 
     @router.get("/v1/realtime/video-stream", include_in_schema=False)
     async def video_stream(

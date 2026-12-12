@@ -426,7 +426,7 @@ async def _default_launcher(*args: str, env: Mapping[str, str], cwd: Path) -> Br
     return await asyncio.create_subprocess_exec(
         *args,
         cwd=str(cwd),
-        env=dict(env),
+        env={**env, "SMARTSITE_BROWSER_CHILD_DIAGNOSTICS": "1"},
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,

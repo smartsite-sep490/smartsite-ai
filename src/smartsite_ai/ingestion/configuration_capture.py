@@ -18,6 +18,7 @@ from smartsite_ai.configuration_image import (
     encode_configuration_image,
 )
 from smartsite_ai.ingestion.envelope import FrameEnvelope
+from smartsite_ai.ingestion.queue import PreviewFrameQueue
 from smartsite_ai.ingestion.source import FrameSource
 
 
@@ -89,9 +90,11 @@ class ConfigurationCapture:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         encoder: Callable[[FrameEnvelope], ConfigurationJpeg] = encode_configuration_image,
         stop_timeout: float = 2.0,
+        preview_frames: PreviewFrameQueue | None = None,
     ) -> None:
         if not math.isfinite(stop_timeout) or not 0 < stop_timeout <= 10:
             raise ValueError("Configuration stop budget must be bounded")
+        self._preview_frames = preview_frames
         self._lease = lease
         self._clock = clock
         self._encoder = encoder
@@ -148,6 +151,8 @@ class ConfigurationCapture:
         self._task = asyncio.create_task(self._run(), name="configuration-capture-owner")
 
     def _clear(self) -> None:
+        if self._preview_frames is not None:
+            self._preview_frames.clear()
         self._generation += 1
         self._latest = self._latest_time = self._pending = None
 
@@ -217,6 +222,8 @@ class ConfigurationCapture:
                     self._fail("frame_identity_invalid")
                     break
                 if self._fresh(frame.captured_at):
+                    if self._preview_frames is not None:
+                        self._preview_frames.put(frame)
                     self._pending = frame
                     self._ready.set()
                 else:

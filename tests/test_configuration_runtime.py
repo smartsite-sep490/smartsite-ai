@@ -353,3 +353,56 @@ def test_replay_requires_pacing_and_preserves_declared_kind_without_model_import
                 )
 
     asyncio.run(scenario())
+
+
+def test_assigned_live_capture_streams_without_model_and_rejects_unverified_access(tmp_path):
+    async def scenario():
+        generation = "4aec89c1-3426-4024-a0d6-fd3b24384d90"
+        runtime, source, builds = runtime_pair(
+            tmp_path, worker_generation_id=generation, live_video=True
+        )
+        video = "/v1/realtime/video-stream?cameraExternalId=camera-a&metadataVersion=2"
+        headers = {"Authorization": f"Bearer {TOKEN.get_secret_value()}"}
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(runtime.app), base_url="http://test"
+        ) as client:
+            assert (await client.get(video)).status_code == 401
+            assert (
+                await client.get(video.replace("camera-a", "other"), headers=headers)
+            ).status_code == 404
+            assert not builds
+            await runtime.start()
+            try:
+                source.items.put_nowait(frame())
+                await until(lambda: runtime._preview.latest() is not None)
+                assert (
+                    await client.get(
+                        PATH.replace("configuration-image", "preview/latest"), headers=headers
+                    )
+                ).status_code != 200
+
+                async def send_more():
+                    await asyncio.sleep(0.1)
+                    source.items.put_nowait(frame(1))
+                    await until(lambda: runtime._preview.latest()["sequenceNumber"] == "1")
+                    await asyncio.sleep(0.1)
+                    source.items.put_nowait(None)
+
+                response, _ = await asyncio.wait_for(
+                    asyncio.gather(client.get(video, headers=headers), send_more()), 4
+                )
+                assert response.status_code == 200
+                assert response.headers["X-SmartSite-Worker-Generation"] == generation
+                import json
+
+                packets = [json.loads(line) for line in response.text.splitlines()]
+                assert [(p["type"], p["sequenceNumber"]) for p in packets] == [
+                    ("media-frame", "0"),
+                    ("media-frame", "1"),
+                ]
+                assert source.connects == 1
+                assert (await client.get(video, headers=headers)).status_code == 503
+            finally:
+                await finish(runtime, source)
+
+    asyncio.run(scenario())

@@ -1539,6 +1539,8 @@ children; models, camera policies and continuity limits stay unchanged.
 The combined call returns a raw receipt plus an explicit sealed, pending or review-only outcome.
 Only an exact matched seal and a complete set of original part receipts commit a local predecessor,
 atomically with removing the pending frame. Network retries keep the same event IDs and bytes.
+Live staging can wait past the initial predecessor timeout only for an exact pending frame in
+the same generation and session. The earlier of the two original lease deadlines bounds this wait.
 A pending result cannot advance tracking, and a review-only result requires trusted source recovery.
 Keep the option off until the canonical contract, Backend and paired AI consumer have passed their
 release checks; protocol tests alone do not prove live video or inference performance.

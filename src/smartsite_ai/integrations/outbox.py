@@ -749,6 +749,33 @@ class SqliteEventOutbox:
             return None
         return expiry - _require_aware_utc(self._clock()).timestamp()
 
+    async def pending_predecessor_seconds(
+        self, credential: WorkerGenerationCredential, scope: str, sequence: str
+    ) -> float | None:
+        """Remaining original lease for this exact unresolved observation."""
+
+        def lookup() -> float | None:
+            with self._connect() as connection:
+                row = connection.execute(
+                    """SELECT min(expires_at) FROM tracked_frame_pending
+                    WHERE camera_id = ? AND generation_id = ? AND session_id = ?
+                      AND json_extract(references_json, '$.scopeSha256') = ?
+                      AND json_extract(references_json, '$.sequenceNumber') = ?""",
+                    (
+                        credential.camera_id,
+                        credential.worker_generation_id,
+                        credential.stream_session_id,
+                        scope,
+                        sequence,
+                    ),
+                ).fetchone()
+                return row[0] if row[0] is None else float(row[0])
+
+        await self.initialize()
+        async with self._lock:
+            expiry = await asyncio.to_thread(lookup)
+        return None if expiry is None else expiry - _require_aware_utc(self._clock()).timestamp()
+
     def _tracked_pending_expiry_sync(self, credential: WorkerGenerationCredential) -> float | None:
         with self._connect() as connection:
             row = connection.execute(

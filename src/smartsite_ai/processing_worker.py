@@ -1309,6 +1309,7 @@ class HeadlessCameraProcessingWorker:
                     source_frame=evidence_frame,
                     evidence_publisher=evidence_publisher,
                     predecessor_wait_seconds=tracked.predecessor_wait_seconds,
+                    allow_pending_wait=defer_staging,
                     poll_interval_seconds=self._delivery_interval_seconds,
                     before_enqueue=check_context,
                     on_staged=on_staged,

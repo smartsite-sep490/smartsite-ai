@@ -861,8 +861,10 @@ async def test_cancel_reconciles_shielded_enqueue_before_rolling_back_uncommitte
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("predecessor_wait_seconds", [1.10, 0.35])
 async def test_staging_timeout_rollback_and_queued_lease_bounded_by_credential(
     tmp_path: Path,
+    predecessor_wait_seconds: float,
 ) -> None:
     bundle, template, ctx, cred, scope, outbox, publisher = _tracked_setup(tmp_path, evidence=False)
     store = RegionConfigurationStore(allow_policy_v2=True)
@@ -964,7 +966,7 @@ async def test_staging_timeout_rollback_and_queued_lease_bounded_by_credential(
     # covered separately and are not under test here.
     seal_delay_seconds = 0.65
     pending_seconds = 1.75
-    predecessor_wait_seconds = 1.10
+    # The short wait expires before the seal, while the original lease is still valid.
     assert 3 * seal_delay_seconds > pending_seconds
     outbox2 = SqliteEventOutbox(
         tmp_path / "lease_ok.sqlite",

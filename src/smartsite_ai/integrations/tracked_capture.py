@@ -35,6 +35,7 @@ async def stage_tracked_capture(
     source_frame: FrameEnvelope | None = None,
     evidence_publisher: EvidencePublisherProtocol | None = None,
     predecessor_wait_seconds: float | None = None,
+    allow_pending_wait: bool = False,
     poll_interval_seconds: float = 0.25,
     before_enqueue: Callable[[], Awaitable[None]] | None = None,
     continuity_policy: FrameContinuityPolicy | None = None,
@@ -112,17 +113,38 @@ async def stage_tracked_capture(
             if wait_limit <= 0:
                 raise_if_lease_expired("Timed out waiting for the tracked predecessor")
                 raise TimeoutError("Timed out waiting for the tracked predecessor")
-            try:
-                async with asyncio.timeout(wait_limit):
-                    predecessor = await outbox.await_tracked_predecessor(
-                        scope_sha256,
-                        str(previous_sequence),
-                        poll_interval_seconds=poll_interval_seconds,
-                        before_retry=before_enqueue,
+            for attempt in range(2):
+                deadline = asyncio.timeout(wait_limit)
+                try:
+                    async with deadline:
+                        predecessor = await outbox.await_tracked_predecessor(
+                            scope_sha256,
+                            str(previous_sequence),
+                            poll_interval_seconds=poll_interval_seconds,
+                            before_retry=before_enqueue,
+                        )
+                    break
+                except TimeoutError:
+                    if not deadline.expired():
+                        raise
+                    message = "Timed out waiting for the tracked predecessor"
+                    raise_if_lease_expired(message)
+                    if attempt or not allow_pending_wait or lease_deadline is None:
+                        raise TimeoutError(message) from None
+                    remaining = await outbox.pending_predecessor_seconds(
+                        credential, scope_sha256, str(previous_sequence)
                     )
-            except TimeoutError:
-                raise_if_lease_expired("Timed out waiting for the tracked predecessor")
-                raise TimeoutError("Timed out waiting for the tracked predecessor") from None
+                    if remaining is None:
+                        # A receipt may have committed during the timeout.
+                        predecessor = await outbox.read_tracked_predecessor(
+                            scope_sha256, str(previous_sequence)
+                        )
+                        if predecessor is not None:
+                            break
+                        raise TimeoutError(message) from None
+                    wait_limit = min(remaining, lease_deadline - clock())
+                    if wait_limit <= 0:
+                        raise TimeoutError(message) from None
     parts, references = encode_complete_tracked_frame(
         tracked_delivery_frame(frame, confirmed_ppe_candidates),
         scope_sha256=scope_sha256,

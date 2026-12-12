@@ -602,7 +602,7 @@ class BackendClient:
                     "Backend browser frame read temporarily unavailable"
                 ) from None
             raise ValueError("Backend browser frame read failed") from None
-        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
             if _has_tls_error(exc):
                 raise ValueError("Backend browser frame read failed") from None
             raise TransientBrowserFrameReadError(

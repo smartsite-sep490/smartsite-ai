@@ -722,6 +722,7 @@ async def test_backend_browser_frame_retry_classification_and_tls_exclusion() ->
         assert isinstance(exc, TransientBrowserFrameReadError)
 
     for net_exc_factory in (
+        lambda req: httpx.RemoteProtocolError("peer disconnected", request=req),
         lambda req: httpx.ReadTimeout("timed out", request=req),
         lambda req: httpx.ConnectError("connection reset", request=req),
     ):

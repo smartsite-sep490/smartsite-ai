@@ -219,7 +219,32 @@ async def run_manifest(
             and all(camera.status == "configuration_checked" for camera in report.cameras)
             else 1
         )
-    return exit_code(report)
+    result = exit_code(report)
+    if (
+        result == 1
+        and browser_reader_assignment_file is not None
+        and os.environ.get("SMARTSITE_BROWSER_CHILD_DIAGNOSTICS") == "1"
+        and len(report.cameras) == 1
+    ):
+        # Only the private launcher consumes these codes. Keep stdout/stderr private.
+        camera = report.cameras[0]
+        if camera.reason_code == "SOURCE_STREAM_ERROR":
+            return {
+                "timeout": 71,
+                "authentication_failed": 72,
+                "read_error": 73,
+                "connection_error": 74,
+                "frame_integrity_error": 75,
+                "session_sequence_error": 76,
+                "connection_closed_eof": 77,
+                "shutdown_timeout": 78,
+            }.get(camera.source_error_reason or "", 70)
+        return {
+            "SOURCE_NO_PROCESSABLE_FRAME": 79,
+            "TRACKED_POLICY_REQUIRED": 80,
+            "TRACKED_CONTEXT_MISMATCH": 81,
+        }.get(camera.reason_code or "", 82 if not report.model_loaded else 83)
+    return result
 
 
 async def _run_manifest_report(

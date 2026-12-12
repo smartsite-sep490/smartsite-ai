@@ -537,3 +537,19 @@ The private physical-camera `runtime-outcome.json` retains a fixed `reasonCode` 
 (policy/wire mismatch), or `TRACKED_CONTEXT_MISMATCH` (tracked delivery context mismatch).
 The latter two do not establish an RTSP/network failure. These diagnostics contain no
 exception messages or source URLs and do not alter retries, authorization or model behavior.
+
+### Browser worker failure diagnosis
+
+The private browser launcher enables numeric failure categories for the one-camera
+runtime. Inspect the local lifecycle event for the exact camera and generation.
+Stream failure codes are 70 (unclassified), 71 (timeout), 72 (authentication),
+73 (read), 74 (connection), 75 (frame integrity), 76 (sequence), 77 (end of stream)
+and 78 (shutdown timeout). Code 79 means no processable frame, 80 missing tracked
+policy, 81 tracked context mismatch, 82 another failure before model load and 83
+another failure after model load. Code 1 remains possible before a camera report
+exists. Codes do not authorize a restart. The normal CLI and RTSP exit codes
+are unchanged. Never collect raw child output to diagnose these failures.
+
+A remote protocol disconnect while fetching a browser frame uses the existing
+bounded transient recovery path. Authorization failures and invalid frame data
+remain terminal.

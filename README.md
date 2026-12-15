@@ -1639,7 +1639,9 @@ positives before connecting this option to a shared camera runtime.
 After three strong observations of one isolated moving person, a single empty
 frame can retain the numeric overlay ID on return when ordinary IoU matching
 fails. The return must follow the measured movement within 500 ms. In live
-workers, overlap alone cannot restore an ID. If the old centre still fits
+workers, overlap alone cannot restore an ID. Both consecutive centre shifts must agree in direction on at least one axis
+and each must project beyond the stationary tolerance on that axis.
+If the old centre still fits
 inside the predicted tolerance on both axes, start a new ID. This trades
 numeric continuity for stationary subjects for safer reassociation. No box is
 emitted during absence. Evidence starts a fresh segment on return. A track

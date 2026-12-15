@@ -52,14 +52,23 @@ class _MutableTrack:
         last = (t2 - t1).total_seconds()
         if not (0 < first <= 0.25 and 0 < last <= 0.25 and 0 < gap <= min(0.5, 3 * last)):
             return False
-        # If the previous centre still lies within the prediction tolerance,
-        # a stationary replacement is indistinguishable from this track.
+        # Both measured centre velocities must independently distinguish the
+        # return from a stationary replacement along the same axis. A single
+        # jump after a pause or reversal can pass the edge jitter check below.
         tolerance = 0.12
-        if all(
-            abs((getattr(c, lo) + getattr(c, hi)) - (getattr(b, lo) + getattr(b, hi))) * gap / last
-            <= 2 * tolerance * (getattr(c, hi) - getattr(c, lo))
-            for lo, hi in (("x1", "x2"), ("y1", "y2"))
-        ):
+        for lo, hi in (("x1", "x2"), ("y1", "y2")):
+            start, middle, end = (
+                (getattr(sample, lo) + getattr(sample, hi)) / 2 for sample in (a, b, c)
+            )
+            previous_shift = (middle - start) * gap / first
+            latest_shift = (end - middle) * gap / last
+            limit = tolerance * (getattr(c, hi) - getattr(c, lo))
+            if (
+                previous_shift * latest_shift > 0
+                and min(abs(previous_shift), abs(latest_shift)) > limit
+            ):
+                break
+        else:
             return False
         for edge, span in (
             ("x1", c.x2 - c.x1),

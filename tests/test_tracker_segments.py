@@ -337,3 +337,15 @@ def test_live_dropout_preserves_only_motion_id_on_clear_trajectory():
     )
     assert report.identity_switches == report.track_subject_changes == 0
     assert report.fragments_after_miss == report.unmatched_samples == 1
+
+
+@pytest.mark.parametrize("first_x", [0.2, 0.203])
+def test_live_dropout_requires_two_aligned_displacements(first_x):
+    tracker = IoUPersonTracker(require_motion_after_dropout=True, max_missed_frames=1)
+    # A stationary or reversing prefix followed by one jump is not a trajectory.
+    for seq, x in enumerate((first_x, 0.2, 0.216), 1):
+        before = tracker.update(moving(seq, x))
+    assert not tracker.update(moving(4)).persons
+    returned = tracker.update(moving(5, 0.248))
+    assert returned.persons[0].track_id != before.persons[0].track_id
+    assert claim(returned).segment_id != claim(before).segment_id

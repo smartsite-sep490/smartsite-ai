@@ -185,6 +185,7 @@ class PreviewFrameQueue:
     def __init__(self) -> None:
         self._current = BoundedFrameQueue(maxsize=1)
         self._revision = 0
+        self._session_id: str | None = None
         self._closed = False
         self._enqueued_count = 0
         self._dequeued_count = 0
@@ -193,6 +194,11 @@ class PreviewFrameQueue:
     @property
     def revision(self) -> int:
         return self._revision
+
+    @property
+    def session_id(self) -> str | None:
+        """Latest source session admitted, including frames waiting for encoding."""
+        return self._session_id
 
     @property
     def is_closed(self) -> bool:
@@ -212,6 +218,7 @@ class PreviewFrameQueue:
 
     def put(self, frame: FrameEnvelope) -> FrameEnvelope | None:
         dropped = self._current.put(frame)
+        self._session_id = str(frame.session_id)
         self._enqueued_count += 1
         self._dropped_count += int(dropped is not None)
         return dropped
@@ -221,6 +228,7 @@ class PreviewFrameQueue:
 
     def clear(self) -> None:
         self._revision += 1
+        self._session_id = None
         previous = self._current
         if not self._closed:
             self._current = BoundedFrameQueue(maxsize=1)

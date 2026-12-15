@@ -209,3 +209,42 @@ async def test_preview_rebinds_while_previous_connection_is_in_time_wait() -> No
             port=port,
             on_bound=on_bound,
         )
+
+
+@pytest.mark.anyio
+async def test_preview_startup_timeout_drains_stuck_server_and_releases_port(monkeypatch):
+    from smartsite_ai.runtime import media_host
+
+    entered = asyncio.Event()
+    drained = asyncio.Event()
+    release = asyncio.Event()
+    ports = []
+
+    async def stalled(self, sockets):
+        ports.append(sockets[0].getsockname()[1])
+        entered.set()
+        try:
+            await release.wait()
+        finally:
+            drained.set()
+
+    async def forbidden():
+        raise AssertionError("Cannot launch a camera before HTTP startup")
+
+    monkeypatch.setattr(media_host._MediaServer, "serve", stalled)
+    plan = RuntimePlan(forbidden, forbidden, forbidden, lambda _: ())
+    host = asyncio.create_task(
+        run_with_camera_preview(plan, {}, SecretStr("x" * 32), host="127.0.0.1", port=0)
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        done, _ = await asyncio.wait({host}, timeout=3)
+        assert host in done
+        with pytest.raises(TimeoutError):
+            await host
+        assert drained.is_set()
+        with socket.socket() as replacement:
+            replacement.bind(("127.0.0.1", ports[0]))
+    finally:
+        release.set()
+        await asyncio.gather(host, return_exceptions=True)

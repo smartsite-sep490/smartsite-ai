@@ -535,6 +535,125 @@ async def test_video_stream_optin_rejects_replay_ahead_and_cross_session_metadat
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("stage", "buffered", "skew", "failure"),
+    [
+        ("legacy", False, False, None),
+        ("TRACKED_ANALYSIS", False, False, None),
+        ("PRELIMINARY_OBJECT_PREVIEW", False, False, None),
+        ("TRACKED_ANALYSIS", True, False, None),
+        ("TRACKED_ANALYSIS", True, True, None),
+        *[
+            (stage, False, False, failure)
+            for stage in ("legacy", "TRACKED_ANALYSIS", "PRELIMINARY_OBJECT_PREVIEW")
+            for failure in ("stall", "unavailable", "oom")
+        ],
+    ],
+)
+async def test_stream_discards_metadata_retired_during_lookup(
+    monkeypatch, stage, buffered, skew, failure
+):
+    now = datetime.now(UTC)
+    queue = PreviewFrameQueue()
+
+    async def current(_item: AnalysisFrame) -> bool:
+        return True
+
+    camera = "CAM-GATE-01"
+    analysis = AnalysisPreviewObserver(camera, current=current, clock=lambda: now)
+    raw = CameraPreviewObserver(
+        camera,
+        queue,
+        source_kind="LIVE",
+        is_streaming=lambda: True,
+        clock=lambda: now,
+        encoder=encoded,
+        analysis=analysis,
+    )
+    version = 1 if stage == "legacy" else 2
+    first = make_test_frame("first", 10, camera_external_id=camera, captured_at=now)
+    replacement = make_test_frame("next", 0, camera_external_id=camera, captured_at=now)
+    old_id = str(first.session_id)
+    new_id = str(replacement.session_id)
+    invalidated = []
+
+    async def delayed_lookup(**kwargs):
+        if kwargs["expected_session_id"] != old_id:
+            if failure and kwargs["after_sequence"] < 0:
+                return {
+                    "type": "overlay-metadata",
+                    "overlayVersion": version,
+                    "sourceKind": "LIVE",
+                    "cameraExternalId": camera,
+                    "sessionId": new_id,
+                    "sequenceNumber": "0",
+                    "capturedAt": encoded(replacement)["capturedAt"],
+                    **({"overlayStage": stage} if version == 2 else {}),
+                }
+            return None
+        queue.put(replacement)
+        if failure == "stall":
+            await asyncio.Event().wait()
+        if failure == "unavailable":
+            raise RuntimeError("analysis worker unavailable")
+        if failure == "oom":
+            raise MemoryError("overlay allocation failed")
+        await until(lambda: (raw.latest() or {}).get("sessionId") == new_id)
+        monkeypatch.setattr(analysis, "invalidate_tracked_stage", lambda: invalidated.append(True))
+        return {
+            "type": "overlay-metadata",
+            "overlayVersion": version,
+            "sourceKind": "LIVE",
+            "cameraExternalId": camera,
+            "sessionId": old_id,
+            "sequenceNumber": "10",
+            "capturedAt": (now - timedelta(seconds=1)).isoformat()
+            if skew
+            else encoded(first)["capturedAt"],
+            **({"overlayStage": stage} if version == 2 else {}),
+        }
+
+    method = {
+        "legacy": "latest_metadata",
+        "TRACKED_ANALYSIS": "latest_tracked_metadata_v2",
+        "PRELIMINARY_OBJECT_PREVIEW": "latest_preliminary_metadata_v2",
+    }[stage]
+    monkeypatch.setattr(analysis, method, delayed_lookup)
+    app = FastAPI()
+    app.include_router(
+        camera_media_router(
+            {camera: raw}, SecretStr("x" * 32), max_stream_seconds=0.3, allow_overlay_v2=True
+        )
+    )
+    await raw.start()
+    try:
+        queue.put(first)
+        await until(lambda: raw.latest() is not None)
+        if buffered:
+            queue.put(first.model_copy(update={"sequence_number": 11}))
+            await until(lambda: (raw.latest() or {}).get("sequenceNumber") == "11")
+            monkeypatch.setattr(analysis, "pending_tracked_identity", lambda: (old_id, 10))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            res = await client.get(
+                f"/v1/realtime/video-stream?cameraExternalId={camera}&metadataVersion={version}",
+                headers={"Authorization": "Bearer " + "x" * 32},
+            )
+        assert res.status_code == 200
+        packets = [json.loads(line) for line in res.text.splitlines()]
+        assert not invalidated
+        assert packets[0]["sequenceNumber"] == "10"
+        expected = [("media-frame", old_id), ("media-frame", new_id)]
+        if failure:
+            expected.append(("overlay-metadata", new_id))
+            assert packets[-1]["sequenceNumber"] == "0"
+        assert [(p["type"], p["sessionId"]) for p in packets] == expected
+    finally:
+        await raw.stop()
+
+
+@pytest.mark.anyio
 async def test_video_stream_optin_handles_independent_cadence_and_session_switch() -> None:
     now = datetime.now(UTC)
     queue = PreviewFrameQueue()

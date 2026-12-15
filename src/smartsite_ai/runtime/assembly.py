@@ -540,7 +540,11 @@ def assemble_sessions(
                 current = await store.get_active_configuration(item.frame.camera_external_id)
                 return current is item.configuration and stream.owns_current_frame(item.frame)
 
-            analysis = AnalysisPreviewObserver(camera.camera_external_id, current=current_analysis)
+            analysis = AnalysisPreviewObserver(
+                camera.camera_external_id,
+                current=current_analysis,
+                owns_frame=stream.owns_current_frame,
+            )
             preliminary_worker = None
             if (
                 preliminary_object_preview

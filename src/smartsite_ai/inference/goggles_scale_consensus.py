@@ -38,7 +38,7 @@ class DistanceDetailDetector:
         digest = hashlib.sha256(
             json.dumps(
                 [
-                    "nov26-distance-v11",
+                    "nov26-distance-v12",
                     sorted(self._negative),
                     raw.model_artifact_id,
                     raw.model_version,
@@ -66,7 +66,7 @@ class DistanceDetailDetector:
                 d.class_id in self._negative
                 and not any(
                     other.class_id in (d.class_id, self._negative[d.class_id])
-                    and bounding_box_iou(d.bounding_box, other.bounding_box) > 0
+                    and _blocks_recovery(d, other)
                     for other in raw.detections
                 )
                 and not any(
@@ -91,10 +91,7 @@ class DistanceDetailDetector:
                     opposite = self._negative[d.class_id]
                     if any(
                         other.class_id in (opposite, d.class_id)
-                        and any(
-                            bounding_box_iou(other.bounding_box, b.bounding_box) > 0
-                            for b in (d, paired[0])
-                        )
+                        and any(_blocks_recovery(b, other) for b in (d, paired[0]))
                         for other in (
                             *raw.detections,
                             *(r for r in first + second if r.class_id == opposite),
@@ -155,7 +152,7 @@ class DistanceDetailDetector:
                     if rows[i] == direct:
                         continue
                     refined = _refine_direct(
-                        i, original, tight, first, self._negative[direct.class_id]
+                        i, original, tight, first, self._negative[direct.class_id], tight_view=True
                     )
                     if (
                         refined != direct
@@ -186,7 +183,7 @@ class DistanceDetailDetector:
         return DetectionBatch.from_frame(
             frame,
             model_artifact_id="nov26-distance",
-            model_version="v11",
+            model_version="v12",
             model_sha256=digest,
             detections=tuple(rows),
         )
@@ -283,12 +280,29 @@ def _only_pixel_contact(
     return touched
 
 
+def _blocks_recovery(candidate: NormalizedDetection, other: NormalizedDetection) -> bool:
+    a, b = candidate.bounding_box, other.bounding_box
+    overlap = bounding_box_iou(a, b)
+    if overlap == 0:
+        return False
+    # Two gloves may touch. Keep the veto for nested duplicates, contrary
+    # evidence and eyewear, even for a sliver of overlap.
+    if candidate.class_id == other.class_id == 1 and overlap <= 0.10:
+        intersection = (min(a.x2, b.x2) - max(a.x1, b.x1)) * (min(a.y2, b.y2) - max(a.y1, b.y1))
+        return intersection > 0.25 * min(
+            (a.x2 - a.x1) * (a.y2 - a.y1), (b.x2 - b.x1) * (b.y2 - b.y1)
+        )
+    return True
+
+
 def _refine_direct(
     index: int,
     rows: tuple[NormalizedDetection, ...],
     first: list[NormalizedDetection],
     second: list[NormalizedDetection],
     opposite: int,
+    *,
+    tight_view: bool = False,
 ) -> NormalizedDetection:
     direct = rows[index]
     matches = _matching(direct, first)
@@ -309,6 +323,9 @@ def _refine_direct(
     # Twice the linear resolution gives four times the sampled area. Use
     # the area gain only for stronger unique matches, never for the score.
     gain = 4 if detail.confidence > direct.confidence else 2
+    if tight_view and direct.class_id == 4:
+        # A 3/8 crop samples about seven times the area for tiny eyewear.
+        gain = 7 if detail.confidence > direct.confidence else 3
     detail_weight = gain * detail.confidence
     weight = detail_weight / (detail_weight + direct.confidence)
     fused = NormalizedBoundingBox(

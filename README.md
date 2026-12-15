@@ -1684,7 +1684,10 @@ exactly one harness proposal scoring at least 0.40. Where a full-frame
 anchor exists it must match this harness at IoU ≥ 0.50. These checks use
 only the current frame and do not establish attachment or worker identity.
 
-Paired detail v20 in offline `earlyHookDetail` mode allows one more
+Paired detail v21 rechecks clipped center harness proposals even at high
+confidence. The complete second observation must match at IoU ≥ 0.85.
+The 12% source size limit now applies to both hook views.
+Offline `earlyHookDetail` mode allows one more
 same-frame crop on a side pass. A single full-frame harness and exactly
 one complete hook hint (0.40 to below 0.50, at most 12% on each source
 axis) crossing its edge are required. The centered 22.5% view must return
@@ -1742,6 +1745,10 @@ enabling it on any live source.
 Omit the option to restore the prior four-corner path. Both options default
 to false. The prompt digest and detail mode are part of the composed hash.
 
+Distance v12 permits a second glove confirmed in both crops next to an
+existing glove at IoU ≤ 0.10 with at most 25% of the smaller box covered.
+Contrary observations still veto recovery. Tight 3/8 eyewear crops carry
+more coordinate weight only for corroborated boxes, with no score boost.
 Distance v11 blends the two refined coordinates equally when a unique
 tight match agrees with the first refinement but scores lower. It keeps
 the direct class and confidence, adds no inference calls and uses no

@@ -670,9 +670,16 @@ class PresentOnlyObjectSupplementDetector:
                     y = max(0, min(h - th, round(((target.y1 + target.y2) * h - th) / 2)))
                     batch = await inspect_tile(x, y, tw, th)
                     checks = [row for row in batch.detections if row.class_id == 2]
+                    if len(checks) != 1:
+                        return []
+                    confirmed_hook = project(checks[0].bounding_box)
                     if (
-                        len(checks) != 1
-                        or bounding_box_iou(target, project(checks[0].bounding_box)) < 0.75
+                        max(
+                            confirmed_hook.x2 - confirmed_hook.x1,
+                            confirmed_hook.y2 - confirmed_hook.y1,
+                        )
+                        > 0.12
+                        or bounding_box_iou(target, confirmed_hook) < 0.75
                     ):
                         return []
                     # The normal side pass below independently requires a
@@ -854,7 +861,7 @@ class PresentOnlyObjectSupplementDetector:
                     return belt
 
                 proposal = single_belt(batch)
-                if proposal is not None and proposal.confidence < 0.5:
+                if proposal is not None and not center_evidence(proposal):
                     b = proposal.bounding_box
                     clipped_x = min(b.x1, 1 - b.x2) * tw <= 1
                     clipped_y = min(b.y1, 1 - b.y2) * th <= 1
@@ -1007,7 +1014,7 @@ class PresentOnlyObjectSupplementDetector:
         }
         if self._fall_gear_detail:
             if self._early_hook_detail:
-                provenance["earlyHookDetail"] = "side-recheck-225-v20"
+                provenance["earlyHookDetail"] = "side-recheck-225-v21"
             provenance["fallGearDetail"] = (
                 "paired-corners-625-500-sides-330-center-625-375-seam-v19"
                 if self._paired_hook_detail

@@ -444,9 +444,13 @@ def test_distant_tight_localization_is_only_a_refinement(cid, name, case):
     assert len(result.detections) == 1
     found = result.detections[0]
     assert found.confidence == observed.confidence
-    assert found.bounding_box.x1 == pytest.approx(
-        0.45 + {"agree": -0.0025, "negative": 0}.get(case, 0.01) * 6 / 7
-    )
+    if case == "agree" and cid == 4:
+        # Only a corroborated tight eyewear view gets the 3/8 crop weight.
+        assert found.bounding_box.x1 == pytest.approx(0.45 - 0.0025 * 21 / 23)
+    else:
+        assert found.bounding_box.x1 == pytest.approx(
+            0.45 + {"agree": -0.0025, "negative": 0}.get(case, 0.01) * 6 / 7
+        )
 
 
 def test_tight_crop_cannot_expand_into_an_adjacent_vetoed_glove():
@@ -514,3 +518,33 @@ def test_less_confident_tight_match_preserves_first_crop_localization(cid, name)
     assert localized.class_id == cid
     assert 0.45 < localized.bounding_box.x1 < 0.4586
     assert len(raw.seen) == 3
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_distinct_glove_pair_beside_direct_hand_requires_clear_negative_evidence(blocked):
+    from smartsite_ai.inference.goggles_scale_consensus import DistanceDetailDetector
+
+    source = frame().model_copy(
+        update={"width": 640, "height": 640, "payload": bytes(640 * 640 * 3)}
+    )
+    direct = det(1, "gloves", (0.35, 0.45, 0.46, 0.55), 0.9)
+    other = det(1, "gloves", (0.4, 0.4, 0.6, 0.6), 0.8)
+    second = det(1, "gloves", (0.42, 0.42, 0.58, 0.58), 0.9)
+    negative = det(8, "no_gloves", (0.57, 0.45, 0.61, 0.55))
+    raw = ScriptedDetector([(direct,), (other,), (second, negative) if blocked else (second,)])
+    rows = asyncio.run(DistanceDetailDetector(raw).detect(source)).detections
+    assert rows[0] == direct
+    assert len(rows) == (1 if blocked else 2)
+
+
+def test_nested_glove_cannot_be_recovered_as_a_second_hand():
+    from smartsite_ai.inference.goggles_scale_consensus import DistanceDetailDetector
+
+    source = frame().model_copy(
+        update={"width": 640, "height": 640, "payload": bytes(640 * 640 * 3)}
+    )
+    direct = det(1, "gloves", (0.3, 0.3, 0.7, 0.7), 0.9)
+    nested = det(1, "gloves", (0.4, 0.4, 0.6, 0.6), 0.8)
+    raw = ScriptedDetector([(direct,), (nested,)])
+    assert asyncio.run(DistanceDetailDetector(raw).detect(source)).detections == (direct,)
+    assert len(raw.seen) == 2

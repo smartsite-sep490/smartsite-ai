@@ -2434,7 +2434,8 @@ async def test_seam_candidate_needs_strong_second_view(score, secondary, expecte
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("clipped_again", [True, False])
-async def test_clipped_center_belt_needs_complete_recentered_confirmation(clipped_again):
+@pytest.mark.parametrize("score", [0.43, 0.81])
+async def test_clipped_center_belt_needs_complete_recentered_confirmation(clipped_again, score):
     frame = _frame(1, datetime(2026, 12, 6, tzinfo=UTC)).model_copy(
         update={
             "width": 400,
@@ -2454,7 +2455,7 @@ async def test_clipped_center_belt_needs_complete_recentered_confirmation(clippe
                 return await FakeDetector(()).detect(source)
             belt = HARNESS_DET.model_copy(
                 update={
-                    "confidence": 0.43,
+                    "confidence": score,
                     "bounding_box": box(
                         x1=0 if w == 150 or clipped_again else (123 - origin) / w,
                         x2=(185 - origin) / w,
@@ -2481,7 +2482,9 @@ async def test_clipped_center_belt_needs_complete_recentered_confirmation(clippe
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("case", ["confirmed", "weak", "shifted", "duplicate", "clipped"])
+@pytest.mark.parametrize(
+    "case", ["confirmed", "weak", "shifted", "duplicate", "clipped", "oversize"]
+)
 async def test_side_proposal_needs_unique_strong_recheck_on_same_frame(case):
     frame = _frame(1, datetime(2026, 12, 6, tzinfo=UTC)).model_copy(
         update={"width": 400, "height": 400, "payload": bytes(480000)}
@@ -2497,13 +2500,17 @@ async def test_side_proposal_needs_unique_strong_recheck_on_same_frame(case):
                 return await FakeDetector(()).detect(source)
             primary = source.width == 132
             lo, hi = (0.40, 0.60) if primary else (0.35, 0.65)
+            if case == "oversize":
+                lo, hi = (0.33, 0.67) if primary else (0.22, 0.78)
             y = 0.0 if primary and case == "clipped" else lo
             if not primary and case == "shifted":
                 y += 0.1
             hook = HOOK_DET.model_copy(
                 update={
                     "bounding_box": type(HOOK_DET.bounding_box)(x1=lo, y1=y, x2=hi, y2=hi),
-                    "confidence": 0.46 if primary or case == "weak" else 0.78,
+                    "confidence": 0.46
+                    if primary or case == "weak"
+                    else (0.95 if case == "oversize" else 0.78),
                 }
             )
             rows = (hook, hook) if case == "duplicate" and not primary else (hook,)

@@ -109,3 +109,27 @@ def test_pinned_detector_backpropagates_only_reviewed_backgrounds():
     assert (scores.grad[0, 1] > 0).all()
     assert not scores.grad[0, 0].any()
     assert not scores.grad[1].any()
+
+
+def test_distant_hook_in_harness_photo_keeps_belt_background_without_penalizing_other_hooks():
+    torch = pytest.importorskip("torch")
+    logits = torch.zeros(1, 3, 2, requires_grad=True)
+    targets = torch.tensor([[[0.95, 0.0], [0.0, 0.9], [0.0, 0.0]]])
+    loss = fall_gear_bce(logits, targets, ["harness_with_connectors"])
+    loss.sum().backward()
+    assert logits.grad[0, 0, 0] < 0
+    assert not logits.grad[0, 1:, 0].any()
+    assert logits.grad[0, 1, 1] < 0
+    assert (logits.grad[0, [0, 2], 1] > 0).all()
+
+
+def test_reviewed_belt_on_incomplete_scene_does_not_create_background_gradients():
+    torch = pytest.importorskip("torch")
+    logits = torch.zeros(1, 3, 2, requires_grad=True)
+    targets = torch.tensor([[[0.0, 0.95], [0.0, 0.9], [0.0, 0.0]]])
+    fall_gear_bce(logits, targets, ["partial_harness"]).sum().backward()
+    assert not logits.grad[0, :, 0].any()
+    assert (logits.grad[0, :2, 1] < 0).all()
+    assert logits.grad[0, 2, 1] == 0
+    with pytest.raises(ValueError):
+        fall_gear_bce(logits, targets.flip(-1), ["partial_harness"])

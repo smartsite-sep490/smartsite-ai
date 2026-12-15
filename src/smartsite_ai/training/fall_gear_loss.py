@@ -9,18 +9,24 @@ from typing import TYPE_CHECKING, Literal
 if TYPE_CHECKING:
     from torch import Tensor
 
-Scope = Literal["connector", "harness", "negative", "composite"]
+Scope = Literal[
+    "connector", "harness", "negative", "composite", "harness_with_connectors", "partial_harness"
+]
 
 # Columns are local detector IDs in the order Hook, Harness.
 _LABELLED = {
+    "partial_harness": (False, True),
     "connector": (True, False),
     "harness": (False, True),
+    "harness_with_connectors": (True, True),
     "negative": (False, False),
     "composite": (True, False),
 }
 _BACKGROUND = {
+    "partial_harness": (False, False),
     "connector": (False, False),
     "harness": (False, True),
+    "harness_with_connectors": (False, True),
     "negative": (True, True),
     "composite": (True, False),
 }

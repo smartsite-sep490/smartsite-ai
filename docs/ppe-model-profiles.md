@@ -20,13 +20,48 @@ Provide an exact training-path inventory, disable all multi-image augmentation
 and call `make_fall_gear_loss(model, inventory)` on the unwrapped model after
 trainer setup. Assign the returned criterion before processing any batch.
 Original partial connector labels supervise positive hook anchors only.
-Composites need an exhaustively checked hook background. Harness samples must
+Composites need an exhaustively checked hook background. Ordinary harness samples must
 be exhaustive for harnesses. A negative must be checked for both classes.
 
-Eight local fine-tunes remain quarantined. Trial 7 matched 549/704 harness
+| Additional offline scope | Positive terms | Background terms |
+| --- | --- | --- |
+| harness_with_connectors | Hook and harness | Harness only |
+| partial_harness | Harness only | None |
+
+Use the first scope to add sparse connector annotations to a fully labelled
+harness photo. Use the second for incompletely annotated harness scenes.
+Keep the existing boxes when adding newly identified targets. An unmatched
+detector proposal can be a missing annotation. Review it before treating it
+as background, and keep evaluation images out of training.
+
+The first eight local fine-tunes remain quarantined. Trial 7 matched 549/704 harness
 boxes on 440 development photos with 58 unmatched predictions, compared with
 546 and 48 from the native specialist at confidence 0.50 and match IoU 0.50.
 It recovered one of four provisional wide-frame connector targets at 640.
 Trial 8 matched two but lost both at 960. These small development probes do
 not establish field accuracy. Require independent, exhaustively labelled
 distance clips and license review before promotion. No runtime profile changes.
+
+### Mixed-scope follow-up on local development images
+
+Trial 9 added provisional connector boxes on 19 existing training photos
+selected from 475 training scenes, with five sampling slots each. Eighteen
+of these boxes span less than 15% on both axes. Trial 10 also repaired seven
+partially annotated harness scenes and added eight provisional harness
+background crops from the training split. No validation crops were trained.
+Both started from the native two-class parent, AdamW, seed 2305, three epochs,
+640 px, batch 8, lr0 0.0001, first ten layers frozen. RTX 4060 Laptop, Torch
+2.14.0+cu126 and Ultralytics 8.4.155. No modification to core weights.
+
+| Final checkpoint | Hook targets /7 at 640,960 | Other wide /4 at 640,960 | Hook boxes on 30 confusers at 640 | Harness matches /704 at 640 | Unmatched harness predictions |
+| --- | --- | --- | --- | --- | --- |
+| Native parent | 0,0 | 0,0 | 5 | 546 | 48 |
+| Trial 9 | 3,3 | 2,1 | 5 | 555 | 55 |
+| Trial 10 | 6,6 | 2,1 | 6 | 553 | 58 |
+
+The seven new provisional validation targets are one per real image, including
+five below 15% on both axes. They are not seven independent sites. Trial 10
+also produced seven unmatched hook predictions at 640 on these images, some
+covering a much larger assembly. Labels are incomplete. At 0.50 confidence,
+0.45 NMS IoU and 0.50 matching IoU the new trials improve target recovery but
+increase unmatched harness predictions. Neither is approved for runtime use.

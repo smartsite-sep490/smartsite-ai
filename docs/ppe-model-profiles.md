@@ -65,3 +65,21 @@ also produced seven unmatched hook predictions at 640 on these images, some
 covering a much larger assembly. Labels are incomplete. At 0.50 confidence,
 0.45 NMS IoU and 0.50 matching IoU the new trials improve target recovery but
 increase unmatched harness predictions. Neither is approved for runtime use.
+
+### Hard negatives and checkpoint averaging (local, 2026-12-16)
+
+Trial 11 added 27 background crops and 32 hook confusers from training
+images to a three-epoch two-class fine-tune (640 px, seed 2305, freeze 10).
+Trial 12 averaged the floating-point state of trials 10 and 11 equally.
+The same development samples and thresholds above were reused.
+
+| Candidate | Hook targets /7 at 640,960 | Other wide /4 at 640,960 | Hook / harness boxes on 30 confusers at 640 | Harness matches /704 | Small harness matches /290 | Unmatched harness predictions |
+| --- | --- | --- | --- | --- | --- | --- |
+| Trial 10 | 6,6 | 2,1 | 6 / 4 | 553 | 184 | 58 |
+| Trial 11 | 4,5 | 2,0 | 3 / 4 | 561 | 191 | 67 |
+| Trial 12 | 5,6 | 2,1 | 5 / 5 | 565 | 195 | 63 |
+
+Reject both candidates for promotion. Fewer hook boxes on confusers at
+640 came with lower hook recall on the seven photos and more unmatched
+harness boxes on 440 validation images. Partially labeled photos cannot
+establish precision. Keep the existing helmet and vest paths unchanged.

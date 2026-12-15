@@ -11,3 +11,22 @@ PPE association requires one observable person owner. Ambiguous or contradictory
 This extraction preserves current partitioned and generation-bound delivery flags, original credentials/context, event identity guards and captured subject lifecycle. Their existing defaults and operational gates do not change. The single-camera legacy CLI and diagnostic realtime preview retain their existing profile behavior; expanded operation uses the manifest path above.
 
 Source tests use fake detections, manifests and artifact documents. Real-model quality, wearing qualification, camera latency, physical tracking, live notifications and production deployment require separate evidence. The held head-position heuristic, model warmup, preview/media, capture recovery, Face HTTP and supervisor binding from the original aggregate PR are separate source units.
+
+## M5 offline hook and harness training
+
+Use the opt-in criterion from `smartsite_ai.training.fall_gear_loss` only for
+the local two-class specialist with hook at index 0 and harness at index 1.
+Provide an exact training-path inventory, disable all multi-image augmentation
+and call `make_fall_gear_loss(model, inventory)` on the unwrapped model after
+trainer setup. Assign the returned criterion before processing any batch.
+Original partial connector labels supervise positive hook anchors only.
+Composites need an exhaustively checked hook background. Harness samples must
+be exhaustive for harnesses. A negative must be checked for both classes.
+
+Eight local fine-tunes remain quarantined. Trial 7 matched 549/704 harness
+boxes on 440 development photos with 58 unmatched predictions, compared with
+546 and 48 from the native specialist at confidence 0.50 and match IoU 0.50.
+It recovered one of four provisional wide-frame connector targets at 640.
+Trial 8 matched two but lost both at 960. These small development probes do
+not establish field accuracy. Require independent, exhaustively labelled
+distance clips and license review before promotion. No runtime profile changes.

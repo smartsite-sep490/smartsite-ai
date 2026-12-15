@@ -4,6 +4,7 @@ import argparse
 import ctypes
 import hashlib
 import json
+import mmap
 import os
 import subprocess
 import sys
@@ -12,11 +13,11 @@ import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from smartsite_ai.ingestion.configuration_process_lease import ConfigurationProcessLease
 from smartsite_ai.runtime.memory_admission import probe_memory_admission
-from smartsite_ai.tools.operator_watchdog import STALL_EXIT, maintenance_requested
+from smartsite_ai.tools.operator_watchdog import HEARTBEAT_ENV, STALL_EXIT, maintenance_requested
 
 
 def contain_operator() -> None:
@@ -68,21 +69,66 @@ _CLEAN_STOP_CODES = frozenset({0, 130, _CTRL_C_EXIT_UNSIGNED, _CTRL_C_EXIT_SIGNE
 _SUPERVISION_STOPPED = 78
 
 
+_WINDOWS_MEMORY_ERRORS = (8, 14, 1455)
+
+
+def _open_heartbeat(tag: str) -> mmap.mmap | None:
+    try:
+        return mmap.mmap(-1, 1, tagname=tag)
+    except MemoryError:
+        return None
+    except OSError as exc:
+        if getattr(exc, "winerror", None) not in _WINDOWS_MEMORY_ERRORS:
+            raise
+        return None
+
+
 def _spawn_operator(argv: list[str], env: dict[str, str]) -> subprocess.Popen[bytes] | None:
     # Admission is a snapshot. Windows can run out of commit during CreateProcess.
     # Only retry creation failures, never a wait error on a possibly live child.
     try:
         return subprocess.Popen(argv, env=env)
     except OSError as exc:
-        if getattr(exc, "winerror", None) not in (8, 14, 1455):
+        if getattr(exc, "winerror", None) not in _WINDOWS_MEMORY_ERRORS:
             raise
         return None
 
 
-def _wait_operator(child: subprocess.Popen[bytes], *, shutdown_timeout: float = 30.0) -> int:
+def _wait_operator(
+    child: subprocess.Popen[bytes],
+    *,
+    shutdown_timeout: float = 30.0,
+    heartbeat: mmap.mmap | bytearray | None = None,
+    state: Path | None = None,
+    stall_timeout: int = 0,
+    terminate: Callable[[int], object] = os._exit,
+) -> int:
     with child:
         try:
-            return child.wait()
+            if heartbeat is None or state is None or not stall_timeout:
+                return child.wait()
+            previous = misses = 0
+            while True:
+                try:
+                    return child.wait(timeout=stall_timeout / 4)
+                except subprocess.TimeoutExpired:
+                    current = heartbeat[0]
+                    if not current or current != previous or maintenance_requested(state):
+                        previous, misses = current, 0
+                        continue
+                    # Give the in-process watchdog priority. Count distinct waits
+                    # so one laptop suspend cannot exhaust the budget.
+                    misses += 1
+                    if (
+                        misses >= 6
+                        and child.poll() is None
+                        and not maintenance_requested(state)
+                        and heartbeat[0] == current
+                    ):
+                        # Only the guarded supervisor owns a nested kill-on-close
+                        # Job and an outer process capable of restarting it.
+                        terminate(STALL_EXIT)
+                        return STALL_EXIT
         except KeyboardInterrupt:
             # Both share the console. Give the operator time to drain captures.
             try:
@@ -314,21 +360,41 @@ def _run_host(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             else:
                 mode = ["--contained"]
                 context = {"SMARTSITE_OPERATOR_EPOCH": epoch}
-            child = _spawn_operator(
-                [
-                    sys.executable,
-                    "-m",
-                    "smartsite_ai.tools.source_host_supervisor",
-                    *argv,
-                    "--stall-timeout-seconds",
-                    str(args.stall_timeout_seconds),
-                    *mode,
-                ],
-                env={**os.environ, **context},
-            )
-            if child is None:
-                return None
-            code = _wait_operator(child)
+            with ExitStack() as lifetime:
+                heartbeat = None
+                if args.guarded and args.stall_timeout_seconds:
+                    tag = "Local\\SmartSite-" + uuid4().hex
+                    heartbeat = _open_heartbeat(tag)
+                    if heartbeat is None:
+                        return None
+                    lifetime.enter_context(heartbeat)
+                    context[HEARTBEAT_ENV] = tag
+                env = dict(os.environ)
+                env.pop(HEARTBEAT_ENV, None)
+                child = _spawn_operator(
+                    [
+                        sys.executable,
+                        "-m",
+                        "smartsite_ai.tools.source_host_supervisor",
+                        *argv,
+                        "--stall-timeout-seconds",
+                        str(args.stall_timeout_seconds),
+                        *mode,
+                    ],
+                    env={**env, **context},
+                )
+                if child is None:
+                    return None
+                code = (
+                    _wait_operator(
+                        child,
+                        heartbeat=heartbeat,
+                        state=state,
+                        stall_timeout=args.stall_timeout_seconds,
+                    )
+                    if heartbeat is not None
+                    else _wait_operator(child)
+                )
             if args.guard_supervisor and code == _SUPERVISION_STOPPED:
                 # A tripped inner fuse or configuration failure is not a crash.
                 raise RuntimeError("Supervisor stopped")

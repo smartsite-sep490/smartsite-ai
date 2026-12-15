@@ -952,3 +952,68 @@ def test_timer_retries_boot_memory_pressure_without_latching(tmp_path, monkeypat
     (tmp_path / "PAUSE_SUPERVISOR").unlink()
     assert task.run() == 0
     assert started == [True]
+
+
+def test_supervisor_catches_frozen_serving_process_and_honors_pause(tmp_path):
+    from smartsite_ai.tools.source_host_supervisor import _wait_operator
+
+    pulse = bytearray([0])
+    marker = tmp_path / "PAUSE_SUPERVISOR"
+    stops = []
+
+    class Child:
+        calls = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            self.calls += 1
+            if timeout is None or self.calls > 39:
+                return 0
+            assert timeout == 15
+            if self.calls == 9:
+                pulse[0] = 1
+            if self.calls == 14:
+                pulse[0] = 2
+            if self.calls == 19:
+                marker.touch()
+            if self.calls == 27:
+                marker.unlink()
+            if self.calls == 31:
+                pulse[0] = 0
+            if self.calls == 33:
+                pulse[0] = 3
+            raise subprocess.TimeoutExpired("test", timeout)
+
+    child = Child()
+    _wait_operator(child, heartbeat=pulse, state=tmp_path, stall_timeout=60, terminate=stops.append)
+    assert stops == [73]
+    assert child.calls == 39
+
+
+@pytest.mark.parametrize("error", [MemoryError(), 8, 14, 1455, 5])
+def test_guard_heartbeat_retries_only_memory_failures(monkeypatch, error):
+    from types import SimpleNamespace
+
+    from smartsite_ai.tools import source_host_supervisor as host
+
+    def allocate(*args, **kwargs):
+        if isinstance(error, MemoryError):
+            raise error
+        exc = OSError()
+        exc.winerror = error
+        raise exc
+
+    monkeypatch.setattr(host, "mmap", SimpleNamespace(mmap=allocate))
+    if error == 5:
+        with pytest.raises(OSError):
+            host._open_heartbeat("test")
+    else:
+        assert host._open_heartbeat("test") is None

@@ -14,8 +14,8 @@ from test_source_operator import _operator_bundle
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects")
-@pytest.mark.parametrize("outer_loss", [False, True], ids=["inner-loss", "outer-loss"])
-def test_source_task_restarts_without_viewers(tmp_path, outer_loss):
+@pytest.mark.parametrize("fault", ["inner-loss", "outer-loss", "frozen-operator"])
+def test_source_task_restarts_without_viewers(tmp_path, fault):
     psutil = pytest.importorskip("psutil")
     with socket.socket() as sock, socket.socket() as preview:
         sock.bind(("127.0.0.1", 0))
@@ -39,6 +39,8 @@ def test_source_task_restarts_without_viewers(tmp_path, outer_loss):
         "--port",
         str(port),
     ]
+    if fault == "frozen-operator":
+        command.extend(["--stall-timeout-seconds", "60"])
     url = f"http://127.0.0.1:{port}/v1/source-control/{doc['siteId']}/{doc['cameraExternalId']}/capabilities"
     headers = {"Authorization": "Bearer " + fake["SMARTSITE_AI_SOURCE_CONTROL_TOKEN"]}
     with (
@@ -99,7 +101,28 @@ def test_source_task_restarts_without_viewers(tmp_path, outer_loss):
 
         try:
             operator = ready()
-            if outer_loss:
+            if fault == "frozen-operator":
+                # Freeze only the real loopback operator. Its own watchdog
+                # cannot run, and the forwarding Windows launcher stays alive.
+                supervisor = member("--guarded")
+                assert supervisor is not None
+                time.sleep(2)
+                started = time.monotonic()
+                operator.suspend()
+                try:
+                    operator.wait(timeout=125)
+                finally:
+                    if operator.is_running():
+                        operator.resume()
+                supervisor.wait(timeout=10)
+                replacement = ready(operator)
+                print(
+                    "Recovery including timeout", round(time.monotonic() - started, 2), flush=True
+                )
+                assert replacement != operator and not operator.is_running()
+                assert b"HOST_EVENT_LOOP_STALLED" in (tmp_path / "host.log").read_bytes()
+                return
+            if fault == "outer-loss":
                 # Simulate the external scheduler retry, never install a local task.
                 state = Path(str(doc["stateDirectory"]))
                 epochs = set(state.glob("host-epoch-*"))

@@ -1710,9 +1710,21 @@ The two layers independently require two memory samples five seconds apart.
 An inner fuse trip or rejected configuration stops the guard (reserved child
 exit 78). A successful exit, Ctrl+C or maintenance stops retries. Remove
 the flag after an orderly stop to return to single-layer supervision.
+With both `--guard-supervisor` and a nonzero `--stall-timeout-seconds`,
+the inner supervisor also checks a per-launch Windows shared-memory heartbeat.
+Only a serving event loop publishes progress. Six unchanged quarter-timeout
+samples after the baseline trigger exit 73 of the inner supervisor. Its
+private Job closes the frozen operator tree, even when a native call prevents
+the Python watchdog thread from running. The outer guard rechecks memory,
+ownership and the crash budget before launching a replacement. No PID is
+read from disk, no camera traffic is required and no credentials cross the
+heartbeat channel. Startup before the first heartbeat, shutdown and marked
+maintenance are excluded. At 60 seconds, allow 90 to 105 seconds for detection
+after heartbeat loss plus backoff and process startup.
+
 The guard cannot restart itself or a powered-off machine. OS reboot, loss
-of the outermost process, a native hang holding the Python GIL, an ambiguous
-binding or an interrupted transition requires separate reconciliation.
+of the outermost process, an ambiguous binding or an interrupted transition
+requires separate reconciliation.
 Rollback uses the ordinary operator command after a supervised stop.
 
 ### Recovery under memory pressure
@@ -1731,7 +1743,10 @@ Run `python -m pytest tests/test_host_restart_local.py -s` on Windows with
 psutil installed to exercise isolated loopback profiles. The outer-loss test
 kills the task interpreter, checks that its descendants exited and emulates
 a scheduler retry. It verifies a fresh epoch and authenticated capabilities.
-It does not install a task, reboot Windows, open RTSP or load model weights.
+The frozen-operator case suspends the isolated operator after startup,
+waits for its supervisor to exit and checks authenticated readiness of a
+replacement without any viewer. Allow up to three minutes for this case.
+The suite does not install a task, reboot Windows, open RTSP or load model weights.
 
 `deploy/source-host-task.example.xml` is a disabled template for an isolated VM.
 Do not import on a live camera host. Replace the SID and absolute paths with a

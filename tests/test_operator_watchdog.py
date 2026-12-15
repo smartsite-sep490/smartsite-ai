@@ -107,3 +107,33 @@ asyncio.run(run())
         check=False,
     )
     assert result.returncode == STALL_EXIT
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows shared heartbeat")
+def test_operator_heartbeat_only_armed_while_serving(tmp_path, monkeypatch):
+    import mmap
+    from uuid import uuid4
+
+    from smartsite_ai.tools.operator_watchdog import HEARTBEAT_ENV
+
+    tag = "Local\\SmartSite-test-" + uuid4().hex
+    monkeypatch.setenv(HEARTBEAT_ENV, tag)
+    server = SimpleNamespace(started=False, should_exit=False, force_exit=False)
+
+    exits = []
+
+    async def run():
+        with mmap.mmap(-1, 1, tagname=tag) as pulse:
+            with watch_serving_loop(server, tmp_path, 8, terminate=exits.append):
+                assert HEARTBEAT_ENV not in os.environ
+                assert pulse[0] == 0
+                server.started = True
+                await asyncio.sleep(1.2)
+                assert pulse[0] != 0
+                server.should_exit = True
+                await asyncio.sleep(1.2)
+                assert pulse[0] == 0
+            assert pulse[0] == 0
+
+    asyncio.run(run())
+    assert not exits

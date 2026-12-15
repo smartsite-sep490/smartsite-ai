@@ -1,6 +1,7 @@
 """Local liveness probes for a contained operator, independent of camera traffic."""
 
 import asyncio
+import mmap
 import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -12,6 +13,7 @@ if TYPE_CHECKING:
     import uvicorn
 
 STALL_EXIT = 73
+HEARTBEAT_ENV = "SMARTSITE_OPERATOR_HEARTBEAT"
 
 
 def maintenance_requested(state: Path) -> bool:
@@ -111,9 +113,29 @@ def watch_serving_loop(
             pending = True
 
     thread = Thread(target=monitor, name="operator-watchdog", daemon=True)
-    thread.start()
+    tag = os.environ.pop(HEARTBEAT_ENV, None)
+    pulse = mmap.mmap(-1, 1, tagname=tag) if tag and os.name == "nt" else None
+    timer = None
+
+    def tick() -> None:
+        nonlocal timer
+        if pulse is not None:
+            # Zero disarms the outer watchdog during startup and shutdown.
+            live = server.started and not server.should_exit and not server.force_exit
+            pulse[0] = (pulse[0] % 255) + 1 if live else 0
+            # Avoid counter wrap between slow samples even at a 3600 s timeout.
+            timer = loop.call_later(max(1.0, timeout / 8) if live else 1.0, tick)
+
     try:
+        tick()
+        thread.start()
         yield
     finally:
         stopped.set()
-        thread.join()
+        if timer is not None:
+            timer.cancel()
+        if pulse is not None:
+            pulse[0] = 0
+            pulse.close()
+        if thread.ident is not None:
+            thread.join()

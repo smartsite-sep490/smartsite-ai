@@ -214,7 +214,7 @@ class _ArtifactSpecDocument(_StrictFrozenModel):
             if value != _CANONICAL_COCO_80_JSON_CLASS_MAP:
                 raise ValueError("classMap must match the exact canonical COCO 80 taxonomy")
             return value
-        if context.get("taxonomy") == "nov26-12":
+        if context.get("taxonomy") in ("nov26-12", "nov26-distance"):
             if value != _NOV26_12_JSON_CLASS_MAP:
                 raise ValueError("classMap must match the exact nov26-12 taxonomy")
             return value
@@ -608,10 +608,14 @@ class PresentOnlyArtifactSpec:
     prompt_embedding_path: Path
     prompt_embedding_sha256: str
     fall_gear_detail: bool = False
+    paired_hook_detail: bool = False
+    early_hook_detail: bool = False
 
 
 class _PresentOnlySpecDocument(_StrictFrozenModel):
     fall_gear_detail: bool = Field(False, alias="fallGearDetail", strict=True)
+    early_hook_detail: bool = Field(False, alias="earlyHookDetail", strict=True)
+    paired_hook_detail: bool = Field(False, alias="pairedHookDetail", strict=True)
     artifact_id: str = Field(
         alias="artifactId", min_length=1, max_length=128, pattern=_NO_NUL_PATTERN
     )
@@ -716,11 +720,17 @@ def load_present_only_artifact_spec(
         )
     except ValidationError as error:
         raise ArtifactValidationError(f"invalid present-only artifact spec: {error}") from error
+    if document.early_hook_detail and not document.paired_hook_detail:
+        raise ArtifactValidationError("earlyHookDetail requires pairedHookDetail")
+    if document.paired_hook_detail and not document.fall_gear_detail:
+        raise ArtifactValidationError("pairedHookDetail requires fallGearDetail")
     return PresentOnlyArtifactSpec(
         artifact=artifact_spec,
         prompt_embedding_path=Path(document.prompt_embedding_path),
         prompt_embedding_sha256=document.prompt_embedding_sha256,
         fall_gear_detail=document.fall_gear_detail,
+        paired_hook_detail=document.paired_hook_detail,
+        early_hook_detail=document.early_hook_detail,
     )
 
 

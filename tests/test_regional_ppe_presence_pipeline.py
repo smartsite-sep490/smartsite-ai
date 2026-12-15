@@ -6,6 +6,7 @@ from test_tracked_policy_pipeline import policy_bundle
 
 from smartsite_ai.inference.ppe_profiles import NATIVE_PPE_10_PROFILE, UNIFIED_PPE_15_PROFILE
 from smartsite_ai.pipelines import Mf05Mf06Pipeline, PpePipeline, RestrictedZonePipeline
+from smartsite_ai.pipelines._geometry import FaceEyeMouthLandmarks, owner_box_key
 from smartsite_ai.pipelines.ppe_temporal import TemporalPpeCandidateGate, tracked_delivery_frame
 from smartsite_ai.pipelines.tracked_frame_encoder import encode_complete_tracked_frame
 from smartsite_ai.tracking import IoUPersonTracker
@@ -22,14 +23,14 @@ def observe(
     competing=False,
     negative_mask=False,
     mask_bounds=(0.4, 0.32, 0.48, 0.4),
+    gear_bounds=(0.4, 0.32, 0.48, 0.5),
+    face=None,
 ):
     batch = scene_batch()
     objects = list(batch.detections)
     if extras:
         for name in ("Mask", "fullbody-Harness", "Lanyard-Hook"):
-            objects.append(
-                detection(name, mask_bounds if name == "Mask" else (0.4, 0.32, 0.48, 0.5))
-            )
+            objects.append(detection(name, mask_bounds if name == "Mask" else gear_bounds))
     if negative_mask:
         objects.append(detection("NO-Mask", mask_bounds))
     if competing:
@@ -47,7 +48,30 @@ def observe(
         batch,
         region_configuration=policy_bundle(mode, outside=outside),
         event_id="00000000-0000-4000-8000-000000000055",
+        face_landmarks_by_owner=({owner_box_key(objects[0].bounding_box): face} if face else None),
     )
+
+
+@pytest.mark.parametrize("mode", ["INHERIT", "EXPLICIT"])
+def test_regional_evidence_reuses_landmarks_without_suppressing_valid_gear(mode):
+    face = FaceEyeMouthLandmarks(
+        face_box=detection("person", (0.38, 0.21, 0.51, 0.35)).bounding_box,
+        eye_mid=(0.44, 0.26),
+        nose=(0.44, 0.28),
+        mouth_mid=(0.44, 0.31),
+        eye_span=0.05,
+        score=0.95,
+    )
+    eyes = (0.40, 0.24, 0.48, 0.27)
+    _, rejected = observe(mode=mode, face=face, mask_bounds=eyes, gear_bounds=eyes)
+    assert not [o for o in rejected.observations if o.type == "PPE" and o.ppe_item in EXTRA]
+    mouth = (0.40, 0.285, 0.48, 0.33)
+    _, lower_face = observe(mode=mode, face=face, mask_bounds=mouth, gear_bounds=mouth)
+    assert {
+        o.ppe_item for o in lower_face.observations if o.type == "PPE" and o.ppe_item in EXTRA
+    } == {"MASK"}
+    _, valid = observe(mode=mode, face=face, mask_bounds=(0.40, 0.27, 0.48, 0.33))
+    assert {o.ppe_item for o in valid.observations if o.type == "PPE"} >= EXTRA
 
 
 def test_regional_presence_omits_oversized_mask_without_fabricating_missing():

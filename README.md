@@ -1633,3 +1633,220 @@ smaller one and has at least twice its area. This may hide overlapping hooks.
 A visible hook gives no evidence that it is attached. No missing classes,
 permissions or violation decisions are added. Qualify latency and false
 positives before connecting this option to a shared camera runtime.
+
+## Regional PPE checks on the same frame
+
+With fall-gear detail enabled, a hook clipped by an internal crop edge needs
+an overlapping harness box in full-frame coordinates. A distant harness cannot
+support that candidate. This may discard true hooks when the harness is hidden.
+Nested detail hooks are resolved before confidence-based duplicate removal.
+The opt-in detail path (`rotating-corner-625-v8`) examines one rotating tile
+even if both classes were present elsewhere. This can cost one extra detector
+call on such frames. Additional instances need local overlapping evidence of
+the complementary gear class. A pair of boxes cannot establish attachment.
+
+For offline evaluation only, the present-only spec accepts
+`"pairedHookDetail": true` with `"fallGearDetail": true`. It alternates
+four 62.5% corners and four 50% corners over eight analyzed frames. Each
+corner hook and each partial source hook within one pixel of a frame edge
+requires a harness overlapping at least half of the smaller box. In v9,
+support based only on overlap requires a harness score of at least 0.40,
+consistent with the wide recheck. A complete corner hook can also match
+one overlapping harness in the same crop when the hook fits vertically,
+is at most half its height and no wider than the harness. A weaker
+full-frame harness can still guide a side crop. The next two frames
+inspect 33% crops centered on its
+left and right sides. A side hook must fit vertically within the harness,
+cross its side with at least 20% of the hook width on each side, and clear
+the tile boundary by more than one pixel. Each cycle rotates the harness
+index in spatial order so changes in confidence do not starve a stationary
+second worker. In v7 the right-side turn looks for one current harness
+overlapping the preceding turn's box at IoU ≥ 0.50. If the match is
+ambiguous or missing, use the center pass. Previous boxes only guide
+crop selection and cannot supply evidence. After visiting all visible anchors, one cycle uses its
+last two turns to check centered tiles at 62.5% and 37.5% for another
+worker missed by the full-frame pass. With a stable count of N harnesses
+this happens every N+1 cycles, including every cycle when N is zero.
+Both hook and harness must clear
+the tile edge by more than a pixel and score at least 0.50. A centered hook
+also needs the same local harness overlap as a corner hook.
+In paired mode, a clipped hook on a half tile with a harness anchor or on
+the 37.5% center tile can trigger one extra 2/3-width and 2/3-height view.
+An existing hook only suppresses rechecking an overlapping fragment.
+The recheck keeps the center crop when it covers the fragments and nearby
+full-frame harness proposals. On each axis it includes their combined span
+if it fits, prioritizing fragments otherwise. The crop stays within the
+source image without adding another model call.
+This can add a recheck on a frame with more than one connector. The
+recheck emits only complete boxes. The complete hook must meet the normal
+confidence threshold, match the fragment at IoU ≥ 0.50, and sit alongside
+exactly one harness proposal scoring at least 0.40. Where a full-frame
+anchor exists it must match this harness at IoU ≥ 0.50. These checks use
+only the current frame and do not establish attachment or worker identity.
+
+Paired detail v20 in offline `earlyHookDetail` mode allows one more
+same-frame crop on a side pass. A single full-frame harness and exactly
+one complete hook hint (0.40 to below 0.50, at most 12% on each source
+axis) crossing its edge are required. The centered 22.5% view must return
+a unique hook with source IoU ≥ 0.75, confidence ≥ 0.50 and the same
+edge crossing. Only this second observation can be emitted. The side
+pass uses at most three calls including the full frame. This opt-in
+recheck does not verify attachment.
+
+Paired detail v19 in offline `earlyHookDetail` mode can use a small
+complete seam candidate (score 0.30 to below 0.50, area below 12.5%
+of the first tile) to request a closer look. Emit only the second
+observation when it passes the normal threshold and unique source IoU
+agreement of at least 0.75. A clipped center harness may guide a
+recentered 50% crop on the clipped axes. Require a single complete
+harness in the recheck at score ≥ 0.40 and IoU ≥ 0.85. Emit only
+the complete geometry at the lower score.
+
+Paired detail v18 keeps the harness edge turn across an intervening seam
+check. The second edge still needs one matching current harness. In offline
+`earlyHookDetail` mode a full-frame hook needs a nearby or overlapping
+full-frame harness scoring at least 0.40 or a matching detail harness
+scoring at least 0.50. This intentionally loses isolated
+connectors, including real hooks when the harness is hidden. When the 37.5%
+center tile needs no hook recheck and the source has no harness proposal,
+a single complete harness scoring 0.40 to below 0.50 can be corroborated
+by a 50% crop. Require one complete belt at score ≥ 0.40 and source IoU
+≥ 0.75, retain the lower score and never infer attachment.
+
+In paired detail v17, a corner harness must score at least 0.25 even
+when fully visible. The second seam crop shifts horizontally if the edge
+view cannot contain the proposed hook. For offline trials only, adding
+`"earlyHookDetail": true` to a paired spec gives a single unmatched
+harness an immediate seam check at stream start and one retry after a
+regular turn. It defaults to false. Clear the flag to restore the original
+schedule. Earlier seam checks can delay coverage of the corner tiles.
+
+As in v16, harnesses cut by an artificial tile edge need a score
+of at least 0.50 both to appear and to support hook proposals. Genuine source edges are
+unaffected. A single harness proposal with no eligible full-frame
+hook gets one extra turn after the ten regular views. A 50% crop looks
+across the horizontal split on the side opposite the harness center.
+Only a unique, complete connector beside the harness near the split can
+trigger a second 33% crop. Allow up to half a connector height away from
+the split, bounded between one pixel and 5% of the frame height.
+Outside that v19 proposal exception, both views must independently
+pass the hook threshold, fit within harness reach, clear the crop edges
+and agree at IoU ≥ 0.75 in source coordinates. A hit schedules another
+check after one regular turn. One miss allows a single further check after
+another regular turn. Two misses, an ambiguous belt or a full-frame hook
+end the accelerated checks. Only the crop schedule persists, never a
+hook detection. This can cost one extra inference every second analyzed
+frame while the connector remains visible. Benchmark throughput before
+enabling it on any live source.
+
+Omit the option to restore the prior four-corner path. Both options default
+to false. The prompt digest and detail mode are part of the composed hash.
+
+Distance v11 blends the two refined coordinates equally when a unique
+tight match agrees with the first refinement but scores lower. It keeps
+the direct class and confidence, adds no inference calls and uses no
+past frames. Both refinements must pass the existing conflict checks.
+
+Distance v10 allows a 0.25 to below 0.30 detail score only for
+localizing a same-class direct box scoring at least 0.50 with IoU ≥ 0.50
+when both frame dimensions are at least 320. It cannot initiate a
+new detection. Negative evidence and uniqueness checks still apply.
+
+Distance v9 uses a 37.5% tile only when the recovery pass did not run,
+both source dimensions are at least 320, and a direct glove or goggles
+box smaller than 16% on both axes was already refined. A unique refinement
+from this tile must agree with the first refinement at IoU ≥ 0.60.
+This changes localization only and costs at most three total detector
+calls per analyzed frame in this adapter. Restore the standard profile
+to disable it. Do not infer missing gear from a failed match.
+
+Distance v8 leaves direct detections unchanged when resolving conflicting
+evidence. A negative proposal below 0.30 cut at an artificial tile edge
+can be disregarded when it only touches a positive by at most one pixel
+and at most 10% of its area. Full-frame negatives still veto recovery.
+The separate two-scale goggles adapter requires a score of 0.30 or higher
+on both padded views. These thresholds are local evaluation settings.
+
+For local distance trials set `supplementModelProfile` to `nov26-distance`
+with the same pinned Nov26 artifact. Restore `nov26-12` for normal use.
+The detector rotates across nine tile positions per stream and session
+(64 most recent per lane). Preview and durable inference have independent
+crop schedules for both distance and fall-gear detail. A 50% tile proposing
+gloves or goggles without a conflicting direct observation triggers a second
+62.5% tile on that same frame. Both boxes must clear the tile edges by
+more than one pixel, score at least 0.30 and uniquely agree at IoU ≥ 0.50.
+Direct evidence and overlapping negative proposals take precedence. In v3,
+when a direct positive uniquely matches a first tile at IoU ≥ 0.50, refine
+only its coordinates by confidence-weighted averaging. Keep the direct
+score and class. Skip refinement on overlapping same-item neighbors or
+negative evidence. This uses no extra inference. The helmet and vest
+paths do not participate. In distance v5 the 50% tile carries twice its
+confidence weight for coordinate fusion, reflecting its doubled linear
+sampling. The direct score and the conflict checks are unchanged.
+In v4 the second pass is skipped if all first-pass candidates already overlap
+direct evidence or a first-tile negative for the same item. When a separate
+eyewear specialist is selected, only gloves can trigger that pass and only
+glove boxes are refined by this adapter. Glove box coordinates average the
+two agreeing scales. Goggles retain the finer crop's coordinates.
+The extra passes never generate missing-item evidence. A separate goggles
+specialist still owns eyewear if configured. This adds one or two model
+calls per eligible frame and can miss brief appearances between turns.
+Benchmark frame age, throughput and false positives before live use.
+
+Distance v7 uses the 4x sampled area instead of 2x linear scale for coordinate
+fusion only when the unique detail match has a stronger score. It preserves
+the v6 treatment of adjacent, independently matched pairs with less than
+0.50 IoU against earlier recoveries. Any overlapping direct or opposing
+observation retains its veto. Rolling back to v5 restores the old veto on
+all contact between recovered boxes. Reconcile artifact digests before use.
+
+`legacy5-with-unified15-noncore-v2` fuses duplicate detections within each
+glove, bare hand, goggles and no-goggles class before tracking. Fixed anchors
+require IoU ≥ 0.5 and center offsets ≤ 1/8 of the smaller size on both axes.
+Coordinates use confidence weights. The top score stays unchanged. Core
+helmet and vest detections bypass fusion. Check the 1,024-row cap first.
+Reconcile both composed artifact digests with the release manifest and
+measure throughput under concurrent cameras before enabling a new build.
+
+Compositions with the present-only fall gear detector also record
+`hookExclusion=same-object-goggles-iou50-center125-v1` in the composition
+digest. A hook proposal matching a positive goggles box under the same
+center and IoU rule is withheld before preview and tracking. This does
+not establish absence. A separate hook remains eligible. This rule cannot
+resolve a false hook when the eyewear detector itself misses the glasses.
+
+With the optional YuNet extractor enabled, prioritize Mask and Goggles candidates
+before Gloves, NO-Gloves, Harness and Hook candidates in the top 55% of the
+person box, matching the minimum head crop height. This lets an
+isolated hook prediction over one lens trigger localization even if there was
+no eyewear prediction. The existing owner cap and cooperative time budget apply.
+Additional head crops can increase CPU time. No second face pass is required
+for regional presence observations.
+
+The object preview and regional pipeline reuse the owner's same-frame landmarks.
+A goggles box must intersect the horizontal eye span. A mask box must cover the
+mouth and remain horizontally centered within the face. A glove or fall-gear
+box centered on the face and crossing the eye segment is ambiguous. Abstain
+on these boxes, including an actual hand occluding the eye. The horizontal
+segment approximates eye position and may be inaccurate for tilted heads.
+Without landmarks the existing coarse checks remain in effect.
+
+Harness and hook emit positive regional evidence only. These detections cannot
+establish whether an attachment is safe. No detector weights or alert policies
+change. For local CPU validation with the approved YuNet artifact and G02
+fixture, set `SMARTSITE_AI_RUN_REAL_MODEL_TESTS=1` for just this selection.
+
+```sh
+python -m pytest -q tests/test_yunet_eye_localization_guard.py tests/test_eye_landmark_geometry_boundaries.py tests/test_regional_ppe_presence_pipeline.py
+```
+
+### Spatial checks before a second person acquires a track
+
+When a tracked person cannot own a proposed glove, eyewear, harness or
+hook, guarded previews also check eligible same-frame person detections.
+Pending owners use coarse eye location and reject boxes wholly below both
+eyes and the nose. They cannot override a tracked owner or create evidence.
+For both evidence and previews a compact proposal spanning the nose and
+mouth and staying inside the vertical face bounds is ambiguous even if it
+crosses the cheeks. This can also hide a real glove held over the mouth.
+

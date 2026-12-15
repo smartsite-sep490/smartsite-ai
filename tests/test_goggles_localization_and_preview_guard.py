@@ -594,3 +594,58 @@ async def test_live_workers_enable_ppe_spatial_guards_on_emitted_preview_packets
         await prelim_worker.wait_for_release()
         await analysis.stop()
         await analysis.wait_for_release()
+
+
+@pytest.mark.parametrize(
+    "encode", [encode_overlay_metadata, encode_overlay_metadata_v2_tracked, encode_analysis_frame]
+)
+def test_second_person_before_track_admission_still_has_spatial_guards(monkeypatch, encode):
+    from smartsite_ai.pipelines._geometry import FaceEyeMouthLandmarks, owner_box_key
+    from smartsite_ai.runtime import analysis_preview
+
+    first = _det("Person", (0.05, 0.1, 0.35, 0.9), 0.95)
+    second = _det("Person", (0.55, 0.15, 0.85, 0.85), 0.9)
+    face = FaceEyeMouthLandmarks(
+        _det("Person", (0.63, 0.19, 0.77, 0.34)).bounding_box,
+        (0.7, 0.25),
+        (0.7, 0.28),
+        (0.7, 0.31),
+        0.06,
+        0.99,
+    )
+    frame, cfg, raw = _frame_and_batch(
+        (
+            first,
+            second,
+            _det("Goggles", (0.64, 0.62, 0.75, 0.67)),
+            _det("Goggles", (0.66, 0.30, 0.74, 0.32)),
+            _det("Goggles", (0.60, 0.22, 0.80, 0.27)),
+            _det("Gloves", (0.57, 0.25, 0.83, 0.75)),
+            _det("fullbody-Harness", (0.67, 0.23, 0.73, 0.27)),
+            _det("Lanyard-Hook", (0.67, 0.23, 0.73, 0.27)),
+            _det("Hardhat", (0.61, 0.15, 0.79, 0.21)),
+            _det("Safety Vest", (0.58, 0.35, 0.81, 0.56)),
+            _det("Goggles", (0.42, 0.4, 0.48, 0.45)),
+        )
+    )
+    monkeypatch.setattr(
+        analysis_preview, "_extract_tracked_person_boxes", lambda _: [first.bounding_box]
+    )
+    item = AnalysisFrame(
+        frame=frame,
+        observation=None,
+        configuration=cfg,
+        ppe_region_id="ppe",
+        confirmed_ppe_items=frozenset(),
+        raw_detections=raw,
+        enforce_ppe_spatial_guards=True,
+        face_landmarks_by_owner=((owner_box_key(second.bounding_box), face),),
+    )
+    assert sorted(d["className"] for d in encode(item)["modelObjects"]["detections"]) == [
+        "Goggles",
+        "Goggles",
+        "Hardhat",
+        "Person",
+        "Person",
+        "Safety Vest",
+    ]

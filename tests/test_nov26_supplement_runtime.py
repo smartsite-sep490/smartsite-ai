@@ -221,6 +221,10 @@ def test_loader_verifies_exact_nov26_12_taxonomy_and_provider_metadata(tmp_path:
 
     spec = load_supplemental_artifact_spec(spec_path, profile="nov26-12")
     assert spec.class_map == NOV26_12_CLASS_MAP
+    assert (
+        load_supplemental_artifact_spec(spec_path, profile="nov26-distance").class_map
+        == NOV26_12_CLASS_MAP
+    )
 
     class _FakeRunner:
         closed = False
@@ -260,6 +264,8 @@ def test_loader_verifies_exact_nov26_12_taxonomy_and_provider_metadata(tmp_path:
     bad_spec.write_text(json.dumps(bad_doc), encoding="utf-8")
     with pytest.raises(ArtifactValidationError, match="nov26-12"):
         load_supplemental_artifact_spec(bad_spec, profile="nov26-12")
+    with pytest.raises(ArtifactValidationError, match="nov26-12"):
+        load_supplemental_artifact_spec(bad_spec, profile="nov26-distance")
 
 
 def test_manifest_and_preflight_expose_only_actual_nov26_capabilities(tmp_path: Path) -> None:

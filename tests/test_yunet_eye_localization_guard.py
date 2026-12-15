@@ -1225,7 +1225,10 @@ def test_yunet_extractor_resizes_bgr_roi_with_cv2_and_numpy_under_injected_detec
         def detect(self, image: object) -> tuple[int, list[list[float]]]:
             assert isinstance(image, np.ndarray)
             captured_arrays.append((tuple(int(dim) for dim in image.shape), str(image.dtype)))
-            return super().detect(image)
+            count, rows = super().detect(image)
+            # The rightmost landmark is higher in the source image.
+            rows[0][7] = 0.30 * self.input_size[1]
+            return count, rows
 
     fake_det = _ArrayCapturingFakeYuNet()
     extractor = YunetEyeLandmarkExtractor(
@@ -1247,6 +1250,8 @@ def test_yunet_extractor_resizes_bgr_roi_with_cv2_and_numpy_under_injected_detec
         owner = NormalizedBoundingBox(x1=0.20, y1=0.05, x2=0.70, y2=0.95)
         result = extractor.extract_eye_landmarks(frame_hd, (owner,))
         assert owner_box_key(owner) in result
+        face = result[owner_box_key(owner)]
+        assert face.eye_rise == pytest.approx(-(face.face_box.y2 - face.face_box.y1) / 6)
         assert len(captured_arrays) == 1
         roi_shape, roi_dtype = captured_arrays[0]
         assert roi_dtype == "uint8"
@@ -1341,6 +1346,7 @@ def test_real_staged_yunet_head_roi_320_cpu_and_real_wrong_mouth_fixtures(
         ((0.43, 0.14, 0.57, 0.28), False),
         ((0.46, 0.16, 0.54, 0.20), False),
         ((0.44, 0.21, 0.56, 0.28), True),
+        ((0.495, 0.21, 0.655, 0.28), False),
         ((0.44, 0.32, 0.56, 0.39), False),
     ],
 )

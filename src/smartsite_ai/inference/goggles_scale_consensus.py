@@ -5,16 +5,341 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from collections import OrderedDict
+from uuid import UUID
 
 from smartsite_ai.inference.models import DetectionBatch, NormalizedBoundingBox, NormalizedDetection
 from smartsite_ai.inference.person_anchored import PersonAnchoredPpeDetector
 from smartsite_ai.inference.ppe_profiles import NOV26_12_CLASS_MAP
-from smartsite_ai.inference.protocol import DetectorProtocol
+from smartsite_ai.inference.protocol import DetectorProtocol, preliminary_inference
 from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.tracking.iou_tracker import bounding_box_iou
 
 _CANVAS_SIZE = 640
 _FACTORS = (4, 6)
+
+
+class DistanceDetailDetector:
+    """Opt-in Nov26 detail pass for distant gloves and goggles only."""
+
+    _positions = ((1, 1), (0, 0), (2, 2), (0, 2), (2, 0), (1, 0), (1, 2), (0, 1), (2, 1))
+
+    def __init__(self, detector: DetectorProtocol, *, include_goggles: bool = True) -> None:
+        self._detector = detector
+        self._negative = {1: 8, 4: 7} if include_goggles else {1: 8}
+        self._turns: tuple[OrderedDict[tuple[str, UUID], tuple[int, int]], ...] = (
+            OrderedDict(),
+            OrderedDict(),
+        )
+
+    async def detect(self, frame: FrameEnvelope) -> DetectionBatch:
+        raw = await self._detector.detect(frame)
+        _require_batch(raw, frame)
+        digest = hashlib.sha256(
+            json.dumps(
+                [
+                    "nov26-distance-v11",
+                    sorted(self._negative),
+                    raw.model_artifact_id,
+                    raw.model_version,
+                    raw.model_sha256,
+                ],
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
+        rows = list(raw.detections)
+        if min(frame.width, frame.height) >= 64 and len(rows) < 1024:
+            key = (frame.stream_id, frame.session_id)
+            schedule = self._turns[int(preliminary_inference.get())]
+            seq, index = schedule.pop(key, (-1, -1))
+            if seq != frame.sequence_number:
+                index = (index + 1) % len(self._positions)
+            schedule[key] = (frame.sequence_number, index)
+            if len(schedule) > 64:
+                schedule.popitem(last=False)
+            first = await self._zoom(frame, raw, index, 0.5)
+            recovered_view = False
+            second: list[NormalizedDetection] = []
+            # An overlapping first-tile negative already vetoes recovery, even
+            # if the second scale would agree. Keep both rows for conflict checks.
+            if any(
+                d.class_id in self._negative
+                and not any(
+                    other.class_id in (d.class_id, self._negative[d.class_id])
+                    and bounding_box_iou(d.bounding_box, other.bounding_box) > 0
+                    for other in raw.detections
+                )
+                and not any(
+                    other.class_id == self._negative[d.class_id]
+                    and bounding_box_iou(d.bounding_box, other.bounding_box) > 0
+                    for other in first
+                )
+                for d in first
+            ):
+                recovered_view = True
+                second = await self._zoom(frame, raw, index, 0.625)
+                # Localization-only hints never participate in recovery pairing.
+                recovery_first = [d for d in first if d.confidence >= 0.30]
+                recovery_second = [d for d in second if d.confidence >= 0.30]
+                for d in recovery_first:
+                    if d.class_id not in self._negative:
+                        continue
+                    paired = _matching(d, recovery_second)
+                    if len(paired) != 1 or len(_matching(paired[0], recovery_first)) != 1:
+                        continue
+                    # No direct observation or opposing proposal can be replaced.
+                    opposite = self._negative[d.class_id]
+                    if any(
+                        other.class_id in (opposite, d.class_id)
+                        and any(
+                            bounding_box_iou(other.bounding_box, b.bounding_box) > 0
+                            for b in (d, paired[0])
+                        )
+                        for other in (
+                            *raw.detections,
+                            *(r for r in first + second if r.class_id == opposite),
+                        )
+                    ):
+                        continue
+                    # A second, independently matched object can overlap the
+                    # first. Reject only duplicate recoveries, not all contact.
+                    if any(
+                        other.class_id == d.class_id
+                        and any(
+                            bounding_box_iou(other.bounding_box, b.bounding_box) >= 0.5
+                            for b in (d, paired[0])
+                        )
+                        for other in rows[len(raw.detections) :]
+                    ):
+                        continue
+                    a, b = d.bounding_box, paired[0].bounding_box
+                    fused = (
+                        a
+                        if d.class_id == 4
+                        else NormalizedBoundingBox(
+                            x1=(a.x1 + b.x1) / 2,
+                            y1=(a.y1 + b.y1) / 2,
+                            x2=(a.x2 + b.x2) / 2,
+                            y2=(a.y2 + b.y2) / 2,
+                        )
+                    )
+                    rows.append(
+                        d.model_copy(
+                            update={
+                                "confidence": min(d.confidence, paired[0].confidence),
+                                "bounding_box": fused,
+                            }
+                        )
+                    )
+                    if len(rows) == 1024:
+                        break
+            # Never use a refined box to suppress or create another detection.
+            original = tuple(rows)
+            for i, direct in enumerate(raw.detections):
+                if direct.class_id in self._negative:
+                    rows[i] = _refine_direct(
+                        i, original, first, second, self._negative[direct.class_id]
+                    )
+            # Reserve the last pass for localization only if recovery did not
+            # spend it. Never change a class, confidence or number of detections.
+            if not recovered_view and min(frame.width, frame.height) >= 320:
+                tight = None
+                for i, direct in enumerate(raw.detections):
+                    box = direct.bounding_box
+                    if rows[i] == direct or max(box.x2 - box.x1, box.y2 - box.y1) >= 0.16:
+                        continue
+                    if tight is None:
+                        tight = await self._zoom(frame, raw, index, 0.375)
+                    opposite = self._negative[direct.class_id]
+                    rows[i] = _refine_direct(i, original, first, tight, opposite)
+                    if rows[i] == direct:
+                        continue
+                    refined = _refine_direct(
+                        i, original, tight, first, self._negative[direct.class_id]
+                    )
+                    if (
+                        refined != direct
+                        and not any(
+                            other.class_id == direct.class_id
+                            and bounding_box_iou(other.bounding_box, box) == 0
+                            and bounding_box_iou(other.bounding_box, refined.bounding_box) > 0
+                            for other in first
+                        )
+                        and bounding_box_iou(refined.bounding_box, rows[i].bounding_box) >= 0.60
+                    ):
+                        # Both refinements have unique same-frame matches. A
+                        # weaker tight view must not displace the stronger
+                        # first estimate outright on tiny objects.
+                        if (
+                            _matching(direct, tight)[0].confidence
+                            < _matching(direct, first)[0].confidence
+                        ):
+                            a, b = rows[i].bounding_box, refined.bounding_box
+                            blended = NormalizedBoundingBox(
+                                x1=(a.x1 + b.x1) / 2,
+                                y1=(a.y1 + b.y1) / 2,
+                                x2=(a.x2 + b.x2) / 2,
+                                y2=(a.y2 + b.y2) / 2,
+                            )
+                            refined = direct.model_copy(update={"bounding_box": blended})
+                        rows[i] = refined
+        return DetectionBatch.from_frame(
+            frame,
+            model_artifact_id="nov26-distance",
+            model_version="v11",
+            model_sha256=digest,
+            detections=tuple(rows),
+        )
+
+    async def _zoom(
+        self, frame: FrameEnvelope, raw: DetectionBatch, index: int, ratio: float
+    ) -> list[NormalizedDetection]:
+        w, h = frame.width, frame.height
+        tw, th = round(w * ratio), round(h * ratio)
+        ax, ay = self._positions[index]
+        x, y = (w - tw) * ax // 2, (h - th) * ay // 2
+        payload = b"".join(
+            frame.payload[i : i + 3 * tw]
+            for i in range(3 * (y * w + x), 3 * ((y + th) * w + x), 3 * w)
+        )
+        tile = frame.model_copy(update={"width": tw, "height": th, "payload": payload})
+        batch = await self._detector.detect(tile)
+        _require_batch(batch, tile)
+        if (batch.model_sha256, batch.model_version, batch.model_artifact_id) != (
+            raw.model_sha256,
+            raw.model_version,
+            raw.model_artifact_id,
+        ):
+            raise ValueError("Distance detail detector changed between scales")
+        rows = []
+        for d in batch.detections:
+            if d.class_id not in (1, 4, 7, 8):
+                continue
+            b = d.bounding_box
+            if d.class_id in self._negative and (
+                d.confidence < 0.25
+                or min(b.x1 * tw, b.y1 * th, (1 - b.x2) * tw, (1 - b.y2) * th) <= 1
+            ):
+                continue
+            if d.class_id in self._negative.values() and d.confidence < 0.30:
+                clipped = (
+                    (x > 0 and b.x1 * tw <= 1)
+                    or (y > 0 and b.y1 * th <= 1)
+                    or (x + tw < w and (1 - b.x2) * tw <= 1)
+                    or (y + th < h and (1 - b.y2) * th <= 1)
+                )
+                if clipped and _only_pixel_contact(d, batch, self._negative, tw, th):
+                    continue
+            box = NormalizedBoundingBox(
+                x1=(x + b.x1 * tw) / w,
+                y1=(y + b.y1 * th) / h,
+                x2=(x + b.x2 * tw) / w,
+                y2=(y + b.y2 * th) / h,
+            )
+            # Weak detail can only refine an existing strong direct box.
+            # Keep recovery and ambiguous matches on the original floor.
+            if (
+                d.class_id in self._negative
+                and d.confidence < 0.30
+                and (
+                    min(w, h) < 320
+                    or not any(
+                        direct.class_id == d.class_id
+                        and direct.confidence >= 0.50
+                        and bounding_box_iou(direct.bounding_box, box) >= 0.50
+                        for direct in raw.detections
+                    )
+                )
+            ):
+                continue
+            rows.append(d.model_copy(update={"bounding_box": box}))
+        return rows
+
+
+def _only_pixel_contact(
+    fragment: NormalizedDetection,
+    batch: DetectionBatch,
+    opposites: dict[int, int],
+    width: int,
+    height: int,
+) -> bool:
+    """Only disregard a weak cut-edge veto touching a local positive by <=1 pixel."""
+    a = fragment.bounding_box
+    touched = False
+    for row in batch.detections:
+        if opposites.get(row.class_id) != fragment.class_id or row.confidence < 0.30:
+            continue
+        b = row.bounding_box
+        dx = (min(a.x2, b.x2) - max(a.x1, b.x1)) * width
+        dy = (min(a.y2, b.y2) - max(a.y1, b.y1)) * height
+        if dx > 1 and dy > 1:
+            return False
+        if dx > 0 and dy > 0:
+            # One pixel may be the whole object at long range.
+            area = (b.x2 - b.x1) * width * (b.y2 - b.y1) * height
+            if dx * dy > 0.1 * area:
+                return False
+            touched = True
+    return touched
+
+
+def _refine_direct(
+    index: int,
+    rows: tuple[NormalizedDetection, ...],
+    first: list[NormalizedDetection],
+    second: list[NormalizedDetection],
+    opposite: int,
+) -> NormalizedDetection:
+    direct = rows[index]
+    matches = _matching(direct, first)
+    if len(matches) != 1:
+        return direct
+    detail = matches[0]
+    a, b = direct.bounding_box, detail.bounding_box
+    for group in (rows, first, second):
+        for j, other in enumerate(group):
+            if (group is rows and j == index) or other is detail:
+                continue
+            if other.class_id != opposite and (
+                group is second or other.class_id != direct.class_id
+            ):
+                continue
+            if any(bounding_box_iou(other.bounding_box, box) > 0 for box in (a, b)):
+                return direct
+    # Twice the linear resolution gives four times the sampled area. Use
+    # the area gain only for stronger unique matches, never for the score.
+    gain = 4 if detail.confidence > direct.confidence else 2
+    detail_weight = gain * detail.confidence
+    weight = detail_weight / (detail_weight + direct.confidence)
+    fused = NormalizedBoundingBox(
+        x1=a.x1 + weight * (b.x1 - a.x1),
+        y1=a.y1 + weight * (b.y1 - a.y1),
+        x2=a.x2 + weight * (b.x2 - a.x2),
+        y2=a.y2 + weight * (b.y2 - a.y2),
+    )
+    return direct.model_copy(update={"bounding_box": fused})
+
+
+def _matching(
+    target: NormalizedDetection, rows: list[NormalizedDetection]
+) -> list[NormalizedDetection]:
+    return [
+        r
+        for r in rows
+        if r.class_id == target.class_id
+        and bounding_box_iou(r.bounding_box, target.bounding_box) >= 0.5
+    ]
+
+
+def _head_candidates(
+    box: NormalizedBoundingBox, people: tuple[NormalizedBoundingBox, ...]
+) -> set[int]:
+    x, y = (box.x1 + box.x2) / 2, (box.y1 + box.y2) / 2
+    return {
+        index
+        for index, person in enumerate(people)
+        if person.x1 <= x <= person.x2 and person.y1 <= y <= (person.y1 + person.y2) / 2
+    }
 
 
 class GogglesScaleConsensusDetector:
@@ -30,7 +355,10 @@ class GogglesScaleConsensusDetector:
     async def detect(self, frame: FrameEnvelope) -> DetectionBatch:
         original = await self._detector.detect(frame)
         _require_batch(original, frame)
-        if any(d.class_id in (4, 7) for d in original.detections):
+        direct = tuple(d.bounding_box for d in original.detections if d.class_id in (4, 7))
+        people = tuple(d.bounding_box for d in original.detections if d.class_id == 5)
+        covered = {i for box in direct for i in _head_candidates(box, people)}
+        if direct and len(covered) == len(people):
             return self._result(frame, original, original.detections)
 
         scales: list[tuple[NormalizedDetection, ...]] = []
@@ -56,6 +384,21 @@ class GogglesScaleConsensusDetector:
             if len(matches) != 1:
                 continue
             second = matches[0]
+            if direct:
+                # Only recover a uniquely located, previously uncovered head.
+                # Never let a shifted positive cancel a direct negative.
+                owners = _head_candidates(first.bounding_box, people)
+                if (
+                    len(owners) != 1
+                    or owners & covered
+                    or owners != _head_candidates(second.bounding_box, people)
+                    or any(
+                        bounding_box_iou(candidate.bounding_box, box) > 0
+                        for box in direct
+                        for candidate in (first, second)
+                    )
+                ):
+                    continue
             if (
                 sum(
                     bounding_box_iou(other.bounding_box, second.bounding_box) >= 0.5
@@ -76,7 +419,7 @@ class GogglesScaleConsensusDetector:
         detections: tuple[NormalizedDetection, ...],
     ) -> DetectionBatch:
         provenance = {
-            "adapter": "nov26-goggles-scale-consensus-v1",
+            "adapter": "nov26-goggles-scale-consensus-v3",
             "factors": _FACTORS,
             "agreementIou": 0.5,
             "sourceCoverage": 0.9,
@@ -131,7 +474,7 @@ def _project_positives(
     left, top, width, height = content
     result: list[NormalizedDetection] = []
     for detection in batch.detections:
-        if detection.class_id != 4:
+        if detection.class_id != 4 or detection.confidence < 0.30:
             continue
         box = detection.bounding_box
         projected = (

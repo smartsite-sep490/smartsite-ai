@@ -1849,4 +1849,3 @@ eyes and the nose. They cannot override a tracked owner or create evidence.
 For both evidence and previews a compact proposal spanning the nose and
 mouth and staying inside the vertical face bounds is ambiguous even if it
 crosses the cheeks. This can also hide a real glove held over the mouth.
-

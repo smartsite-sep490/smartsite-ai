@@ -2532,3 +2532,59 @@ async def test_side_proposal_needs_unique_strong_recheck_on_same_frame(case):
     assert ((n, 90) in calls) == (case != "clipped")
     hooks = [d for d in result.detections if d.class_id == 14]
     assert [d.confidence for d in hooks] == ([0.78] if case == "confirmed" else [])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", ["match", "rounded", "clipped", "elsewhere", "duplicate", "weak"])
+async def test_corner_fragment_only_guides_complete_harness_recheck(case):
+    frame = _frame(1, datetime(2026, 12, 6, tzinfo=UTC)).model_copy(
+        update={"width": 400, "height": 400, "payload": bytes(480000)}
+    )
+    box = type(HOOK_DET.bounding_box)
+    calls = []
+
+    class Detail:
+        async def detect(self, source):
+            calls.append(source.width)
+            rows = ()
+            if source.width == 200 and source.sequence_number == 5:
+                rows = (
+                    HARNESS_DET.model_copy(
+                        update={
+                            "confidence": 0.35,
+                            "bounding_box": box(
+                                x1=0.68, y1=0.52, x2=0.994 if case == "rounded" else 1, y2=1
+                            ),
+                        }
+                    ),
+                )
+            if source.width == 132:
+                left = {"clipped": 0.0, "elsewhere": 0.01, "rounded": 0.594}.get(case, 0.55)
+                belt = HARNESS_DET.model_copy(
+                    update={
+                        "confidence": 0.49 if case == "weak" else 0.75,
+                        "bounding_box": box(
+                            x1=left, y1=0.12, x2=0.16 if case == "elsewhere" else 0.90, y2=0.45
+                        ),
+                    }
+                )
+                rows = (belt, belt) if case == "duplicate" else (belt,)
+            return await FakeDetector(rows).detect(source)
+
+    detector = PresentOnlyObjectSupplementDetector(
+        Detail(),
+        prompt_class_map=_PROMPTS_3,
+        prompt_embedding_sha256="a" * 64,
+        fall_gear_detail=True,
+        paired_hook_detail=True,
+        early_hook_detail=True,
+    )
+    for n in range(1, 6):
+        calls.clear()
+        result = await detector.detect(frame.model_copy(update={"sequence_number": n}))
+    assert calls == [400, 200, 132]
+    assert [d.confidence for d in result.detections] == (
+        [0.75] if case in ("match", "rounded") else []
+    )
+    if case == "rounded":
+        assert result.detections[0].bounding_box.x2 == pytest.approx((101 + 132 * 0.90) / 400)

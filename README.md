@@ -1684,6 +1684,13 @@ exactly one harness proposal scoring at least 0.40. Where a full-frame
 anchor exists it must match this harness at IoU ≥ 0.50. These checks use
 only the current frame and do not establish attachment or worker identity.
 
+Paired detail v22 in offline `earlyHookDetail` mode can revisit one
+clipped quadrant harness (0.30 to below 0.50) when the full frame has
+no belt and the tile has no accepted detail. Only a unique, complete
+harness scoring at least 0.50 in a 33% crop can be emitted. At least
+half the smaller box must overlap. Seam rounding up to 1.5 pixels applies
+only to matching. The fragment cannot supply hook evidence.
+
 Paired detail v21 rechecks clipped center harness proposals even at high
 confidence. The complete second observation must match at IoU ≥ 0.85.
 The 12% source size limit now applies to both hook views.

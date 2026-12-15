@@ -889,6 +889,37 @@ class PresentOnlyObjectSupplementDetector:
                                     }
                                 )
                             )
+        # A single weak harness split at a quadrant seam can guide a closer
+        # view. Never use this fragment to corroborate a hook.
+        elif self._early_hook_detail and 4 <= step < 8 and not anchors and not candidates:
+            belts = [row for row in batch.detections if row.class_id == 1]
+            if (
+                len(belts) == 1
+                and 0.30 <= belts[0].confidence < 0.50
+                and cut_at_tile(belts[0].bounding_box)
+            ):
+                fragment_box = belts[0].bounding_box
+                hint = project(fragment_box)
+                # A partial box can end just inside the seam due to detector
+                # rounding. Snap only the matching bounds, never the output.
+                seam = NormalizedBoundingBox(
+                    x1=x / w if fragment_box.x1 * tw <= 1.5 else hint.x1,
+                    y1=y / h if fragment_box.y1 * th <= 1.5 else hint.y1,
+                    x2=(x + tw) / w if (1 - fragment_box.x2) * tw <= 1.5 else hint.x2,
+                    y2=(y + th) / h if (1 - fragment_box.y2) * th <= 1.5 else hint.y2,
+                )
+                tw, th = round(w * 0.33), round(h * 0.33)
+                x = max(0, min(w - tw, round(w * (hint.x1 + hint.x2) / 2 - tw / 2)))
+                level = hint.y1 + 0.6 * (hint.y2 - hint.y1)
+                y = max(0, min(h - th, round(h * level - th / 2)))
+                check = await inspect_tile(x, y, tw, th)
+                matches = [row for row in check.detections if row.class_id == 1]
+                if len(matches) == 1 and center_evidence(matches[0]):
+                    confirmed = project(matches[0].bounding_box)
+                    if _overlapping_detail(seam, confirmed):
+                        paired_belts.append(
+                            matches[0].model_copy(update={"bounding_box": confirmed})
+                        )
         # A second instance of an already seen class needs a local pair.
         # Do not promote an isolated wheel or a loose strap in another crop.
         context = [*present, *candidates]
@@ -1014,7 +1045,7 @@ class PresentOnlyObjectSupplementDetector:
         }
         if self._fall_gear_detail:
             if self._early_hook_detail:
-                provenance["earlyHookDetail"] = "side-recheck-225-v21"
+                provenance["earlyHookDetail"] = "side-recheck-225-corner-330-v22"
             provenance["fallGearDetail"] = (
                 "paired-corners-625-500-sides-330-center-625-375-seam-v19"
                 if self._paired_hook_detail

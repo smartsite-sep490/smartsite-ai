@@ -1801,6 +1801,23 @@ alone proves neither pre-login timing nor inference. Compare the timestamps
 of the launch and fresh analyzed frames against the first interactive logon
 in the same boot. Do not compare uptime across reboots.
 
+Before administrative setup on a clean Windows test host, prepare a disabled
+definition as an ordinary user. Use the installed Python environment and
+the dedicated operator's approved local or domain user SID.
+
+```powershell
+.\deploy\Prepare-SourceHostTask.ps1 -OperatorProfile $profilePath -Interpreter $pythonPath -OperatorSid $operatorSid -OutputFile $newXmlPath
+```
+
+This checks isolated imports, profile paths and the Windows scheduler parser.
+It refuses existing attempt directories, maintenance or halt markers and
+existing output files. Investigate these states without deleting them.
+The script never requests elevation, registers a task or stores credentials.
+It does not verify account membership, batch logon rights, secrets or GPU
+access. An administrator must separately review the disabled XML and file
+ACLs, provision the account and register the boot trigger once on the test
+host. Enable only after checking the independent Backend recovery loop.
+
 For a pre-login rehearsal, use an isolated Windows host with an approved
 noninteractive task account and an automatically connected network. Verify
 the installed interpreter can load the intended GPU provider under that

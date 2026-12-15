@@ -588,9 +588,26 @@ loopback and generates H.264 locally. It never reads camera credentials.
 With two sources, require first images within 5 seconds, gaps at most 2
 seconds, advancing sequence numbers, bounded drops in the unconsumed AI
 queue and a matching setup snapshot. The stall check requires a new session.
-In a separate test process, compare the default probe against
-`OPENCV_FFMPEG_CAPTURE_OPTIONS=rtsp_transport;tcp|analyzeduration;500000|probesize;32768`
-set before importing OpenCV. Do not rewrite global host settings.
+Use `python scripts/rtsp_preview_soak.py --isolation` to interrupt one
+source while two other cameras keep sending frames. The test rejects a stale
+session reappearing after expiry and requires an updated setup image on the
+replacement session. It measures JPEG delivery with no inference consumer.
+
+The dedicated `smartsite-ai-camera-runtime` command applies a 500 ms analysis
+budget and a 32 KiB FFmpeg probe size when all sources are live RTSP and at
+least two share a process. OpenCV can serialize camera opens. The preset
+prefers TCP and preserves fallback. Single cameras, mixed sources, embedded
+callers, check mode and explicit FFmpeg options keep their probe settings.
+For streams that need longer probing, set `SMARTSITE_AI_FAST_RTSP_PROBE=0`
+for the dedicated command. This also enables a baseline run of the soak.
+
+On OpenCV builds with FFmpeg timeout support, live RTSP opens request a
+5 s timeout and reads request 3 s. Ignore decoded frames arriving after
+the read budget, including buffered frames returned by a stalled source.
+An empty read can retry within the budget. Reopening starts a new session.
+Camera I/O uses one serial executor per live source and drains in-flight
+native work before releasing the capture. These limits do not guarantee
+an end-to-end recovery time on every decoder or network.
 
 ### Source probe
 

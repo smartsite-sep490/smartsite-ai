@@ -13,6 +13,7 @@ import numpy as np
 from smartsite_ai.ingestion.config import StreamConfig
 from smartsite_ai.ingestion.opencv_source import OpenCvFrameSource
 from smartsite_ai.ingestion.queue import PreviewFrameQueue
+from smartsite_ai.ingestion.rtsp_probe import multi_camera_probe
 from smartsite_ai.ingestion.status import StreamState
 from smartsite_ai.ingestion.worker import StreamWorker
 from smartsite_ai.runtime.media_preview import CameraPreviewObserver
@@ -69,7 +70,7 @@ async def serve(reader, writer, frames, stalled=None):
         n = 0
         i = 0
         while not reader.at_eof() and not writer.is_closing():
-            if stalled is not None and i == 40 and not stalled.is_set():
+            if stalled is not None and "/stall " in req and i == 40 and not stalled.is_set():
                 # Keep the socket connected but stop delivering RTP once.
                 stalled.set()
                 await reader.read()
@@ -93,14 +94,18 @@ async def serve(reader, writer, frames, stalled=None):
         writer.close()
 
 
-async def measure(port, key, seconds):
-    config = StreamConfig(
+def camera(port, key):
+    return StreamConfig(
         stream_id=key,
         camera_external_id=key,
         source_url=f"rtsp://127.0.0.1:{port}/{key}",
         is_live=True,
         max_queue_size=2,
     )
+
+
+async def measure(config, seconds):
+    key = config.stream_id
     queue = PreviewFrameQueue()
     stream = StreamWorker(config, source=OpenCvFrameSource(config), preview_frames=queue)
     view = CameraPreviewObserver(
@@ -154,68 +159,69 @@ async def measure(port, key, seconds):
         await view.stop()
 
 
-async def recover():
+async def recover(config, stalled):
+    queue = PreviewFrameQueue()
+    stream = StreamWorker(
+        config, source=OpenCvFrameSource(config, live_read_attempts=3), preview_frames=queue
+    )
+    view = CameraPreviewObserver(
+        "stall",
+        queue,
+        source_kind="LIVE",
+        is_streaming=lambda: stream.state == StreamState.STREAMING,
+    )
+    now = asyncio.get_running_loop().time
+    await view.start()
+    try:
+        async with asyncio.timeout(25):
+            await stream.start()
+            await stalled.wait()
+            start = now()
+            first = view.latest()
+            if not first:
+                raise RuntimeError("First session never delivered a JPEG")
+            while view.latest() is not None:
+                await asyncio.sleep(0.02)
+            expired = now() - start
+            while True:
+                await asyncio.sleep(0.02)
+                current = view.latest()
+                if current and current["sessionId"] == first["sessionId"]:
+                    raise RuntimeError("Retired session published stale pixels after timeout")
+                if current:
+                    snapshot = view.configuration_image()
+                    if snapshot and snapshot["frame"]["sessionId"] == current["sessionId"]:
+                        print(json.dumps(dict(expired=expired, recovered=now() - start)))
+                        return int(expired > 2.2)
+    finally:
+        await stream.stop()
+        await view.stop()
+
+
+async def main(seconds, *, stall=False, peers=2):
     frames = list(pictures())
-    stalled = asyncio.Event()
+    stalled = asyncio.Event() if stall else None
     async with await asyncio.start_server(
         lambda r, w: serve(r, w, frames, stalled), "127.0.0.1", 0
     ) as server:
         port = server.sockets[0].getsockname()[1]
-        config = StreamConfig(
-            stream_id="stall",
-            camera_external_id="stall",
-            source_url=f"rtsp://127.0.0.1:{port}/stall",
-            is_live=True,
-            max_queue_size=2,
-        )
-        queue = PreviewFrameQueue()
-        stream = StreamWorker(
-            config, source=OpenCvFrameSource(config, live_read_attempts=3), preview_frames=queue
-        )
-        view = CameraPreviewObserver(
-            "stall",
-            queue,
-            source_kind="LIVE",
-            is_streaming=lambda: stream.state == StreamState.STREAMING,
-        )
-        now = asyncio.get_running_loop().time
-        await view.start()
-        try:
-            async with asyncio.timeout(25):
-                await stream.start()
-                await stalled.wait()
-                start = now()
-                first = view.latest()
-                if not first:
-                    raise RuntimeError("First session never delivered a JPEG")
-                while view.latest() is not None:
-                    await asyncio.sleep(0.02)
-                expired = now() - start
-                while True:
-                    await asyncio.sleep(0.02)
-                    current = view.latest()
-                    if current and current["sessionId"] != first["sessionId"]:
-                        snapshot = view.configuration_image()
-                        if snapshot and snapshot["frame"]["sessionId"] == current["sessionId"]:
-                            print(json.dumps(dict(expired=expired, recovered=now() - start)))
-                            return int(expired > 2.2)
-        finally:
-            await stream.stop()
-            await view.stop()
-
-
-async def main(seconds):
-    frames = list(pictures())
-    async with await asyncio.start_server(
-        lambda r, w: serve(r, w, frames), "127.0.0.1", 0
-    ) as server:
-        port = server.sockets[0].getsockname()[1]
-        results = await asyncio.gather(*(measure(port, key, seconds) for key in ("cam-a", "cam-b")))
-        print(json.dumps(results))
-        return int(any(r["gap"] > 2 or r["first"] > 5 or not r["dropped"] for r in results))
+        healthy = [camera(port, key) for key in ("cam-a", "cam-b")[:peers]]
+        target = camera(port, "stall") if stall else None
+        configs = healthy + ([target] if target else [])
+        with multi_camera_probe(configs):
+            async with asyncio.TaskGroup() as group:
+                feeds = [group.create_task(measure(config, seconds)) for config in healthy]
+                recovery = group.create_task(recover(target, stalled)) if target else None
+        results = [feed.result() for feed in feeds]
+        if results:
+            print(json.dumps(results))
+        failed = any(r["gap"] > 2 or r["first"] > 5 or not r["dropped"] for r in results)
+        return int(failed or (recovery is not None and recovery.result() != 0))
 
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--stall"]:
-        raise SystemExit(asyncio.run(recover()))
+        raise SystemExit(asyncio.run(main(0, stall=True, peers=0)))
+    if sys.argv[1:] == ["--isolation"]:
+        raise SystemExit(asyncio.run(main(30, stall=True)))
     raise SystemExit(asyncio.run(main(int(sys.argv[1]) if len(sys.argv) > 1 else 1800)))

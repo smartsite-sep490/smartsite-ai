@@ -915,3 +915,40 @@ def test_timer_reports_marker_conflicts_after_guard_exit(tmp_path, monkeypatch, 
         assert seen[-1] == "HOST_TASK_HALTED"
     else:
         assert (tmp_path / "scheduled-attempt-0" / "foreign").is_file()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows scheduled guard")
+@pytest.mark.parametrize("failure_at", [1, 2])
+def test_timer_retries_boot_memory_pressure_without_latching(tmp_path, monkeypatch, failure_at):
+    from types import SimpleNamespace
+
+    from smartsite_ai.tools import source_host_supervisor as host
+    from smartsite_ai.tools import source_host_task as task
+    from smartsite_ai.tools import source_operator
+
+    calls = []
+
+    def load(path):
+        calls.append(path)
+        if len(calls) == failure_at:
+            raise MemoryError
+        return SimpleNamespace(state_directory=tmp_path)
+
+    monkeypatch.setattr(source_operator, "load_operator_profile", load)
+    monkeypatch.setattr(host, "contain_operator", lambda: None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["host", "--retry-directory", str(tmp_path), "--profile", "test", "--retry-spawn-memory"],
+    )
+    assert task.run() == 0
+    assert len(calls) == failure_at
+    assert not list(tmp_path.glob("scheduled-*"))
+    started = []
+    monkeypatch.setattr(task, "scheduled_guard", lambda: started.append(True) or 0)
+    (tmp_path / "PAUSE_SUPERVISOR").touch()
+    assert task.run() == 0
+    assert not started
+    (tmp_path / "PAUSE_SUPERVISOR").unlink()
+    assert task.run() == 0
+    assert started == [True]

@@ -71,6 +71,9 @@ def run() -> int:
         else:
             _report("HOST_TASK_BUDGET_EXHAUSTED")
             return 0
+    except MemoryError:
+        _report("HOST_WAITING_FOR_MEMORY")
+        return 0
     except OSError:
         _report("HOST_TASK_STATE_UNAVAILABLE")
         return 0

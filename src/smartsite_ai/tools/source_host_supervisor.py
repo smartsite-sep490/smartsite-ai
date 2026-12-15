@@ -190,10 +190,17 @@ def scheduled_guard() -> int:
     return 0
 
 
+class _BootMemoryPressure(MemoryError):
+    """No child or supervisor lease exists yet. A timer can safely retry."""
+
+
 def scheduled_result() -> int:
     """Keep the OS retry budget exclusively for unexpected process loss."""
     try:
         result = main(["--guard-supervisor", *sys.argv[1:]])
+    except _BootMemoryPressure:
+        _report("HOST_WAITING_FOR_MEMORY")
+        return 0
     except KeyboardInterrupt:
         return 0
     except (Exception, SystemExit):
@@ -246,13 +253,18 @@ def _run_host(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         return source_operator.main(
             argv, supervisor_directory=directory, stall_timeout=args.stall_timeout_seconds
         )
-    profile = source_operator.load_operator_profile(profile_path)
+    try:
+        profile = source_operator.load_operator_profile(profile_path)
+        digest = hashlib.sha256(profile.model_dump_json().encode()).hexdigest()
+    except MemoryError as error:
+        if args.guard_supervisor and args.retry_spawn_memory:
+            raise _BootMemoryPressure from error
+        raise
     floor = profile.minimum_available_memory_bytes
     if floor is None:
         parser.error("Set minimumAvailableMemoryBytes before supervising")
     state = profile.state_directory
     guarded_epoch = None
-    digest = hashlib.sha256(profile.model_dump_json().encode()).hexdigest()
     if args.guarded:
         contain_operator()
         guarded_epoch = Path(os.environ.pop("SMARTSITE_GUARD_EPOCH")).resolve(strict=True)

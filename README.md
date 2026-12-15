@@ -1754,7 +1754,10 @@ returns without starting a host. PAUSE_SUPERVISOR blocks launch before
 charging a slot. The configured path must match the validated profile.
 Busy ownership leases defer the attempt. Clean exits return the current
 slot, so keep PAUSE_SUPERVISOR in place throughout maintenance. Handled
-failures create scheduled-halted so the timer cannot clear the crash fuse. Collect logs
+failures create scheduled-halted so the timer cannot clear the crash fuse.
+Memory pressure during timer preflight or initial guard profile loading
+(with --retry-spawn-memory) defers startup to the next tick without charging a
+crash attempt. This exemption never covers an ambiguous child wait. Collect logs
 independently. To rearm after investigating, disable the task, confirm the
 old tree is gone and archive only these marker directories before enabling
 the task. Do not remove leases or state. Real OS boot, unattended credentials,

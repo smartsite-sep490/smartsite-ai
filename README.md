@@ -574,6 +574,24 @@ uv run --frozen --extra cuda126 smartsite-ai-camera-runtime `
   --manifest 'C:\SmartSiteData\config\camera-runtime.json'
 ```
 
+### MF05 camera continuity during detector outages
+
+Video and setup snapshots run on a dedicated single encoder per camera.
+The latest-frame queue fences source changes. A slow optional overlay lookup
+shares a 25 ms budget with the other overlay lookups for that iteration.
+A frame from a retired session cannot refresh the current setup snapshot.
+
+For a synthetic RTSP check, use a disposable vision environment with PyAV,
+numpy and OpenCV installed. Run `python scripts/rtsp_preview_soak.py 120`
+and `python scripts/rtsp_preview_soak.py --stall`. The script binds to
+loopback and generates H.264 locally. It never reads camera credentials.
+With two sources, require first images within 5 seconds, gaps at most 2
+seconds, advancing sequence numbers, bounded drops in the unconsumed AI
+queue and a matching setup snapshot. The stall check requires a new session.
+In a separate test process, compare the default probe against
+`OPENCV_FFMPEG_CAPTURE_OPTIONS=rtsp_transport;tcp|analyzeduration;500000|probesize;32768`
+set before importing OpenCV. Do not rewrite global host settings.
+
 ### Source probe
 
 `smartsite-ai-source-probe` checks one video or camera source before the runtime opens a model.
@@ -1633,21 +1651,3 @@ smaller one and has at least twice its area. This may hide overlapping hooks.
 A visible hook gives no evidence that it is attached. No missing classes,
 permissions or violation decisions are added. Qualify latency and false
 positives before connecting this option to a shared camera runtime.
-
-### MF05 camera continuity during detector outages
-
-Video and setup snapshots run on a dedicated single encoder per camera.
-The latest-frame queue fences source changes. A slow optional overlay lookup
-shares a 25 ms budget with the other overlay lookups for that iteration.
-A frame from a retired session cannot refresh the current setup snapshot.
-
-For a synthetic RTSP check, use a disposable vision environment with PyAV,
-numpy and OpenCV installed. Run `python scripts/rtsp_preview_soak.py 120`
-and `python scripts/rtsp_preview_soak.py --stall`. The script binds to
-loopback and generates H.264 locally. It never reads camera credentials.
-With two sources, require first images within 5 seconds, gaps at most 2
-seconds, advancing sequence numbers, bounded drops in the unconsumed AI
-queue and a matching setup snapshot. The stall check requires a new session.
-In a separate test process, compare the default probe against
-`OPENCV_FFMPEG_CAPTURE_OPTIONS=rtsp_transport;tcp|analyzeduration;500000|probesize;32768`
-set before importing OpenCV. Do not rewrite global host settings.

@@ -20,7 +20,20 @@ def test_prepare_disabled_boot_task(tmp_path):
     state = Path(doc["stateDirectory"])
     output = tmp_path / "test.xml"
 
-    def prepare(sid="S-1-5-21-123-456-789-1010"):
+    current_sid = subprocess.check_output(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+        ],
+        text=True,
+    ).strip()
+    if not current_sid.startswith("S-1-5-21-"):
+        pytest.skip("Needs a Windows user SID to validate the disabled task")
+
+    def prepare(sid=current_sid):
         return subprocess.run(
             [
                 "powershell.exe",
@@ -42,6 +55,8 @@ def test_prepare_disabled_boot_task(tmp_path):
         )
 
     assert prepare("S-1-5-18").returncode != 0
+    assert not output.exists()
+    assert prepare("S-1-5-21-123-456-789-1010").returncode != 0
     assert not output.exists()
     marker = state / "PAUSE_SUPERVISOR"
     marker.touch()

@@ -8,6 +8,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $sid = [Security.Principal.SecurityIdentifier]::new($OperatorSid)
+try { $null = $sid.Translate([Security.Principal.NTAccount]) }
+catch { throw 'Operator SID cannot be resolved on this host.' }
 foreach ($path in @($OperatorProfile, $Interpreter, $OutputFile)) {
     if ($path -notmatch '^[a-zA-Z]:\\' -or $path.Contains('%') -or $path.Contains('$(')) {
         throw 'Use absolute local paths without task substitution variables.'
@@ -50,10 +52,21 @@ $service.Connect()
 $definition = $service.NewTask(0)
 $definition.XmlText = $xml.OuterXml
 if ($definition.Settings.Enabled -or $definition.Principal.RunLevel -ne 0 -or
-    $definition.Principal.LogonType -ne 1 -or $definition.Triggers.Count -ne 1 -or
-    $definition.Triggers.Item(1).Type -ne 8 -or $definition.Actions.Count -ne 1) {
+    $definition.Principal.LogonType -ne 1 -or $definition.Triggers.Count -ne 4 -or
+    $definition.Settings.MultipleInstances -ne 2 -or $definition.Actions.Count -ne 1) {
     throw 'Unexpected boot task policy.'
 }
+for ($i=1; $i -le 4; $i++) {
+    $trigger = $definition.Triggers.Item($i)
+    if ($trigger.Type -ne 8 -or [Xml.XmlConvert]::ToTimeSpan($trigger.Delay).TotalSeconds -ne (45+15*$i) -or
+        [Xml.XmlConvert]::ToTimeSpan($trigger.Repetition.Interval).TotalSeconds -ne 60) {
+        throw 'Unexpected boot trigger cadence.'
+    }
+}
+# TASK_VALIDATE_ONLY is exclusive with create/update. Never pass credentials.
+$validateOnly = 0x1
+$null = $service.GetFolder('\').RegisterTask(
+    'SmartSite-M2-ValidateOnly', $xml.OuterXml, $validateOnly, $null, $null, 0, $null)
 $file = [IO.File]::Open($OutputFile,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
 try { $xml.Save($file) } finally { $file.Dispose() }
 Write-Output 'Disabled definition prepared. No task registered.'

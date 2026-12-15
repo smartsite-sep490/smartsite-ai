@@ -720,7 +720,14 @@ def test_scheduled_recovery_template_is_dormant_bounded_and_uses_guard():
     assert task.findtext("Settings/Enabled", namespaces=ns) == "false"
     assert task.findtext("Settings/MultipleInstancesPolicy", namespaces=ns) == "IgnoreNew"
     assert task.find("Settings/RestartOnFailure", namespaces=ns) is None
-    assert task.findtext("Triggers/BootTrigger/Repetition/Interval", namespaces=ns) == "PT1M"
+    triggers = task.findall("Triggers/BootTrigger", ns)
+    assert [t.findtext("Delay", namespaces=ns) for t in triggers] == [
+        "PT60S",
+        "PT75S",
+        "PT90S",
+        "PT105S",
+    ]
+    assert all(t.findtext("Repetition/Interval", namespaces=ns) == "PT1M" for t in triggers)
     assert task.findtext("Settings/ExecutionTimeLimit", namespaces=ns) == "PT0S"
     assert task.findtext("Principals/Principal/RunLevel", namespaces=ns) == "LeastPrivilege"
     assert task.findtext("Actions/Exec/Arguments", namespaces=ns).startswith(
@@ -1136,3 +1143,24 @@ def test_task_session_reads_own_process():
 
     session, uptime = _windows_session()
     assert session >= 0 and uptime > 0
+
+
+@pytest.mark.parametrize(
+    ("samples", "expected"),
+    [([True, True], [1]), ([True, False, True, True], [1, 5, 5]), ([False, True, True], [5, 5])],
+)
+def test_guard_fast_initial_check_never_shortens_memory_recovery(samples, expected):
+    probes = iter(samples)
+    sleeps = []
+    exits = iter([1, 0])
+    assert (
+        supervise(
+            lambda: next(exits),
+            lambda: next(probes, True),
+            lambda: False,
+            sleep=sleeps.append,
+            fast_first_check=True,
+        )
+        == 0
+    )
+    assert sleeps == expected + [2, 5]

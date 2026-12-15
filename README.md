@@ -1706,7 +1706,10 @@ Add `--guard-supervisor` on Windows to retain the private epoch in a separate
 parent process. A nested kill-on-close Job drains the supervisor's descendants
 when it crashes. The guard rechecks memory, profile and maintenance before
 retrying. It holds a separate lease during backoff to exclude a second launcher.
-The two layers independently require two memory samples five seconds apart.
+Both layers require two successful memory samples. Foreground checks are
+five seconds apart. Scheduled startup uses a one-second gap for the first
+clean pair per layer. If either check encounters memory pressure, or a child
+must be retried, that layer reverts to the five-second gap.
 An inner fuse trip or rejected configuration stops the guard (reserved child
 exit 78). A successful exit, Ctrl+C or maintenance stops retries. Remove
 the flag after an orderly stop to return to single-layer supervision.
@@ -1755,10 +1758,14 @@ private directory. Provision the existing operator secrets outside the task.
 Use the interpreter that owns the process directly, with no console wrapper.
 Verify service-account environment, dependencies, network and directory ACLs
 before enabling on the VM. The scheduled entry joins a kill-on-close job before
-starting the guard. The boot trigger waits one minute and repeats every minute. The scheduler ignores
-parallel launches. On a local Windows rehearsal an on-demand task returned
+starting the guard. Four boot triggers on one task begin 60, 75, 90 and 105
+seconds after boot and repeat every minute. This gives a nominal 15-second
+retry cadence after the first minute. IgnoreNew prevents overlap and all
+triggers share the same retry budget. Scheduler delay, model loading and
+Backend reconciliation add to the time before a fresh frame is available.
+Disable the task during extended maintenance to avoid idle timer wakes. On a local Windows rehearsal an on-demand task returned
 exit code 15 after process loss and RestartOnFailure alone did not relaunch
-within 105 seconds. Use the repeating trigger with the bounded entry point.
+within 105 seconds. Use the staggered triggers with the bounded entry point.
 
 Pass `--retry-directory` first, using the absolute existing private
 stateDirectory unique to this profile. Before starting the host, the task
@@ -1809,7 +1816,8 @@ the dedicated operator's approved local or domain user SID.
 .\deploy\Prepare-SourceHostTask.ps1 -OperatorProfile $profilePath -Interpreter $pythonPath -OperatorSid $operatorSid -OutputFile $newXmlPath
 ```
 
-This checks isolated imports, profile paths and the Windows scheduler parser.
+This checks isolated imports, profile paths, SID resolution and the disabled
+XML through the Windows scheduler service with TASK_VALIDATE_ONLY.
 It refuses existing attempt directories, maintenance or halt markers and
 existing output files. Investigate these states without deleting them.
 The script never requests elevation, registers a task or stores credentials.

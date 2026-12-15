@@ -177,6 +177,7 @@ def supervise(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
     retry_spawn_memory: bool = False,
+    fast_first_check: bool = False,
 ) -> int:
     failures = 0
     memory_delay = 1
@@ -196,7 +197,11 @@ def supervise(
             _report("HOST_WAITING_FOR_MEMORY")
             waiting = True
         if consecutive < 2:
-            sleep(5)
+            # Only shorten the first clean sample pair on scheduled startup.
+            # Any pressure or later retry uses the full stabilization interval.
+            delay = 1 if fast_first_check and admitted else 5
+            fast_first_check = False
+            sleep(delay)
             continue
         waiting = False
         started = clock()
@@ -382,6 +387,7 @@ def _run_host(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if floor is None:
         parser.error("Set minimumAvailableMemoryBytes before supervising")
     state = profile.state_directory
+    scheduled = False
     guarded_epoch = None
     if args.guarded:
         contain_operator()
@@ -486,6 +492,7 @@ def _run_host(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             lambda: probe_memory_admission(floor).ready,
             lambda: maintenance_requested(state),
             retry_spawn_memory=args.retry_spawn_memory,
+            fast_first_check=scheduled or args.scheduled_slot is not None,
         )
         return _SUPERVISION_STOPPED if args.guarded and result else result
 

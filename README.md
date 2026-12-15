@@ -1684,6 +1684,13 @@ exactly one harness proposal scoring at least 0.40. Where a full-frame
 anchor exists it must match this harness at IoU ≥ 0.50. These checks use
 only the current frame and do not establish attachment or worker identity.
 
+Paired detail v23 adds a bounded fourth detector call in offline
+`earlyHookDetail` mode only after a small, complete quadrant harness
+recheck with no connector in either tile or eligible source hook. A single
+complete hook must straddle the harness edge near its lower end. Never infer
+attachment from this observation. The extra 27.5% crop cost 145 ms in one
+local CPU probe. Measure live latency separately before enabling this path.
+
 Paired detail v22 in offline `earlyHookDetail` mode can revisit one
 clipped quadrant harness (0.30 to below 0.50) when the full frame has
 no belt and the tile has no accepted detail. Only a unique, complete
@@ -1751,6 +1758,12 @@ enabling it on any live source.
 
 Omit the option to restore the prior four-corner path. Both options default
 to false. The prompt digest and detail mode are part of the composed hash.
+
+Distance v13 shifts the first half-frame crop just enough to include
+the gloves whose centers it covers when they fit together. Full-frame
+eyewear coordinates are retained when the first crop cuts the source
+box. A partial tight view cannot override a complete first estimate.
+No extra inference pass is required.
 
 Distance v12 permits a second glove confirmed in both crops next to an
 existing glove at IoU ≤ 0.10 with at most 25% of the smaller box covered.

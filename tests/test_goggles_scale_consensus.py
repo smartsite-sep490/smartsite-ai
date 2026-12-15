@@ -548,3 +548,29 @@ def test_nested_glove_cannot_be_recovered_as_a_second_hand():
     raw = ScriptedDetector([(direct,), (nested,)])
     assert asyncio.run(DistanceDetailDetector(raw).detect(source)).detections == (direct,)
     assert len(raw.seen) == 2
+
+
+def test_center_zoom_includes_glove_crossing_crop_border():
+    from smartsite_ai.inference.goggles_scale_consensus import DistanceDetailDetector
+
+    src = frame().model_copy(
+        update={
+            "width": 640,
+            "height": 640,
+            "payload": b"".join(x.to_bytes(3, "little") for x in range(640)) * 640,
+        }
+    )
+    glove = det(1, "gloves", (0.24, 0.4, 0.29, 0.5), 0.8)
+    raw = ScriptedDetector([(glove,), ()])
+    assert asyncio.run(DistanceDetailDetector(raw).detect(src)).detections == (glove,)
+    assert int.from_bytes(raw.seen[1].payload[:3], "little") < 0.24 * 640
+
+
+def test_partial_eye_crop_cannot_shrink_a_full_frame_observation():
+    from smartsite_ai.inference.goggles_scale_consensus import DistanceDetailDetector
+
+    src = frame().model_copy(update={"width": 640, "height": 640, "payload": bytes(640 * 640 * 3)})
+    eyes = det(4, "goggles", (0.4, 0.24, 0.5, 0.32), 0.8)
+    partial = det(4, "goggles", (0.30, 0.01, 0.50, 0.14), 0.9)
+    raw = ScriptedDetector([(eyes,), (partial,), ()])
+    assert asyncio.run(DistanceDetailDetector(raw).detect(src)).detections == (eyes,)

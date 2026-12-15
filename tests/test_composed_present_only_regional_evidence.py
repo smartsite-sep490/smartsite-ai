@@ -2536,7 +2536,8 @@ async def test_side_proposal_needs_unique_strong_recheck_on_same_frame(case):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("case", ["match", "rounded", "clipped", "elsewhere", "duplicate", "weak"])
-async def test_corner_fragment_only_guides_complete_harness_recheck(case):
+@pytest.mark.parametrize("probe", ["valid", "duplicate", "clipped", "weak", "above"])
+async def test_corner_fragment_only_guides_complete_harness_recheck(case, probe):
     frame = _frame(1, datetime(2026, 12, 6, tzinfo=UTC)).model_copy(
         update={"width": 400, "height": 400, "payload": bytes(480000)}
     )
@@ -2569,6 +2570,19 @@ async def test_corner_fragment_only_guides_complete_harness_recheck(case):
                     }
                 )
                 rows = (belt, belt) if case == "duplicate" else (belt,)
+            if source.width == 110:
+                hook = HOOK_DET.model_copy(
+                    update={
+                        "confidence": 0.49 if probe == "weak" else 0.75,
+                        "bounding_box": box(
+                            x1=0 if probe == "clipped" else 0.36,
+                            y1=0.05 if probe == "above" else 0.27,
+                            x2=0.62,
+                            y2=0.21 if probe == "above" else 0.49,
+                        ),
+                    }
+                )
+                rows = (hook, hook) if probe == "duplicate" else (hook,)
             return await FakeDetector(rows).detect(source)
 
     detector = PresentOnlyObjectSupplementDetector(
@@ -2582,9 +2596,15 @@ async def test_corner_fragment_only_guides_complete_harness_recheck(case):
     for n in range(1, 6):
         calls.clear()
         result = await detector.detect(frame.model_copy(update={"sequence_number": n}))
-    assert calls == [400, 200, 132]
-    assert [d.confidence for d in result.detections] == (
+    confirmed = case in ("match", "rounded")
+    assert calls == [400, 200, 132] + ([110] if confirmed else [])
+    assert [d.class_id for d in result.detections if d.class_id == 14] == (
+        [14] if confirmed and probe == "valid" else []
+    )
+    assert [d.confidence for d in result.detections if d.class_id == 13] == (
         [0.75] if case in ("match", "rounded") else []
     )
     if case == "rounded":
-        assert result.detections[0].bounding_box.x2 == pytest.approx((101 + 132 * 0.90) / 400)
+        assert next(
+            d for d in result.detections if d.class_id == 13
+        ).bounding_box.x2 == pytest.approx((101 + 132 * 0.90) / 400)

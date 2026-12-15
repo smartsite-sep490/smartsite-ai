@@ -475,6 +475,9 @@ class PresentOnlyObjectSupplementDetector:
             return []
         candidates = []
         paired_belts: list[NormalizedDetection] = []
+        hanging_hint: tuple[NormalizedBoundingBox, NormalizedBoundingBox, DetectionBatch] | None = (
+            None
+        )
         # Rotate on analyzed frames: source sequence numbers can advance by multiples of four.
         key = (frame.stream_id, frame.session_id)
         # DetectionBatch orders by confidence. A score reversal must not
@@ -920,6 +923,40 @@ class PresentOnlyObjectSupplementDetector:
                         paired_belts.append(
                             matches[0].model_copy(update={"bounding_box": confirmed})
                         )
+                        hanging_hint = (confirmed, hint, check)
+        if hanging_hint is not None:
+            belt, hint, check = hanging_hint
+            # A connector hanging just below a small harness may
+            # be outside its crop. Only the complete harness can
+            # initiate one final close-up on this source frame.
+            bw = belt.x2 - belt.x1
+            bh = belt.y2 - belt.y1
+            if (
+                2 in missing
+                and not any(d.class_id == 2 for d in (*batch.detections, *check.detections))
+                and min(bw, bh) >= 0.04
+                and max(bw, bh) <= 0.16
+                and min(w, h) >= 320
+            ):
+                left = belt.x1 + belt.x2 > hint.x1 + hint.x2
+                edge = belt.x1 if left else belt.x2
+                cx = edge + (-0.25 if left else 0.25) * bw
+                cy = belt.y2 + 0.5 * bh
+                tw, th = round(w * 0.275), round(h * 0.275)
+                x = max(0, min(w - tw, round(w * cx - tw / 2)))
+                y = max(0, min(h - th, round(h * cy - th / 2)))
+                close = await inspect_tile(x, y, tw, th)
+                items = [d for d in close.detections if d.class_id == 2]
+                if len(items) == 1 and center_evidence(items[0]):
+                    hook = project(items[0].bounding_box)
+                    if (
+                        hook.x1 < edge < hook.x2
+                        and hook.x2 - hook.x1 <= bw
+                        and hook.y2 - hook.y1 <= 0.75 * bh
+                        and belt.y2 <= (hook.y1 + hook.y2) / 2 <= cy
+                        and hook.y1 <= belt.y2 + 0.1 * bh
+                    ):
+                        verified_hooks.append(items[0].model_copy(update={"bounding_box": hook}))
         # A second instance of an already seen class needs a local pair.
         # Do not promote an isolated wheel or a loose strap in another crop.
         context = [*present, *candidates]
@@ -1045,7 +1082,7 @@ class PresentOnlyObjectSupplementDetector:
         }
         if self._fall_gear_detail:
             if self._early_hook_detail:
-                provenance["earlyHookDetail"] = "side-recheck-225-corner-330-v22"
+                provenance["earlyHookDetail"] = "corner-hanging-275-v23"
             provenance["fallGearDetail"] = (
                 "paired-corners-625-500-sides-330-center-625-375-seam-v19"
                 if self._paired_hook_detail

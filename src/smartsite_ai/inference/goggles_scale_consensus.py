@@ -38,7 +38,7 @@ class DistanceDetailDetector:
         digest = hashlib.sha256(
             json.dumps(
                 [
-                    "nov26-distance-v12",
+                    "nov26-distance-v13",
                     sorted(self._negative),
                     raw.model_artifact_id,
                     raw.model_version,
@@ -57,7 +57,8 @@ class DistanceDetailDetector:
             schedule[key] = (frame.sequence_number, index)
             if len(schedule) > 64:
                 schedule.popitem(last=False)
-            first = await self._zoom(frame, raw, index, 0.5)
+            first_tile = self._tile(frame, raw, index, 0.5)
+            first = await self._zoom(frame, raw, first_tile)
             recovered_view = False
             second: list[NormalizedDetection] = []
             # An overlapping first-tile negative already vetoes recovery, even
@@ -77,7 +78,7 @@ class DistanceDetailDetector:
                 for d in first
             ):
                 recovered_view = True
-                second = await self._zoom(frame, raw, index, 0.625)
+                second = await self._zoom(frame, raw, self._tile(frame, raw, index, 0.625))
                 # Localization-only hints never participate in recovery pairing.
                 recovery_first = [d for d in first if d.confidence >= 0.30]
                 recovery_second = [d for d in second if d.confidence >= 0.30]
@@ -133,6 +134,8 @@ class DistanceDetailDetector:
             # Never use a refined box to suppress or create another detection.
             original = tuple(rows)
             for i, direct in enumerate(raw.detections):
+                if direct.class_id == 4 and not _contains(first_tile, frame, direct.bounding_box):
+                    continue
                 if direct.class_id in self._negative:
                     rows[i] = _refine_direct(
                         i, original, first, second, self._negative[direct.class_id]
@@ -140,16 +143,19 @@ class DistanceDetailDetector:
             # Reserve the last pass for localization only if recovery did not
             # spend it. Never change a class, confidence or number of detections.
             if not recovered_view and min(frame.width, frame.height) >= 320:
+                tight_tile = self._tile(frame, raw, index, 0.375)
                 tight = None
                 for i, direct in enumerate(raw.detections):
                     box = direct.bounding_box
                     if rows[i] == direct or max(box.x2 - box.x1, box.y2 - box.y1) >= 0.16:
                         continue
                     if tight is None:
-                        tight = await self._zoom(frame, raw, index, 0.375)
+                        tight = await self._zoom(frame, raw, tight_tile)
                     opposite = self._negative[direct.class_id]
                     rows[i] = _refine_direct(i, original, first, tight, opposite)
                     if rows[i] == direct:
+                        continue
+                    if direct.class_id == 4 and not _contains(tight_tile, frame, box):
                         continue
                     refined = _refine_direct(
                         i, original, tight, first, self._negative[direct.class_id], tight_view=True
@@ -183,18 +189,37 @@ class DistanceDetailDetector:
         return DetectionBatch.from_frame(
             frame,
             model_artifact_id="nov26-distance",
-            model_version="v12",
+            model_version="v13",
             model_sha256=digest,
             detections=tuple(rows),
         )
 
-    async def _zoom(
+    def _tile(
         self, frame: FrameEnvelope, raw: DetectionBatch, index: int, ratio: float
-    ) -> list[NormalizedDetection]:
+    ) -> tuple[int, int, int, int]:
         w, h = frame.width, frame.height
         tw, th = round(w * ratio), round(h * ratio)
         ax, ay = self._positions[index]
         x, y = (w - tw) * ax // 2, (h - th) * ay // 2
+        if ratio == 0.5 and min(w, h) >= 320:
+            hands = [
+                d.bounding_box
+                for d in raw.detections
+                if d.class_id == 1
+                and d.confidence >= 0.5
+                and x < (d.bounding_box.x1 + d.bounding_box.x2) * w / 2 < x + tw
+                and y < (d.bounding_box.y1 + d.bounding_box.y2) * h / 2 < y + th
+            ]
+            if hands:
+                x = _fit_axis(x, tw, w, min(b.x1 for b in hands), max(b.x2 for b in hands))
+                y = _fit_axis(y, th, h, min(b.y1 for b in hands), max(b.y2 for b in hands))
+        return x, y, tw, th
+
+    async def _zoom(
+        self, frame: FrameEnvelope, raw: DetectionBatch, tile_bounds: tuple[int, int, int, int]
+    ) -> list[NormalizedDetection]:
+        w, h = frame.width, frame.height
+        x, y, tw, th = tile_bounds
         payload = b"".join(
             frame.payload[i : i + 3 * tw]
             for i in range(3 * (y * w + x), 3 * ((y + th) * w + x), 3 * w)
@@ -251,6 +276,25 @@ class DistanceDetailDetector:
                 continue
             rows.append(d.model_copy(update={"bounding_box": box}))
         return rows
+
+
+def _fit_axis(start: int, span: int, total: int, lo: float, hi: float) -> int:
+    """Make the smallest shift that fits all selected hands with rounding margin."""
+    lower = max(0, round(hi * total) - span + 3)
+    upper = min(total - span, round(lo * total) - 3)
+    return min(max(start, lower), upper) if lower <= upper else start
+
+
+def _contains(
+    tile: tuple[int, int, int, int], frame: FrameEnvelope, box: NormalizedBoundingBox
+) -> bool:
+    x, y, w, h = tile
+    return (
+        x <= box.x1 * frame.width
+        and box.x2 * frame.width <= x + w
+        and y <= box.y1 * frame.height
+        and box.y2 * frame.height <= y + h
+    )
 
 
 def _only_pixel_contact(

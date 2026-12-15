@@ -3,6 +3,7 @@
 import hashlib
 import json
 import socket
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -86,8 +87,26 @@ def test_parent_template_upgrade_restores_enrolled_operator_without_touching_sta
 
 def test_upgrade_rejects_active_control_or_changed_identity_without_writes(tmp_path):
     path, doc, env, runtime, old, candidate, child, pin = prepared(tmp_path)
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
+    profile = _op().load_operator_profile(path)
+    preview_ports = {
+        profile.preview_port,
+        *profile.enrollment_preview_ports,
+        *profile.browser_worker_preview_ports,
+    }
+    with ExitStack() as stack:
+        # The OS ephemeral range includes the fixture's preview ports.
+        # Keep collisions bound until a distinct control port is selected.
+        collisions = []
+        for _ in range(len(preview_ports) + 1):
+            listener = stack.enter_context(socket.socket())
+            listener.bind(("127.0.0.1", 0))
+            if listener.getsockname()[1] not in preview_ports:
+                break
+            collisions.append(listener)
+        else:
+            pytest.fail("No distinct loopback control port")
+        for occupied in collisions:
+            occupied.close()
         listener.listen()
         with pytest.raises(ValueError, match="stopped"):
             upgrade_enrolled_runtime(
@@ -98,6 +117,17 @@ def test_upgrade_rejects_active_control_or_changed_identity_without_writes(tmp_p
                 control_port=listener.getsockname()[1],
                 apply=True,
             )
+    assert runtime.read_bytes() == old
+    with pytest.raises(ValueError, match="Distinct control and preview ports"):
+        upgrade_enrolled_runtime(
+            path,
+            candidate,
+            expected_parent_sha256=pin,
+            expected_candidate_sha256=hashlib.sha256(candidate.read_bytes()).hexdigest(),
+            control_port=profile.preview_port,
+            apply=True,
+        )
+    assert runtime.read_bytes() == old
     changed = json.loads(candidate.read_bytes())
     changed["cameras"][0]["cameraId"] = "5e63e218-2553-4a33-a4c6-e28070aa9fa7"
     candidate.write_text(json.dumps(changed))

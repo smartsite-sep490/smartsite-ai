@@ -7,6 +7,27 @@ from smartsite_ai.runtime.memory_admission import (
 )
 
 
+@pytest.mark.parametrize(
+    "physical,commit,virtual", [(99, 150, 150), (150, 99, 150), (150, 150, 99)]
+)
+def test_windows_admission_respects_each_available_limit(monkeypatch, physical, commit, virtual):
+    import ctypes
+    from types import SimpleNamespace
+
+    from smartsite_ai.runtime.memory_admission import _windows_available_commit_bytes
+
+    def query(pointer):
+        status = pointer._obj
+        status.available_physical = physical
+        status.available_pagefile = commit
+        status.available_virtual = virtual
+        return 1
+
+    kernel = SimpleNamespace(GlobalMemoryStatusEx=query)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *args, **kwargs: kernel, raising=False)
+    assert _windows_available_commit_bytes() == 99
+
+
 def test_unconfigured_admission_never_reads_resources():
     def forbidden():
         raise AssertionError("unconfigured probe")
@@ -39,7 +60,12 @@ def test_invalid_admission_floor_rejected(minimum):
 
 @pytest.mark.parametrize(
     "exception",
-    [OSError("private detail"), ValueError("private detail"), AttributeError("private detail")],
+    [
+        OSError("private detail"),
+        ValueError("private detail"),
+        AttributeError("private detail"),
+        MemoryError("private detail"),
+    ],
 )
 def test_probe_failure_is_not_capacity_or_error_detail(exception):
     def fail():
@@ -102,6 +128,17 @@ def test_missing_active_memory_controller_limit_fails_closed(tmp_path, version):
         1, available_bytes=lambda: _cgroup_remaining_bytes(tmp_path, membership)
     )
     assert not result.ready and result.reason == "MEMORY_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("contents", ["", "0::", "0::relative", "0::/camera/../other"])
+def test_incomplete_membership_never_uses_host_headroom(tmp_path, contents):
+    membership = tmp_path / "membership"
+    membership.write_text(contents)
+    (tmp_path / "memory.max").write_text("max")
+    result = probe_memory_admission(
+        1, available_bytes=lambda: _cgroup_remaining_bytes(tmp_path, membership) or 100
+    )
+    assert result.reason == "MEMORY_UNAVAILABLE"
 
 
 def test_missing_cgroup_membership_is_not_unlimited_host_memory(tmp_path):

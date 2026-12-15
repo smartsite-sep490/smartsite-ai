@@ -1633,3 +1633,144 @@ smaller one and has at least twice its area. This may hide overlapping hooks.
 A visible hook gives no evidence that it is attached. No missing classes,
 permissions or violation decisions are added. Qualify latency and false
 positives before connecting this option to a shared camera runtime.
+
+### Optional Windows host supervision
+
+Use the reviewed Windows Python environment, private operator profile and
+existing service environment. Replace the source operator invocation with
+`python -m smartsite_ai.tools.source_host_supervisor --profile <absolute-profile-path> --port 62035`.
+Run one supervisor per state directory. The default operator command stays
+unsupervised. Set a measured `minimumAvailableMemoryBytes` in the profile first.
+The supervisor writes status lines to stdout and falls back to stderr if
+the log reader disconnects. A closed log stream does not count as a crash
+or stop recovery. When both streams are closed, use the local operator
+status and process health to diagnose recovery.
+
+Before startup and after an unexpected exit, require two successful host memory
+checks five seconds apart. Retry short failures after 2, 4, 8 and 16 seconds
+plus admission time. If Windows rejects process creation with error 8, 14
+or 1455 after admission, log `HOST_SPAWN_MEMORY_PRESSURE` and repeat both
+memory checks after the same backoff. These failures share the crash budget by default.
+For unattended recovery, add `--retry-spawn-memory` to the supervisor invocation.
+The three memory errors above during process creation and a Python
+`MemoryError` reloading the profile before launch can wait indefinitely,
+with delays of 2, 4, 8, 16, 32 and then 60 seconds before both admission checks.
+The profile is read again before every launch. Failure to allocate a diagnostic
+line falls back to a constant message. A failed log write cannot authorize
+a launch. These retries neither consume nor reset the existing crash count. A maintenance
+marker blocks further launches. A failed wait on a possibly running child never
+enters this retry path.
+Other creation errors stop supervision. Five failures trip the circuit. A run of at least five
+minutes resets the prior failure count unless the watchdog ended the run.
+Time spent waiting for an unresponsive loop cannot reset the crash budget.
+A clean exit or console interruption
+stops the loop. For maintenance, create `PAUSE_SUPERVISOR` under the private
+state directory and stop the operator cooperatively. The marker blocks the next
+launch and never kills an active camera. Check the marker after the memory
+probe and again after loading the profile. An unreadable marker blocks
+launches in the same way as an explicit pause. Both signed and unsigned Windows
+Ctrl+C exit codes are intentional stops. Verify all children have drained before
+offline maintenance. Remove the marker and start the supervisor again when ready.
+
+The operator joins a private Windows kill-on-close Job before starting workers.
+If the OS denies containment it cannot serve. Each physical camera gets a
+single digest in the private temporary directory for this supervisor lifetime.
+An abnormal operator exit permits reporting EXITED only for matching saved
+generation, session, scope and resource with released leases and no STOP marker.
+Backend still checks the exact live binding, permissions, resource admission
+and configuration before requesting a fresh generation. Keep its background
+recovery enabled on one always-on instance to recover without viewers.
+No browser session is recreated. Do not remove owner markers or replay credentials.
+For an optional serving-loop watchdog, add `--stall-timeout-seconds 120` to the
+supervisor command (0 disables it by default, valid range 60–3600). Choose a
+timeout longer than measured blocking work. A local thread asks the asyncio
+loop for a callback every quarter timeout. Four consecutive unanswered intervals
+after the first request end the contained process with exit 73. The supervisor
+logs `HOST_EVENT_LOOP_STALLED` and applies the same memory checks and crash budget.
+This interrupts all sources on that operator. Startup, shutdown and maintenance
+are excluded. A quiet camera or closed browser alone cannot trigger a restart.
+The same supervised timeout also watches individual YOLO calls in dedicated
+physical-camera inference children (including Site enrollment). Timing starts
+on the prediction thread after dequeue. A single call still active across
+four full sampling intervals after first observation ends that child with
+code 73. This guard stays active while draining a cancelled prediction.
+The parent supplies its own state directory to supervised children, including
+enrolled cameras. While the root maintenance marker exists or cannot be read,
+prediction watchdogs reset their elapsed samples. Removing the marker requires
+a fresh full stall interval before an exit.
+It does not stop the operator, other cameras or capture-only children.
+The ordinary generation, lease and Backend recovery checks still apply.
+Omit the timeout to disable both watches. This does not cover browser
+workers or model loading.
+Add `--guard-supervisor` on Windows to retain the private epoch in a separate
+parent process. A nested kill-on-close Job drains the supervisor's descendants
+when it crashes. The guard rechecks memory, profile and maintenance before
+retrying. It holds a separate lease during backoff to exclude a second launcher.
+The two layers independently require two memory samples five seconds apart.
+An inner fuse trip or rejected configuration stops the guard (reserved child
+exit 78). A successful exit, Ctrl+C or maintenance stops retries. Remove
+the flag after an orderly stop to return to single-layer supervision.
+The guard cannot restart itself or a powered-off machine. OS reboot, loss
+of the outermost process, a native hang holding the Python GIL, an ambiguous
+binding or an interrupted transition requires separate reconciliation.
+Rollback uses the ordinary operator command after a supervised stop.
+
+### Recovery under memory pressure
+
+Windows recovery checks available physical memory, commit headroom and virtual
+address space against the configured floor. All three must pass. This check
+cannot guarantee GPU capacity. When YOLO reports a typed allocation failure,
+the prediction thread drops the failed result, collects unused objects and
+releases unused CUDA cache if already initialized. Cleanup runs once per
+failure streak. The next successful prediction resets the guard. Live capture
+keeps its existing backoff and proceeds with fresh frames.
+
+### External Windows recovery rehearsal
+
+Run `python -m pytest tests/test_host_restart_local.py -s` on Windows with
+psutil installed to exercise isolated loopback profiles. The outer-loss test
+kills the task interpreter, checks that its descendants exited and emulates
+a scheduler retry. It verifies a fresh epoch and authenticated capabilities.
+It does not install a task, reboot Windows, open RTSP or load model weights.
+
+`deploy/source-host-task.example.xml` is a disabled template for an isolated VM.
+Do not import on a live camera host. Replace the SID and absolute paths with a
+dedicated unprivileged operator account, a trusted installed environment and a
+private directory. Provision the existing operator secrets outside the task.
+Use the interpreter that owns the process directly, with no console wrapper.
+Verify service-account environment, dependencies, network and directory ACLs
+before enabling on the VM. The scheduled entry joins a kill-on-close job before
+starting the guard. The boot trigger waits one minute and repeats every minute. The scheduler ignores
+parallel launches. On a local Windows rehearsal an on-demand task returned
+exit code 15 after process loss and RestartOnFailure alone did not relaunch
+within 105 seconds. Use the repeating trigger with the bounded entry point.
+
+Pass `--retry-directory` first, using the absolute existing private
+stateDirectory unique to this profile. Before starting the host, the task
+creates one of three exclusive scheduled-attempt-0 through scheduled-attempt-2
+directories. These are the initial launch and two retries across process
+loss, including machine restarts. Each timer invocation after exhaustion
+returns without starting a host. PAUSE_SUPERVISOR blocks launch before
+charging a slot. The configured path must match the validated profile.
+Busy ownership leases defer the attempt. Clean exits return the current
+slot, so keep PAUSE_SUPERVISOR in place throughout maintenance. Handled
+failures create scheduled-halted so the timer cannot clear the crash fuse. Collect logs
+independently. To rearm after investigating, disable the task, confirm the
+old tree is gone and archive only these marker directories before enabling
+the task. Do not remove leases or state. Real OS boot, unattended credentials,
+source resume, GPU inference and fresh frames require separate VM validation.
+Old epochs must never be adopted automatically.
+
+For rollback, create PAUSE_SUPERVISOR, stop cooperatively, confirm release,
+disable the task and revert to the foreground supervisor.
+
+For the independent silent-source fault check, run the same script with
+`--stall` instead of the duration. It stops RTP but leaves the TCP connection
+open once. The probe requires stale pixels to expire and a new session to
+publish both live and setup JPEGs. OpenCV FFmpeg live RTSP sources request
+a five-second open deadline and three-second read deadline. These are per
+native operation, not an end-to-end deadline. An empty read that consumes
+the read budget goes to reconnect immediately. Short empty reads still retry.
+Webcams, finite clips and builds without the FFmpeg controls retain their
+existing capture options. Each connected live source owns one serial I/O
+thread separate from the preview encoder and the shared inference pool.

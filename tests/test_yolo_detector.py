@@ -72,6 +72,42 @@ class FakeRunner:
         return self.rows
 
 
+@pytest.mark.anyio
+async def test_oom_releases_unused_cache_on_prediction_thread_before_next_frame(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    calls = []
+
+    class FakeOOM(RuntimeError):
+        pass
+
+    class Runner:
+        def predict(self, frame):
+            calls.append((frame.sequence_number, get_ident()))
+            if frame.sequence_number in {4, 5, 7}:
+                raise DetectorUnavailableError("provider failed") from FakeOOM("private")
+            return ()
+
+    cuda = SimpleNamespace(
+        OutOfMemoryError=FakeOOM,
+        is_initialized=lambda: True,
+        empty_cache=lambda: calls.append(("release", get_ident())),
+    )
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda))
+    detector = Yolo11Detector(make_artifact(), Runner())
+    with inference_execution():
+        for sequence in (4, 5):
+            with pytest.raises(DetectorUnavailableError):
+                await detector.detect(make_frame(sequence_number=sequence))
+        await detector.detect(make_frame(sequence_number=6))
+        with pytest.raises(DetectorUnavailableError):
+            await detector.detect(make_frame(sequence_number=7))
+    assert [op for op, _ in calls] == [4, "release", 5, 6, 7, "release"]
+    assert len({thread for _, thread in calls}) == 1
+    assert calls[0][1] != get_ident()
+
+
 class FailingRunner:
     def predict(self, frame: FrameEnvelope) -> Iterable[RawYoloDetection]:
         raise RuntimeError("provider unavailable")

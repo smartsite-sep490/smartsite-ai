@@ -1,6 +1,7 @@
 """One explicitly configured camera process, with no adoption of unknown owners."""
 
 import asyncio
+import hashlib
 import json
 import os
 from collections.abc import Awaitable, Callable, Mapping
@@ -48,6 +49,7 @@ class SourceProcessDriver:
         capture_lease_directory: Path | None = None,
         capture_lease_resource_id: UUID | None = None,
         base_lease_owner_known: Callable[[], bool] | None = None,
+        supervisor_directory: Path | None = None,
     ) -> None:
         inference_command = command if resume_command is None else resume_command
         if (
@@ -72,6 +74,7 @@ class SourceProcessDriver:
         self.command = command
         self.resume_command = inference_command
         self.stop_file = stop_file
+        self.supervisor_directory = supervisor_directory
         self.generation_file = generation_file
         self.environment = dict(environment)
         self.ready = ready
@@ -129,6 +132,43 @@ class SourceProcessDriver:
             and self._owned_generation.get("streamSessionId") == binding.streamSessionId
         )
 
+    def _receipt(self, source: str, generation: str, session: str) -> tuple[Path, bytes]:
+        assert self.supervisor_directory is not None
+        # Only opaque filenames inside the private, single-supervisor epoch.
+        assert self.capture_lease_resource_id is not None
+        resource = resolve_physical_resource_id(source, self.capture_lease_resource_id)
+        fields = [*self.scope, self.resume_camera_id, generation, session, str(resource)]
+        camera = hashlib.sha256(json.dumps(fields[:3]).encode()).hexdigest()
+        return self.supervisor_directory / camera, hashlib.sha256(
+            json.dumps(fields).encode()
+        ).digest()
+
+    def _confirmed_host_exit(self, scope: Scope, source: str, binding: ResumeBinding) -> bool:
+        if (
+            self.supervisor_directory is None
+            or not self.can_resume_stopped_owner(scope, source, binding)
+            or os.path.lexists(self.stop_file)
+        ):
+            return False
+        try:
+            path, expected = self._receipt(
+                source, binding.workerGenerationId, binding.streamSessionId
+            )
+            if not path.is_file() or is_link_like(path):
+                return False
+            with path.open("rb") as receipt:
+                if receipt.read(len(expected) + 1) != expected:
+                    return False
+            generation, lease = self._read_persisted_generation_metadata(allow_missing=False)
+            if generation != binding.workerGenerationId:
+                return False
+            self._verify_leases_released(
+                self._required_recovery_lease_ids(lease or self.capture_lease_resource_id, source)
+            )
+        except (OSError, ValueError, SourceActivationError, DatasetIntegrityError):
+            return False
+        return True
+
     def runtime_state(self, scope: Scope, source: str, binding: ResumeBinding) -> RuntimeState:
         """Observe only this driver's child; never wait, adopt, reap or restart it."""
         if (
@@ -144,6 +184,8 @@ class SourceProcessDriver:
                 and self.stop_file.is_file()
             ):
                 return "STOPPED"
+            if self._confirmed_host_exit(scope, source, binding):
+                return "EXITED"
             return "RECONCILIATION_REQUIRED"
         if not self.owns_resume(scope, source, binding):
             return "RECONCILIATION_REQUIRED"
@@ -499,6 +541,15 @@ class SourceProcessDriver:
         )
         self._current_source = source
         self._owned_generation = dict(generation)
+        if self.supervisor_directory is not None and self.capture_lease_resource_id is not None:
+            # Failed writes disable automatic recovery, never a healthy capture.
+            with suppress(OSError, DatasetIntegrityError):
+                path, digest = self._receipt(
+                    source, generation["workerGenerationId"], generation["streamSessionId"]
+                )
+                # A partial write fails closed. Bound storage to one digest per camera.
+                if not os.path.lexists(path) or (path.is_file() and not is_link_like(path)):
+                    path.write_bytes(digest)
 
     async def is_running(self, scope: Scope, generation_id: str) -> bool:
         if (

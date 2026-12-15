@@ -43,6 +43,25 @@ def configured(tmp_path: Path, *, browser_budget: int | None = None):
     return TestClient(app), owners, path, doc, env
 
 
+def test_watchdog_propagates_to_newly_enrolled_physical_camera(tmp_path):
+    _, _, path, doc, env = configured(tmp_path)
+    directory = tmp_path / "supervisor"
+    directory.mkdir()
+    app, owners = _op().build_operator_app(
+        path, env, supervisor_directory=directory, stall_timeout=120
+    )
+    headers = {
+        "Authorization": f"Bearer {CONTROL_TOKEN}",
+        "X-SmartSite-Camera-Id": str(uuid4()),
+    }
+    with TestClient(app) as client:
+        result = enroll(client, f"/v1/source-control/{doc['siteId']}/new-camera", headers)
+        assert result.status_code == 200
+        assert len(owners.drivers) == 2
+        for driver in owners.drivers.values():
+            assert driver.resume_command == (*driver.command, "--prediction-stall-seconds", "120")
+
+
 def test_browser_session_budget_does_not_change_physical_child_profile(tmp_path):
     client, _, _, doc, _ = configured(tmp_path, browser_budget=28800)
     camera = str(uuid4())

@@ -32,7 +32,7 @@ def probe_memory_admission(
         raise ValueError("Memory admission requires a positive byte threshold")
     try:
         available = (available_bytes or _available_memory_bytes)()
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, MemoryError):
         available = None
     if type(available) is not int or available < 0:
         return ResourceAdmission(False, "MEMORY_UNAVAILABLE")
@@ -69,8 +69,13 @@ def _cgroup_remaining_bytes(
     if not membership_file.is_file():
         raise OSError("Cgroup memory membership unavailable")
     remaining: list[int] = []
-    for line in membership_file.read_text().splitlines():
+    lines = membership_file.read_text().splitlines()
+    if not lines:
+        raise ValueError("Empty cgroup membership")
+    for line in lines:
         _hierarchy, controllers, group = line.split(":", 2)
+        if not group.startswith("/"):
+            raise ValueError("Invalid cgroup membership")
         if not controllers:
             base, limit_name, usage_name = root, "memory.max", "memory.current"
         elif "memory" in controllers.split(","):
@@ -133,6 +138,6 @@ def _windows_available_commit_bytes() -> int | None:
     query.restype = ctypes.c_int
     if not query(ctypes.byref(status)):
         return None
-    # ullAvailPageFile is the commit this process can still allocate. Respect
-    # process address-space availability too (important for constrained hosts).
-    return min(status.available_pagefile, status.available_virtual)
+    # A large page file can hide physical pressure. Loading a detector then
+    # risks paging out the video worker even though the allocation succeeds.
+    return min(status.available_physical, status.available_pagefile, status.available_virtual)

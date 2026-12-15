@@ -1,0 +1,341 @@
+"""Opt-in Windows supervisor for the local physical source operator."""
+
+import argparse
+import ctypes
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable
+from contextlib import ExitStack
+from pathlib import Path
+from uuid import NAMESPACE_URL, uuid5
+
+from smartsite_ai.ingestion.configuration_process_lease import ConfigurationProcessLease
+from smartsite_ai.runtime.memory_admission import probe_memory_admission
+from smartsite_ai.tools.operator_watchdog import STALL_EXIT, maintenance_requested
+
+
+def contain_operator() -> None:
+    """Own a private, non-inheritable job for this process and all future children."""
+    from ctypes import wintypes as w
+
+    class Limits(ctypes.Structure):
+        _fields_ = [
+            ("times", ctypes.c_int64 * 2),
+            ("flags", w.DWORD),
+            ("working_sets", ctypes.c_size_t * 2),
+            ("processes", w.DWORD),
+            ("affinity", ctypes.c_size_t),
+            ("priority", w.DWORD),
+            ("scheduling", w.DWORD),
+        ]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [("basic", Limits), ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateJobObjectW
+    create.argtypes = [w.LPVOID, w.LPCWSTR]
+    create.restype = w.HANDLE
+    configure = kernel.SetInformationJobObject
+    configure.argtypes = [w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD]
+    assign = kernel.AssignProcessToJobObject
+    assign.argtypes = [w.HANDLE, w.HANDLE]
+    kernel.GetCurrentProcess.restype = w.HANDLE
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    job = create(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    limits = ExtendedLimits()
+    limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not configure(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)) or not assign(
+        job, kernel.GetCurrentProcess()
+    ):
+        error = ctypes.get_last_error()
+        kernel.CloseHandle(job)
+        raise ctypes.WinError(error)
+    # The operator deliberately holds this single handle until process teardown.
+    # A crash closes it even when Python finally blocks cannot run.
+
+
+_CTRL_C_EXIT_UNSIGNED = 0xC000013A
+_CTRL_C_EXIT_SIGNED = _CTRL_C_EXIT_UNSIGNED - (1 << 32)
+_CLEAN_STOP_CODES = frozenset({0, 130, _CTRL_C_EXIT_UNSIGNED, _CTRL_C_EXIT_SIGNED})
+_SUPERVISION_STOPPED = 78
+
+
+def _spawn_operator(argv: list[str], env: dict[str, str]) -> subprocess.Popen[bytes] | None:
+    # Admission is a snapshot. Windows can run out of commit during CreateProcess.
+    # Only retry creation failures, never a wait error on a possibly live child.
+    try:
+        return subprocess.Popen(argv, env=env)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) not in (8, 14, 1455):
+            raise
+        return None
+
+
+def _wait_operator(child: subprocess.Popen[bytes], *, shutdown_timeout: float = 30.0) -> int:
+    with child:
+        try:
+            return child.wait()
+        except KeyboardInterrupt:
+            # Both share the console. Give the operator time to drain captures.
+            try:
+                child.wait(timeout=shutdown_timeout)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                try:
+                    child.kill()
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    if child.poll() is None:
+                        raise
+                while True:
+                    try:
+                        child.wait()
+                        break
+                    except KeyboardInterrupt:
+                        pass
+            return 130
+
+
+def _report(state: str, **counts: int) -> None:
+    """Losing the process that tails logs must not stop the recovery loop."""
+    try:
+        line = json.dumps({"state": state, **counts}) + "\n"
+    except MemoryError:
+        # Static fallback while the supervisor is waiting for memory.
+        line = '{"state":"HOST_DIAGNOSTICS_MEMORY_PRESSURE"}\n'
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        try:
+            stream.write(line)
+            stream.flush()
+            return
+        except (OSError, ValueError, MemoryError):
+            # Broken pipe or closed stream. Neither is a child failure.
+            continue
+
+
+def supervise(
+    launch: Callable[[], int | None],
+    ready: Callable[[], bool],
+    paused: Callable[[], bool],
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    retry_spawn_memory: bool = False,
+) -> int:
+    failures = 0
+    memory_delay = 1
+    consecutive = 0
+    waiting = False
+    while not paused():
+        try:
+            admitted = ready()
+        except MemoryError:
+            # Even constructing the probe result can fail under commit pressure.
+            # No child was launched. Require two fresh samples before retrying.
+            admitted = False
+        consecutive = min(2, consecutive + 1) if admitted else 0
+        if paused():
+            return 0
+        if not consecutive and not waiting:
+            _report("HOST_WAITING_FOR_MEMORY")
+            waiting = True
+        if consecutive < 2:
+            sleep(5)
+            continue
+        waiting = False
+        started = clock()
+        code = launch()
+        if code in _CLEAN_STOP_CODES:
+            return 0
+        if code is None and retry_spawn_memory:
+            # CreateProcess did not start a child. Never retry an ambiguous wait
+            # failure, or forgive crashes of previously running children.
+            consecutive = 0
+            memory_delay = min(60, memory_delay * 2)
+            _report("HOST_SPAWN_MEMORY_PRESSURE", failures=failures, retryAfterSeconds=memory_delay)
+            if paused():
+                return 0
+            sleep(memory_delay)
+            continue
+        memory_delay = 1
+        # An unresponsive loop can spend the entire reset interval waiting
+        # for the watchdog. Elapsed time alone cannot prove useful uptime.
+        stable = code is not None and code != STALL_EXIT and clock() - started >= 300
+        failures = 1 if stable else failures + 1
+        state = "HOST_SPAWN_MEMORY_PRESSURE" if code is None else "HOST_EXITED"
+        if code == STALL_EXIT:
+            state = "HOST_EVENT_LOOP_STALLED"
+        _report(state, failures=failures)
+        if failures >= 5:
+            return 1
+        if paused():
+            return 0
+        consecutive = 0
+        sleep(2**failures)
+    return 0
+
+
+def scheduled_guard() -> int:
+    scheduled_result()
+    return 0
+
+
+def scheduled_result() -> int:
+    """Keep the OS retry budget exclusively for unexpected process loss."""
+    try:
+        result = main(["--guard-supervisor", *sys.argv[1:]])
+    except KeyboardInterrupt:
+        return 0
+    except (Exception, SystemExit):
+        result = _SUPERVISION_STOPPED
+    if result not in _CLEAN_STOP_CODES:
+        # A handled failure (including the five-crash fuse) requires review.
+        # A nonzero exit here would let Task Scheduler reset the fuse.
+        _report("HOST_TASK_HALTED", code=result)
+        return _SUPERVISION_STOPPED
+    return 0
+
+
+def main(arguments: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", required=True, type=Path)
+    parser.add_argument("--port", type=int, default=62035)
+    parser.add_argument("--stall-timeout-seconds", type=int, default=0)
+    parser.add_argument(
+        "--retry-spawn-memory",
+        action="store_true",
+        help="Wait for Windows spawn memory without consuming crash retries",
+    )
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--contained", action="store_true", help=argparse.SUPPRESS)
+    modes.add_argument("--guarded", action="store_true", help=argparse.SUPPRESS)
+    modes.add_argument(
+        "--guard-supervisor",
+        action="store_true",
+        help="Recover unexpected supervisor loss within this private host epoch",
+    )
+    args = parser.parse_args(arguments)
+    if args.stall_timeout_seconds and not 60 <= args.stall_timeout_seconds <= 3600:
+        parser.error("Use 0 to disable the watchdog or a timeout of 60 to 3600 seconds")
+    if os.name != "nt" or not 1 <= args.port <= 65535:
+        parser.error("Requires Windows and a valid control port")
+    if args.guard_supervisor:
+        # Both the foreground guard and the scheduled guard must own the tree.
+        contain_operator()
+    return _run_host(args, parser)
+
+
+def _run_host(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    from smartsite_ai.tools import source_operator
+
+    profile_path = args.profile
+    argv = ["--profile", str(profile_path), "--port", str(args.port)]
+    if args.contained:
+        directory = Path(os.environ.pop("SMARTSITE_OPERATOR_EPOCH"))
+        contain_operator()
+        return source_operator.main(
+            argv, supervisor_directory=directory, stall_timeout=args.stall_timeout_seconds
+        )
+    profile = source_operator.load_operator_profile(profile_path)
+    floor = profile.minimum_available_memory_bytes
+    if floor is None:
+        parser.error("Set minimumAvailableMemoryBytes before supervising")
+    state = profile.state_directory
+    guarded_epoch = None
+    digest = hashlib.sha256(profile.model_dump_json().encode()).hexdigest()
+    if args.guarded:
+        contain_operator()
+        guarded_epoch = Path(os.environ.pop("SMARTSITE_GUARD_EPOCH")).resolve(strict=True)
+        if (
+            guarded_epoch.parent != state.resolve(strict=True)
+            or not guarded_epoch.name.startswith("host-epoch-")
+            or digest != os.environ.pop("SMARTSITE_GUARD_PROFILE")
+        ):
+            raise ValueError("Guard context changed")
+    with ExitStack() as stack:
+        # Remain the sole supervisor even during backoff between child lifetimes.
+        def acquire(namespace: str) -> None:
+            lock = ConfigurationProcessLease(
+                state, uuid5(NAMESPACE_URL, namespace + str(state).casefold())
+            )
+            lock.acquire()
+            stack.callback(lock.release)
+
+        if not args.guarded:
+            acquire("smartsite-guard:")
+        if not args.guard_supervisor:
+            acquire("smartsite-supervisor:")
+        epoch = (
+            str(guarded_epoch)
+            if guarded_epoch
+            else stack.enter_context(tempfile.TemporaryDirectory(dir=state, prefix="host-epoch-"))
+        )
+
+        def launch() -> int | None:
+            if maintenance_requested(state):
+                return 0
+            try:
+                current = source_operator.load_operator_profile(profile_path)
+            except MemoryError:
+                # No process exists yet. Repeat admission and revalidate on
+                # the next launch. Never retry a failed wait on a live child.
+                return None
+            if current != profile:
+                raise ValueError("Operator profile changed")
+            if maintenance_requested(state):
+                return 0
+            if args.guard_supervisor:
+                mode = ["--guarded"]
+                if args.retry_spawn_memory:
+                    mode.append("--retry-spawn-memory")
+                context = {"SMARTSITE_GUARD_EPOCH": epoch, "SMARTSITE_GUARD_PROFILE": digest}
+            else:
+                mode = ["--contained"]
+                context = {"SMARTSITE_OPERATOR_EPOCH": epoch}
+            child = _spawn_operator(
+                [
+                    sys.executable,
+                    "-m",
+                    "smartsite_ai.tools.source_host_supervisor",
+                    *argv,
+                    "--stall-timeout-seconds",
+                    str(args.stall_timeout_seconds),
+                    *mode,
+                ],
+                env={**os.environ, **context},
+            )
+            if child is None:
+                return None
+            code = _wait_operator(child)
+            if args.guard_supervisor and code == _SUPERVISION_STOPPED:
+                # A tripped inner fuse or configuration failure is not a crash.
+                raise RuntimeError("Supervisor stopped")
+            return code
+
+        result = supervise(
+            launch,
+            lambda: probe_memory_admission(floor).ready,
+            lambda: maintenance_requested(state),
+            retry_spawn_memory=args.retry_spawn_memory,
+        )
+        return _SUPERVISION_STOPPED if args.guarded and result else result
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None
+    except Exception:
+        _report("HOST_SUPERVISION_UNAVAILABLE")
+        raise SystemExit(_SUPERVISION_STOPPED if "--guarded" in sys.argv else 1) from None

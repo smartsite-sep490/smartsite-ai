@@ -1,7 +1,10 @@
 """Provider-neutral YOLO row normalization for the detector boundary."""
 
 import asyncio
+import gc
+import sys
 from collections.abc import Iterable
+from contextlib import suppress
 from dataclasses import dataclass
 from itertools import islice
 from math import isfinite
@@ -56,6 +59,7 @@ class Yolo11Detector:
         self._artifact = artifact
         self._runner = runner
         self._class_map = dict(artifact.class_map)
+        self._memory_cleanup_done = False
 
     async def detect(self, frame: FrameEnvelope) -> DetectionBatch:
         """Run one prediction without blocking the event loop and normalize its rows."""
@@ -99,7 +103,36 @@ class Yolo11Detector:
         )
 
     def _predict_rows(self, frame: FrameEnvelope) -> tuple[RawYoloDetection, ...]:
-        return tuple(islice(self._runner.predict(frame), _RAW_RESULT_LIMIT))
+        try:
+            rows = tuple(islice(self._runner.predict(frame), _RAW_RESULT_LIMIT))
+        except Exception as error:
+            # Providers wrap allocation errors. Never infer OOM from a message,
+            # import a GPU library or initialize a device during recovery.
+            cuda = getattr(sys.modules.get("torch"), "cuda", None)
+            cuda_oom = getattr(cuda, "OutOfMemoryError", ())
+            cause: BaseException | None = error
+            for _ in range(8):
+                if cause is None:
+                    raise
+                if isinstance(cause, (MemoryError, cuda_oom)):
+                    break
+                cause = cause.__cause__
+            else:
+                raise
+            del cause
+        else:
+            self._memory_cleanup_done = False
+            return rows
+
+        # Leave the exception handler first so failed prediction tracebacks
+        # no longer hold tensors. Keep cleanup on the serialized model thread.
+        if not self._memory_cleanup_done:
+            self._memory_cleanup_done = True
+            with suppress(RuntimeError, MemoryError, OSError):
+                gc.collect()
+                if cuda is not None and cuda.is_initialized():
+                    cuda.empty_cache()
+        raise DetectorUnavailableError("Inference allocation failed")
 
     def _normalize_detection(
         self, raw_detection: RawYoloDetection, frame: FrameEnvelope

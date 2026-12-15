@@ -1777,7 +1777,30 @@ independently. To rearm after investigating, disable the task, confirm the
 old tree is gone and archive only these marker directories before enabling
 the task. Do not remove leases or state. Real OS boot, unattended credentials,
 source resume, GPU inference and fresh frames require separate VM validation.
-Old epochs must never be adopted automatically.
+The bounded Windows task keeps opaque camera digests in its private attempt
+directory. After abrupt loss, only the immediately preceding slot for the
+matching profile can transfer its receipt folder by rename under the guard
+lease. Do not copy receipts, search old host epochs or restore attempt folders
+from backups. A clean exit retires that folder outside the active slots.
+Archive retired receipts during planned maintenance. Keep the private state
+path short and accessible only to the operator account.
+
+A receipt is not a camera credential or authority to start a worker. The new
+operator still requires matching encrypted source state, camera, resource,
+generation, stream session and released capture leases. Missing or conflicting
+proof requires reconciliation. A separate Backend recovery loop must request
+runtime status, authorize resume and issue a fresh generation. Never fall back
+to registering the camera again on a conflict.
+
+For a pre-login rehearsal, use an isolated Windows host with an approved
+noninteractive task account and an automatically connected network. Verify
+the installed interpreter can load the intended GPU provider under that
+account. Record the original generation, then verify a new generation after
+boot before interactive sign-in. Require a configuration acknowledgement
+and multiple decoded analysis previews with increasing capture times and
+sequence numbers. An authenticated control response alone is insufficient.
+Report local test doubles and zero-person scenes separately from verified
+detections or delivery to Safety.
 
 For rollback, create PAUSE_SUPERVISOR, stop cooperatively, confirm release,
 disable the task and revert to the foreground supervisor.

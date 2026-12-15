@@ -806,7 +806,7 @@ def test_periodic_task_bounds_abrupt_loss_and_honors_pause(tmp_path, monkeypatch
 
     calls = []
 
-    def crash():
+    def crash(*, slot):
         calls.append(1)
         raise SystemExit(15)
 
@@ -831,7 +831,9 @@ def test_periodic_task_handled_stop_cannot_reset_crash_fuse(tmp_path, monkeypatc
     monkeypatch.setattr(task, "_profile_state", lambda: tmp_path)
 
     calls = []
-    monkeypatch.setattr(task, "scheduled_guard", lambda: calls.append(sys.argv.copy()) or 78)
+    monkeypatch.setattr(
+        task, "scheduled_guard", lambda *, slot: calls.append(sys.argv.copy()) or 78
+    )
     monkeypatch.setattr(
         sys, "argv", ["host", "--retry-directory", str(tmp_path), "--profile", "test"]
     )
@@ -852,7 +854,7 @@ def test_periodic_task_cannot_launch_from_unsafe_or_halted_state(tmp_path, monke
         state.mkdir()
         (state / "scheduled-halted").touch()
     location = {"relative": "state", "blank": ""}.get(mode, str(state))
-    monkeypatch.setattr(task, "scheduled_guard", lambda: pytest.fail("unexpected launch"))
+    monkeypatch.setattr(task, "scheduled_guard", lambda *, slot: pytest.fail("unexpected launch"))
     monkeypatch.setattr(sys, "argv", ["host", "--retry-directory", location, "--profile", "test"])
     assert task.run() == 0
     assert not list(tmp_path.rglob("scheduled-attempt-*"))
@@ -870,7 +872,7 @@ def test_periodic_task_preflight_and_clean_shutdown(tmp_path, monkeypatch, mode)
     )
     calls = []
 
-    def guard():
+    def guard(*, slot):
         calls.append(1)
         if mode == "pause":
             (tmp_path / "PAUSE_SUPERVISOR").touch()
@@ -899,7 +901,7 @@ def test_timer_reports_marker_conflicts_after_guard_exit(tmp_path, monkeypatch, 
     monkeypatch.setattr(task, "_report", seen.append)
     monkeypatch.setattr(sys, "argv", ["host", "--retry-directory", str(tmp_path)])
 
-    def guard():
+    def guard(*, slot):
         if handled:
             (tmp_path / "scheduled-halted").touch()
         else:
@@ -945,7 +947,7 @@ def test_timer_retries_boot_memory_pressure_without_latching(tmp_path, monkeypat
     assert len(calls) == failure_at
     assert not list(tmp_path.glob("scheduled-*"))
     started = []
-    monkeypatch.setattr(task, "scheduled_guard", lambda: started.append(True) or 0)
+    monkeypatch.setattr(task, "scheduled_guard", lambda *, slot: started.append(True) or 0)
     (tmp_path / "PAUSE_SUPERVISOR").touch()
     assert task.run() == 0
     assert not started
@@ -1017,3 +1019,81 @@ def test_guard_heartbeat_retries_only_memory_failures(monkeypatch, error):
             host._open_heartbeat("test")
     else:
         assert host._open_heartbeat("test") is None
+
+
+def test_scheduled_handoff_only_after_crash_with_same_profile_and_released_lease(
+    tmp_path, monkeypatch
+):
+    from smartsite_ai.tools.source_host_supervisor import _scheduled_receipts
+
+    resource = uuid4()
+    source = "rtsp://192.0.2.11:554/stream1"
+
+    def driver(folder):
+        d = process_driver(tmp_path)
+        d.capture_lease_directory = tmp_path
+        d.capture_lease_resource_id = resource
+        d.supervisor_directory = folder
+        return d
+
+    async def spawn(*args, **kwargs):
+        return object()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    for i in range(3):
+        (tmp_path / f"scheduled-attempt-{i}").mkdir()
+    original = _scheduled_receipts(tmp_path, 0, "a" * 64)
+    asyncio.run(driver(original).start(SCOPE, source, OLD))
+    binding = request().generationBinding
+    replacement = _scheduled_receipts(tmp_path, 1, "a" * 64)
+    assert not original.exists()
+    active = driver(replacement)
+    assert active.runtime_state(SCOPE, source, binding) == "EXITED"
+    assert (
+        active.runtime_state(SCOPE, source.replace(".11:", ".12:"), binding)
+        == "RECONCILIATION_REQUIRED"
+    )
+    lease = ConfigurationProcessLease(tmp_path, resource)
+    lease.acquire()
+    try:
+        assert active.runtime_state(SCOPE, source, binding) == "RECONCILIATION_REQUIRED"
+    finally:
+        lease.release()
+    other = _scheduled_receipts(tmp_path, 2, "b" * 64)
+    assert driver(other).runtime_state(SCOPE, source, binding) == "RECONCILIATION_REQUIRED"
+
+
+def test_scheduled_handoff_rejects_foreign_slot(tmp_path):
+    from smartsite_ai.tools.source_host_supervisor import _scheduled_receipts
+
+    (tmp_path / "scheduled-attempt-0").write_text("foreign")
+    (tmp_path / "scheduled-attempt-1").mkdir()
+    with pytest.raises(ValueError):
+        _scheduled_receipts(tmp_path, 1, "a" * 64)
+
+
+def test_clean_scheduled_stop_retires_proof_before_releasing_slot(tmp_path, monkeypatch):
+    from test_source_operator import _operator_bundle
+
+    from smartsite_ai.tools import source_host_supervisor as host
+    from smartsite_ai.tools import source_host_task as task
+
+    path, doc, _ = _operator_bundle(tmp_path, profile_overrides={"minimumAvailableMemoryBytes": 1})
+    state = Path(doc["stateDirectory"])
+    monkeypatch.setattr(host, "os", type("Platform", (), {"name": "nt", "path": os.path}))
+    monkeypatch.setattr(host, "contain_operator", lambda: None)
+    monkeypatch.setattr(
+        sys, "argv", ["host", "--retry-directory", str(state), "--profile", str(path)]
+    )
+
+    def stop(*args, **kwargs):
+        (folder,) = (state / "scheduled-attempt-0").glob("receipts-*")
+        assert not list(folder.iterdir())
+        (folder / ("a" * 64)).write_bytes(b"x" * 32)
+        return 0
+
+    monkeypatch.setattr(host, "supervise", stop)
+    for _ in range(2):
+        assert task.run() == 0
+        assert not list(state.glob("scheduled-*"))
+    assert len(list(state.glob("retired-receipts-*"))) == 2

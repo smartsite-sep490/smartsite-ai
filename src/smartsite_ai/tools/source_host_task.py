@@ -81,7 +81,7 @@ def run() -> int:
     original = sys.argv
     try:
         sys.argv = [original[0], *original[3:]]
-        result = scheduled_guard()
+        result = scheduled_guard(slot=slot)
     finally:
         sys.argv = original
     # Clean shutdown returns this slot. Maintenance remains blocked by

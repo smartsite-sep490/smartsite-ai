@@ -240,10 +240,46 @@ class _BootMemoryPressure(MemoryError):
     """No child or supervisor lease exists yet. A timer can safely retry."""
 
 
-def scheduled_result() -> int:
+def _receipt_folder(digest: str) -> str:
+    # Leave room for the 64-character camera filename on non-long-path Windows.
+    # The child also validates the full profile digest from the owning guard.
+    return f"receipts-{digest[:32]}"
+
+
+def _scheduled_receipts(state: Path, slot: int, digest: str) -> Path:
+    """Transfer only the preceding bounded task's private receipt directory.
+
+    Called under the exclusive guard lease. Never search old temporary epochs,
+    adopt a process or restore a source from the receipt itself.
+    """
+    from smartsite_ai.training.dataset_integrity import is_link_like
+
+    def attempt(index: int) -> Path:
+        path = state / f"scheduled-attempt-{index}"
+        if not path.is_dir() or is_link_like(path):
+            raise ValueError("Invalid scheduled attempt")
+        return path / _receipt_folder(digest)
+
+    if slot not in range(3):
+        raise ValueError("Invalid scheduled slot")
+    current = attempt(slot)
+    if os.path.lexists(current):
+        raise ValueError("Scheduled receipt destination already exists")
+    if slot:
+        prior = attempt(slot - 1)
+        if os.path.lexists(prior):
+            if not prior.is_dir() or is_link_like(prior):
+                raise ValueError("Invalid prior scheduled receipts")
+            prior.rename(current)
+            return current
+    current.mkdir()
+    return current
+
+
+def scheduled_result(*, slot: int | None = None) -> int:
     """Keep the OS retry budget exclusively for unexpected process loss."""
     try:
-        result = main(["--guard-supervisor", *sys.argv[1:]])
+        result = main(["--guard-supervisor", *sys.argv[1:]], scheduled_slot=slot)
     except _BootMemoryPressure:
         _report("HOST_WAITING_FOR_MEMORY")
         return 0
@@ -259,7 +295,7 @@ def scheduled_result() -> int:
     return 0
 
 
-def main(arguments: list[str] | None = None) -> int:
+def main(arguments: list[str] | None = None, *, scheduled_slot: int | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", required=True, type=Path)
     parser.add_argument("--port", type=int, default=62035)
@@ -285,6 +321,7 @@ def main(arguments: list[str] | None = None) -> int:
     if args.guard_supervisor:
         # Both the foreground guard and the scheduled guard must own the tree.
         contain_operator()
+    args.scheduled_slot = scheduled_slot
     return _run_host(args, parser)
 
 
@@ -314,11 +351,12 @@ def _run_host(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.guarded:
         contain_operator()
         guarded_epoch = Path(os.environ.pop("SMARTSITE_GUARD_EPOCH")).resolve(strict=True)
-        if (
-            guarded_epoch.parent != state.resolve(strict=True)
-            or not guarded_epoch.name.startswith("host-epoch-")
-            or digest != os.environ.pop("SMARTSITE_GUARD_PROFILE")
-        ):
+        root = state.resolve(strict=True)
+        temporary = guarded_epoch.parent == root and guarded_epoch.name.startswith("host-epoch-")
+        scheduled = guarded_epoch in {
+            root / f"scheduled-attempt-{slot}" / _receipt_folder(digest) for slot in range(3)
+        }
+        if not (temporary or scheduled) or digest != os.environ.pop("SMARTSITE_GUARD_PROFILE"):
             raise ValueError("Guard context changed")
     with ExitStack() as stack:
         # Remain the sole supervisor even during backoff between child lifetimes.
@@ -333,11 +371,18 @@ def _run_host(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             acquire("smartsite-guard:")
         if not args.guard_supervisor:
             acquire("smartsite-supervisor:")
-        epoch = (
-            str(guarded_epoch)
-            if guarded_epoch
-            else stack.enter_context(tempfile.TemporaryDirectory(dir=state, prefix="host-epoch-"))
-        )
+        if guarded_epoch:
+            epoch = str(guarded_epoch)
+        elif args.guard_supervisor and args.scheduled_slot is not None:
+            receipts = _scheduled_receipts(state, args.scheduled_slot, digest)
+            # An abrupt host loss skips cleanup. Any orderly return retires
+            # the proof before releasing the guard, including maintenance.
+            stack.callback(receipts.rename, state / f"retired-receipts-{uuid4().hex}")
+            epoch = str(receipts)
+        else:
+            epoch = stack.enter_context(
+                tempfile.TemporaryDirectory(dir=state, prefix="host-epoch-")
+            )
 
         def launch() -> int | None:
             if maintenance_requested(state):

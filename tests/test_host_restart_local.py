@@ -39,6 +39,8 @@ def test_source_task_restarts_without_viewers(tmp_path, fault):
         "--port",
         str(port),
     ]
+    if fault == "outer-loss":
+        command[3:3] = ["--retry-directory", str(doc["stateDirectory"])]
     if fault == "frozen-operator":
         command.extend(["--stall-timeout-seconds", "60"])
     url = f"http://127.0.0.1:{port}/v1/source-control/{doc['siteId']}/{doc['cameraExternalId']}/capabilities"
@@ -125,8 +127,9 @@ def test_source_task_restarts_without_viewers(tmp_path, fault):
             if fault == "outer-loss":
                 # Simulate the external scheduler retry, never install a local task.
                 state = Path(str(doc["stateDirectory"]))
-                epochs = set(state.glob("host-epoch-*"))
-                assert len(epochs) == 1
+                (receipts,) = (state / "scheduled-attempt-0").glob("receipts-*")
+                proof = receipts / ("a" * 64)
+                proof.write_bytes(b"x" * 32)
                 tree = [root, *root.children(recursive=True)]
                 # Kill the real interpreter, not the forwarding venv launcher.
                 guard = next(
@@ -143,7 +146,9 @@ def test_source_task_restarts_without_viewers(tmp_path, fault):
                 task = start_task()
                 root = psutil.Process(task.pid)
                 ready(operator)
-                assert len(set(state.glob("host-epoch-*")) - epochs) == 1
+                assert not receipts.exists()
+                replacement = state / "scheduled-attempt-1" / receipts.name
+                assert (replacement / proof.name).read_bytes() == b"x" * 32
                 return
             for mode in ("--contained", "--guarded"):
                 victim = member(mode)

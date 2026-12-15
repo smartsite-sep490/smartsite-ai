@@ -6,6 +6,10 @@ from uuid import uuid4
 import pytest
 from test_tracking import batch, detection
 
+from smartsite_ai.evaluation.tracking_continuity import (
+    TrackingMatch,
+    evaluate_tracking_continuity,
+)
 from smartsite_ai.tracking import IoUPersonTracker
 
 
@@ -16,6 +20,47 @@ def person(left=0.1, right=0.4):
 def claim(frame):
     assert len(frame.subject_segments) == 1
     return frame.subject_segments[0]
+
+
+def moving(sequence, *lefts, ms=None, confidence=0.9):
+    raw = batch(sequence, *(detection("person", (x, 0.1, x + 0.2, 0.8), confidence) for x in lefts))
+    return raw.model_copy(
+        update={"captured_at": batch(0).captured_at + timedelta(milliseconds=ms or sequence * 100)}
+    )
+
+
+def test_one_brief_occlusion_can_keep_motion_id_but_never_evidence_continuity():
+    tracker = IoUPersonTracker()
+    for seq, x in enumerate((0.1, 0.16, 0.22), 1):
+        before = tracker.update(moving(seq, x))
+    assert not tracker.update(moving(4)).persons
+    state = tracker.checkpoint_state()
+    for _ in range(2):
+        returned = tracker.update(moving(5, 0.34))
+        assert returned.persons[0].track_id == before.persons[0].track_id
+        assert claim(returned).segment_id != claim(before).segment_id
+        assert claim(returned).previous_sequence_number is None
+        tracker.restore_state(state)
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        moving(5, 0.34, 0.7),
+        moving(5, 0.34, ms=1800),
+        moving(5, 0.34, confidence=0.21),
+        moving(5, 0.45),
+        moving(6, 0.34),
+        moving(5, 0.10),
+    ],
+)
+def test_motion_never_bridges_ambiguous_weak_or_stale_gaps(after):
+    tracker = IoUPersonTracker()
+    for seq, x in enumerate((0.1, 0.16, 0.22), 1):
+        before = tracker.update(moving(seq, x))
+    tracker.update(moving(4))
+    returned = tracker.update(after)
+    assert all(p.track_id != before.persons[0].track_id for p in returned.persons)
 
 
 def test_adjacent_unique_match_preserves_segment_with_original_previous_sequence():
@@ -86,6 +131,20 @@ def test_sequence_gap_capture_regression_and_model_change_never_continue_segment
         assert claim(result).segment_id != first.segment_id
         assert claim(result).reason == reason
         assert result.retired_segments[0].reason == reason
+
+
+@pytest.mark.parametrize(
+    "change", [{"model_sha256": "b" * 64}, {"frame_width": 800}, {"frame_height": 700}]
+)
+def test_new_view_or_detector_does_not_inherit_numeric_overlay_owner(change):
+    tracker = IoUPersonTracker()
+    old = tracker.update(batch(1, person()))
+    changed = tracker.update(batch(2, person()).model_copy(update=change))
+    assert changed.persons[0].track_id != old.persons[0].track_id
+    assert changed.retired_segments[0].segment_id == claim(old).segment_id
+    following = tracker.update(batch(3, person()).model_copy(update=change))
+    assert following.persons[0].track_id == changed.persons[0].track_id
+    assert claim(following).segment_id == claim(changed).segment_id
 
 
 def test_new_session_never_reuses_segment_or_emits_old_scope_retirement_as_current():
@@ -187,3 +246,94 @@ def test_gap_to_captured_empty_retires_once_without_claiming_exit():
         batch(3).model_copy(update={"captured_at": empty_batch.captured_at + timedelta(seconds=1)})
     )
     assert later.subject_segments == () and later.retired_segments == ()
+
+
+def test_crossing_after_brief_dropout_does_not_transfer_evidence():
+    tracker = IoUPersonTracker()
+    first = tracker.update(moving(1, 0.10, 0.50))
+    second = tracker.update(moving(2, 0.18, 0.42))
+    before_track_ids = {item.track_id for item in second.persons}
+    before_ids = {item.segment_id for item in second.subject_segments}
+    assert len(before_ids) == 2
+    assert before_ids == {item.segment_id for item in first.subject_segments}
+
+    empty = tracker.update(moving(3))
+    assert not empty.persons
+    assert empty.subject_segments == ()
+    assert {item.segment_id for item in empty.retired_segments} == before_ids
+    assert all(item.reason == "LOST_TRACK" for item in empty.retired_segments)
+
+    # People cross during the brief blank and re-occupy each other's prior boxes.
+    returned = tracker.update(moving(4, 0.42, 0.18))
+    returned_track_ids = {item.track_id for item in returned.persons}
+    returned_segment_ids = {item.segment_id for item in returned.subject_segments}
+    assert len(returned.persons) == 2
+    assert before_track_ids.isdisjoint(returned_track_ids)
+    assert before_ids.isdisjoint(returned_segment_ids)
+    assert all(
+        segment.previous_sequence_number is None and segment.reason == "INITIAL"
+        for segment in returned.subject_segments
+    )
+    assert returned.retired_segments == ()
+
+    def track_at(frame, left: float) -> str:
+        return str(
+            next(
+                item.track_id
+                for item in frame.persons
+                if abs(item.detection.bounding_box.x1 - left) < 1e-9
+            )
+        )
+
+    session = str(first.batch.session_id)
+    matches = [
+        TrackingMatch("camera-01", "clip-1", session, 1, "person-a", track_at(first, 0.10)),
+        TrackingMatch("camera-01", "clip-1", session, 1, "person-b", track_at(first, 0.50)),
+        TrackingMatch("camera-01", "clip-1", session, 2, "person-a", track_at(second, 0.18)),
+        TrackingMatch("camera-01", "clip-1", session, 2, "person-b", track_at(second, 0.42)),
+        TrackingMatch("camera-01", "clip-1", session, 3, "person-a", None),
+        TrackingMatch("camera-01", "clip-1", session, 3, "person-b", None),
+        TrackingMatch("camera-01", "clip-1", session, 4, "person-a", track_at(returned, 0.42)),
+        TrackingMatch("camera-01", "clip-1", session, 4, "person-b", track_at(returned, 0.18)),
+    ]
+    report = evaluate_tracking_continuity(matches)
+    assert report.track_subject_changes == 0
+    assert report.identity_switches == 2  # Both new IDs are intentional after crossing.
+    assert report.fragments_after_miss == 2
+    assert report.unmatched_samples == 2
+    assert report.session_boundary_continuations == 0
+
+
+@pytest.mark.parametrize("step", [0, 0.003, -0.003])
+def test_live_dropout_rejects_stationary_replacement_and_detector_jitter(step):
+    tracker = IoUPersonTracker(require_motion_after_dropout=True, max_missed_frames=1)
+    for seq in range(1, 4):
+        before = tracker.update(moving(seq, 0.2 + step * seq))
+    assert not tracker.update(moving(4)).persons
+    returned = tracker.update(moving(5, 0.2 + step * 3))
+    assert returned.persons[0].track_id != before.persons[0].track_id
+    assert claim(returned).segment_id != claim(before).segment_id
+
+
+def test_live_dropout_preserves_only_motion_id_on_clear_trajectory():
+    tracker = IoUPersonTracker(require_motion_after_dropout=True, max_missed_frames=1)
+    for seq, x in enumerate((0.1, 0.16, 0.22), 1):
+        before = tracker.update(moving(seq, x))
+    assert not tracker.update(moving(4)).persons
+    returned = tracker.update(moving(5, 0.34))
+    assert returned.persons[0].track_id == before.persons[0].track_id
+    assert claim(returned).segment_id != claim(before).segment_id
+    session = str(before.batch.session_id)
+    report = evaluate_tracking_continuity(
+        [
+            TrackingMatch(
+                "camera-01", "clip-1", session, 3, "person-a", str(before.persons[0].track_id)
+            ),
+            TrackingMatch("camera-01", "clip-1", session, 4, "person-a", None),
+            TrackingMatch(
+                "camera-01", "clip-1", session, 5, "person-a", str(returned.persons[0].track_id)
+            ),
+        ]
+    )
+    assert report.identity_switches == report.track_subject_changes == 0
+    assert report.fragments_after_miss == report.unmatched_samples == 1

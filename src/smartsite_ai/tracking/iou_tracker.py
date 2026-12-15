@@ -2,7 +2,7 @@
 
 from collections import Counter
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from math import isfinite
 from typing import Final
 from uuid import UUID
@@ -40,6 +40,41 @@ class _MutableTrack:
     missed_frames: int = 0
     confirmation_streak: int = 0
     confirmed: bool = False
+    motion: tuple[tuple[datetime, NormalizedBoundingBox], ...] = ()
+
+    def predicts(self, captured_at: datetime, box: NormalizedBoundingBox) -> bool:
+        """Require two consistent displacements and a close return within 500 ms."""
+        if self.missed_frames != 1 or len(self.motion) != 3:
+            return False
+        (t0, a), (t1, b), (t2, c) = self.motion
+        gap = (captured_at - t2).total_seconds()
+        first = (t1 - t0).total_seconds()
+        last = (t2 - t1).total_seconds()
+        if not (0 < first <= 0.25 and 0 < last <= 0.25 and 0 < gap <= min(0.5, 3 * last)):
+            return False
+        # If the previous centre still lies within the prediction tolerance,
+        # a stationary replacement is indistinguishable from this track.
+        tolerance = 0.12
+        if all(
+            abs((getattr(c, lo) + getattr(c, hi)) - (getattr(b, lo) + getattr(b, hi))) * gap / last
+            <= 2 * tolerance * (getattr(c, hi) - getattr(c, lo))
+            for lo, hi in (("x1", "x2"), ("y1", "y2"))
+        ):
+            return False
+        for edge, span in (
+            ("x1", c.x2 - c.x1),
+            ("x2", c.x2 - c.x1),
+            ("y1", c.y2 - c.y1),
+            ("y2", c.y2 - c.y1),
+        ):
+            x, y, z = getattr(a, edge), getattr(b, edge), getattr(c, edge)
+            step = z - y
+            if abs(step - (y - x) * last / first) > 0.10 * span:
+                return False
+            shift = step * gap / last
+            if abs(shift) > 0.8 * span or abs(getattr(box, edge) - z - shift) > tolerance * span:
+                return False
+        return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +100,7 @@ class IoUPersonTracker:
         *,
         iou_threshold: float = 0.3,
         max_missed_frames: int = 2,
+        require_motion_after_dropout: bool = False,
         person_class_names: frozenset[str] | set[str] = _DEFAULT_PERSON_CLASS_NAMES,
         max_segment_gap: timedelta | None = None,
         association_iou_margin: float | None = None,
@@ -99,6 +135,7 @@ class IoUPersonTracker:
 
         self._iou_threshold = iou_threshold
         self._max_missed_frames = max_missed_frames
+        self._require_motion_after_dropout = require_motion_after_dropout
         self._association_iou_margin = association_iou_margin
         self._new_track_confidence = new_track_confidence
         self._confirmation_frames = new_track_confirmation_frames
@@ -128,6 +165,7 @@ class IoUPersonTracker:
                     missed_frames=track.missed_frames,
                     confirmation_streak=track.confirmation_streak,
                     confirmed=track.confirmed,
+                    motion=track.motion,
                 )
                 for track in self._tracks.values()
             ),
@@ -147,6 +185,7 @@ class IoUPersonTracker:
                 missed_frames=track.missed_frames,
                 confirmation_streak=track.confirmation_streak,
                 confirmed=track.confirmed,
+                motion=track.motion,
             )
             for track in state.tracks
         }
@@ -170,22 +209,44 @@ class IoUPersonTracker:
                 "Detection batches must be supplied in strictly increasing sequence order"
             )
 
-        if self._view_revision != view_revision:
-            # Keep the allocation counter: old IDs must not resurrect in this session.
+        boundary = self._segments.discontinuity_reason(batch, view_revision=view_revision)
+        # Overlay history uses numeric IDs. A geometry or detector change
+        # must retire these IDs even for single-frame admission. Ordinary
+        # sampling gaps retain the configured legacy re-association policy.
+        if boundary in ("VIEW_CHANGE", "PROFILE_CHANGE") or (
+            self._confirmation_frames > 1 and boundary is not None
+        ):
             self._tracks.clear()
         self._view_revision = view_revision
-        if self._confirmation_frames > 1 and self._segments.discontinuity_reason(
-            batch, view_revision=view_revision
-        ):
-            # Downstream temporal gates key numeric IDs, so never reuse one across a gap.
-            self._tracks.clear()
 
         person_detections = tuple(
             detection
             for detection in batch.detections
             if detection.class_name.casefold() in self._person_class_names
         )
+        # Only bridge a single empty frame in an isolated scene. Never predict
+        # boxes on absent frames or extend the retired subject segment.
+        isolated = len(self._tracks) == 1 and len(person_detections) <= 1
+        strong_motion_sample = bool(person_detections) and person_detections[0].confidence >= max(
+            0.5, self._new_track_confidence or 0.0
+        )
+        if boundary is not None or not isolated or (person_detections and not strong_motion_sample):
+            for prior in self._tracks.values():
+                prior.motion = ()
         assignments, retired_track_ids = self._associate(person_detections)
+        # Keep all candidates during association so a competing box cannot
+        # become unique by deletion. Never restore a missing owner by overlap
+        # alone when another person could have taken the same position.
+        if not isolated or self._require_motion_after_dropout:
+            for track_id, prior in self._tracks.items():
+                if prior.missed_frames:
+                    assignments.pop(track_id, None)
+                    if not isolated:
+                        retired_track_ids.add(track_id)
+        if isolated and strong_motion_sample and not assignments and not retired_track_ids:
+            sole = next(iter(self._tracks.values()))
+            if sole.predicts(batch.captured_at, person_detections[0].bounding_box):
+                assignments[sole.track_id] = 0
         for track_id in retired_track_ids:
             del self._tracks[track_id]
         matched_detection_indexes = set(assignments.values())
@@ -194,10 +255,16 @@ class IoUPersonTracker:
             detection_index = assignments.get(track_id)
             if detection_index is None:
                 track.missed_frames += 1
-                if self._confirmation_frames > 1 or track.missed_frames > self._max_missed_frames:
+                if (
+                    not isolated
+                    or self._confirmation_frames > 1
+                    or track.missed_frames > self._max_missed_frames
+                ):
                     del self._tracks[track_id]
                 continue
 
+            if track.missed_frames:
+                track.motion = ()
             track.detection = person_detections[detection_index]
             track.missed_frames = 0
             if not track.confirmed:
@@ -229,6 +296,10 @@ class IoUPersonTracker:
             )
             new_track_ids.add(track_id)
 
+        if len(self._tracks) == len(person_detections) == 1 and strong_motion_sample:
+            sole = next(iter(self._tracks.values()))
+            if sole.confirmed and not sole.missed_frames:
+                sole.motion = (*sole.motion[-2:], (batch.captured_at, sole.detection.bounding_box))
         self._last_sequence = batch.sequence_number
         current_track_ids = set(assignments) | new_track_ids
         current_persons = tuple(

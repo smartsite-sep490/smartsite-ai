@@ -722,6 +722,20 @@ attestations, not automated certification. Real recordings and review ledgers re
 Full tracker selection still requires independently annotated media, boxes/occlusion review,
 held-out splits, and integrated PPE/event measurements.
 
+### Brief tracking interruptions
+
+After three strong observations of one isolated moving person, a single empty
+frame can retain the numeric overlay ID on return when ordinary IoU matching
+fails. The return must follow the measured movement within 500 ms. In live
+workers, overlap alone cannot restore an ID. Both consecutive centre shifts must agree in direction on at least one axis
+and each must project beyond the stationary tolerance on that axis.
+If the old centre still fits
+inside the predicted tolerance on both axes, start a new ID. This trades
+numeric continuity for stationary subjects for safer reassociation. No box is
+emitted during absence. Evidence starts a fresh segment on return. A track
+ID supplies neither a name nor access rights. The stricter multi-frame
+admission mode continues to retire tracks immediately on a missed frame.
+
 ## Reviewed frame-level Person count metrics
 
 `evaluation.person_count_metrics.compute_person_count_metrics` is a pure diagnostic for
@@ -1633,17 +1647,3 @@ smaller one and has at least twice its area. This may hide overlapping hooks.
 A visible hook gives no evidence that it is attached. No missing classes,
 permissions or violation decisions are added. Qualify latency and false
 positives before connecting this option to a shared camera runtime.
-
-### Brief tracking interruptions
-
-After three strong observations of one isolated moving person, a single empty
-frame can retain the numeric overlay ID on return when ordinary IoU matching
-fails. The return must follow the measured movement within 500 ms. In live
-workers, overlap alone cannot restore an ID. Both consecutive centre shifts must agree in direction on at least one axis
-and each must project beyond the stationary tolerance on that axis.
-If the old centre still fits
-inside the predicted tolerance on both axes, start a new ID. This trades
-numeric continuity for stationary subjects for safer reassociation. No box is
-emitted during absence. Evidence starts a fresh segment on return. A track
-ID supplies neither a name nor access rights. The stricter multi-frame
-admission mode continues to retire tracks immediately on a missed frame.

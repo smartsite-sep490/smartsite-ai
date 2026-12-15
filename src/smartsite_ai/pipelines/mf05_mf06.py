@@ -250,6 +250,7 @@ class Mf05Mf06Pipeline:
                                 tracked_frame,
                                 region,
                                 include_mask=self._tracked_wire_version != "1.8.0",
+                                **ppe_landmark_kwargs,
                             )
                         )
             if self._tracked_v17:

@@ -1,11 +1,16 @@
 """Provider-neutral async detector and optional localization protocols."""
 
 from collections.abc import Mapping, Sequence
+from contextvars import ContextVar
 from typing import Protocol, runtime_checkable
 
+from smartsite_ai.inference.landmark_models import FaceEyeMouthLandmarks, OwnerBoxKey
 from smartsite_ai.inference.models import DetectionBatch, NormalizedBoundingBox
 from smartsite_ai.ingestion.envelope import FrameEnvelope
-from smartsite_ai.pipelines._geometry import FaceEyeMouthLandmarks, OwnerBoxKey
+
+# A preview may share the same detector instance but must not consume the
+# durable crop schedule. Propagates through composed async detector calls.
+preliminary_inference = ContextVar("preliminary_inference", default=False)
 
 
 @runtime_checkable

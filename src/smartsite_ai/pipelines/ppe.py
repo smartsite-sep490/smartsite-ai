@@ -29,6 +29,7 @@ from smartsite_ai.pipelines._geometry import (
     bottom_center,
     box_center,
     box_contains_point,
+    conflicts_with_face,
     fits_boots_foot_region,
     fits_gloves_hand_region,
     fits_goggles_eye_region,
@@ -265,6 +266,7 @@ class PpePipeline:
         observation_region: CameraObservationRegionConfiguration,
         *,
         include_mask: bool = True,
+        face_landmarks_by_owner: Mapping[OwnerBoxKey, FaceEyeMouthLandmarks] | None = None,
     ) -> tuple[RegionalSupplementalPpeObservation, ...]:
         """Emit only explicit positive object evidence, with normal ownership guards."""
         if not self._regional_presence_enabled:
@@ -287,6 +289,7 @@ class PpePipeline:
             tracked_frame,
             eligible,
             class_mapping=mapping,
+            face_landmarks_by_owner=face_landmarks_by_owner,
         )
         return tuple(
             RegionalSupplementalPpeObservation.model_validate(
@@ -462,6 +465,13 @@ class PpePipeline:
             # Region localization guards: when same-frame eye/nose/mouth landmarks exist for this
             # owner, apply fits_goggles_face_landmarks; otherwise fall back to the coarse upper-half
             # heuristic. Out-of-region boxes abstain to UNKNOWN without fabricating MISSING.
+            if item in {"GLOVES", "FULL_BODY_HARNESS", "LANYARD_HOOK"} and conflicts_with_face(
+                lookup_face_landmarks(face_landmarks_by_owner, person.bounding_box),
+                detection.bounding_box,
+                harness=item == "FULL_BODY_HARNESS",
+            ):
+                abstained_spatial.add((person.track_id, item))
+                continue
             if item == "GOGGLES":
                 owner_face = (
                     lookup_face_landmarks(face_landmarks_by_owner, person.bounding_box)

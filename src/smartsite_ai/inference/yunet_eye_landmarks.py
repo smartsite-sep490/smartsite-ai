@@ -36,7 +36,9 @@ MAX_EYE_LANDMARK_OWNERS_PER_FRAME = 8
 MAX_HEAD_ROI_DIMENSION = 320
 DEFAULT_MAX_FRAME_CPU_BUDGET_MS = 25.0
 _FACE_PPE_CLASS_NAMES = frozenset({"goggles", "no-goggles", "mask", "no-mask"})
+_GEAR_CLASS_NAMES = frozenset({"gloves", "no-gloves", "fullbody-harness", "lanyard-hook"})
 _MIN_ROI_PIXELS = 16
+_MIN_HEAD_FRACTION = 0.55
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,32 +70,30 @@ def _collect_goggles_owners_and_valid_persons(
     )
     if not valid_persons:
         return (), ()
-    goggles_dets = [
-        det for det in batch.detections if det.class_name.casefold() in _FACE_PPE_CLASS_NAMES
-    ]
-    if not goggles_dets:
-        return (), valid_persons
-
-    best_conf_by_owner: dict[OwnerBoxKey, tuple[float, NormalizedBoundingBox]] = {}
-    for gdet in goggles_dets:
+    # A false hook over glasses may be the only prediction. Give direct eye/mouth
+    # detections priority within the existing ROI budget, then check upper-body gear.
+    priorities: dict[OwnerBoxKey, tuple[bool, float]] = {}
+    owners: dict[OwnerBoxKey, NormalizedBoundingBox] = {}
+    for gdet in batch.detections:
+        name = gdet.class_name.casefold()
+        direct = name in _FACE_PPE_CLASS_NAMES
+        if not direct and name not in _GEAR_CLASS_NAMES:
+            continue
         center = box_center(gdet.bounding_box)
         for pbox in valid_persons:
+            if not direct and center[1] > pbox.y1 + _MIN_HEAD_FRACTION * (pbox.y2 - pbox.y1):
+                continue
             if intersection_over_second(
                 pbox, gdet.bounding_box
             ) >= PPE_OWNER_MIN_COVERAGE and box_contains_point(pbox, center):
                 key = owner_box_key(pbox)
-                prev = best_conf_by_owner.get(key)
-                gconf = float(gdet.confidence)
-                if prev is None or gconf > prev[0]:
-                    best_conf_by_owner[key] = (gconf, pbox)
+                rank = (not direct, -float(gdet.confidence))
+                if key not in priorities or rank < priorities[key]:
+                    priorities[key] = rank
+                    owners[key] = pbox
 
-    if not best_conf_by_owner:
-        return (), valid_persons
-    ordered = sorted(
-        best_conf_by_owner.values(),
-        key=lambda item: (-item[0], item[1].x1, item[1].y1, item[1].x2, item[1].y2),
-    )
-    return tuple(item[1] for item in ordered), valid_persons
+    ordered = sorted(owners, key=lambda key: (priorities[key], key))
+    return tuple(owners[key] for key in ordered), valid_persons
 
 
 def collect_valid_person_boxes(
@@ -170,7 +170,7 @@ def collect_goggles_owner_boxes(
     confirmed_track_boxes: Sequence[NormalizedBoundingBox] = (),
     confirmed_track_iou_threshold: float = 0.3,
 ) -> tuple[NormalizedBoundingBox, ...]:
-    """Return unique valid Person boxes owning at least one goggles or mask detection."""
+    """Prioritize direct face PPE, then possible upper-body gear misclassifications."""
 
     owners, _valid_persons = _collect_goggles_owners_and_valid_persons(
         batch,
@@ -195,7 +195,7 @@ def compute_head_roi_pixels(
     ph = owner_box.y2 - owner_box.y1
     if pw <= 0.0 or ph <= 0.0:
         return None
-    crop_h = min(ph, max(1.5 * pw, 0.55 * ph))
+    crop_h = min(ph, max(1.5 * pw, _MIN_HEAD_FRACTION * ph))
     rx1 = max(0, int(math.floor((owner_box.x1 - 0.10 * pw) * frame_width)))
     ry1 = max(0, int(math.floor((owner_box.y1 - 0.10 * ph) * frame_height)))
     rx2 = min(frame_width, int(math.ceil((owner_box.x2 + 0.10 * pw) * frame_width)))
@@ -431,6 +431,7 @@ class YunetEyeLandmarkExtractor:
                     nose=(nose_x, nose_y),
                     mouth_mid=((rm_x + lm_x) / 2.0, (rm_y + lm_y) / 2.0),
                     eye_span=abs(le_x - re_x),
+                    eye_rise=le_y - re_y if le_x >= re_x else re_y - le_y,
                     score=score,
                 )
             except ValueError:

@@ -1088,7 +1088,7 @@ def test_clean_scheduled_stop_retires_proof_before_releasing_slot(tmp_path, monk
 
     def stop(*args, **kwargs):
         (folder,) = (state / "scheduled-attempt-0").glob("receipts-*")
-        assert not list(folder.iterdir())
+        assert not [p for p in folder.iterdir() if p.name != "launch-0.json"]
         (folder / ("a" * 64)).write_bytes(b"x" * 32)
         return 0
 
@@ -1097,3 +1097,42 @@ def test_clean_scheduled_stop_retires_proof_before_releasing_slot(tmp_path, monk
         assert task.run() == 0
         assert not list(state.glob("scheduled-*"))
     assert len(list(state.glob("retired-receipts-*"))) == 2
+
+
+def test_task_launch_record_contains_only_local_timing_and_session(tmp_path, monkeypatch):
+    import json
+
+    from smartsite_ai.tools import source_host_supervisor as host
+
+    monkeypatch.setattr(host, "_windows_session", lambda: (0, 65001))
+    monkeypatch.setattr(host.time, "time_ns", lambda: 1790000000000000000)
+    host._record_scheduled_launch(tmp_path, 1)
+    record = tmp_path / "launch-1.json"
+    assert json.loads(record.read_bytes()) == {
+        "windowsSessionId": 0,
+        "uptimeMs": 65001,
+        "startedAtUnixMs": 1790000000000,
+        "attempt": 1,
+    }
+    monkeypatch.setattr(host, "_windows_session", lambda: (4, 80000))
+    host._record_scheduled_launch(tmp_path, 1)
+    assert json.loads(record.read_bytes())["windowsSessionId"] == 0
+
+
+def test_task_launch_diagnostics_cannot_prevent_recovery(tmp_path, monkeypatch):
+    from smartsite_ai.tools import source_host_supervisor as host
+
+    def unavailable():
+        raise OSError("unreadable session")
+
+    monkeypatch.setattr(host, "_windows_session", unavailable)
+    host._record_scheduled_launch(tmp_path, 0)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows session accounting")
+def test_task_session_reads_own_process():
+    from smartsite_ai.tools.source_host_supervisor import _windows_session
+
+    session, uptime = _windows_session()
+    assert session >= 0 and uptime > 0

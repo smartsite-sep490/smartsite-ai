@@ -1792,6 +1792,15 @@ proof requires reconciliation. A separate Backend recovery loop must request
 runtime status, authorize resume and issue a fresh generation. Never fall back
 to registering the camera again on a conflict.
 
+Each bounded launch attempts to write a small launch-<slot>.json file inside
+its private receipts folder. It records the Windows session ID of the task
+itself, boot uptime in milliseconds, UTC launch time in Unix milliseconds
+and the attempt number. It contains no camera data and has no role in
+recovery decisions. A missing or incomplete file is inconclusive. Session 0
+alone proves neither pre-login timing nor inference. Compare the timestamps
+of the launch and fresh analyzed frames against the first interactive logon
+in the same boot. Do not compare uptime across reboots.
+
 For a pre-login rehearsal, use an isolated Windows host with an approved
 noninteractive task account and an automatically connected network. Verify
 the installed interpreter can load the intended GPU provider under that

@@ -1,5 +1,6 @@
 """Windows loopback rehearsal. No Task Scheduler registration or live sources."""
 
+import json
 import os
 import socket
 import subprocess
@@ -149,6 +150,12 @@ def test_source_task_restarts_without_viewers(tmp_path, fault):
                 assert not receipts.exists()
                 replacement = state / "scheduled-attempt-1" / receipts.name
                 assert (replacement / proof.name).read_bytes() == b"x" * 32
+                launches = [
+                    json.loads((replacement / f"launch-{i}.json").read_bytes()) for i in (0, 1)
+                ]
+                assert [record["attempt"] for record in launches] == [0, 1]
+                assert launches[0]["windowsSessionId"] == launches[1]["windowsSessionId"]
+                assert launches[0]["uptimeMs"] < launches[1]["uptimeMs"]
                 return
             for mode in ("--contained", "--guarded"):
                 victim = member(mode)

@@ -240,6 +240,41 @@ class _BootMemoryPressure(MemoryError):
     """No child or supervisor lease exists yet. A timer can safely retry."""
 
 
+def _windows_session() -> tuple[int, int]:
+    """Measure the current task from inside its own Windows security context."""
+    from ctypes import wintypes as w
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    session = w.DWORD()
+    lookup = kernel.ProcessIdToSessionId
+    lookup.argtypes = (w.DWORD, ctypes.POINTER(w.DWORD))
+    lookup.restype = w.BOOL
+    if not lookup(os.getpid(), ctypes.byref(session)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    uptime = kernel.GetTickCount64
+    uptime.argtypes = ()
+    uptime.restype = ctypes.c_ulonglong
+    return session.value, uptime()
+
+
+def _record_scheduled_launch(receipts: Path, slot: int) -> None:
+    """Best-effort diagnostics only. Never use this file as ownership proof."""
+    try:
+        session, uptime = _windows_session()
+        payload = json.dumps(
+            {
+                "windowsSessionId": session,
+                "uptimeMs": uptime,
+                "startedAtUnixMs": time.time_ns() // 1_000_000,
+                "attempt": slot,
+            }
+        )
+        with (receipts / f"launch-{slot}.json").open("x", encoding="ascii") as file:
+            file.write(payload)
+    except (OSError, MemoryError, AttributeError):
+        _report("HOST_LAUNCH_DIAGNOSTICS_UNAVAILABLE")
+
+
 def _receipt_folder(digest: str) -> str:
     # Leave room for the 64-character camera filename on non-long-path Windows.
     # The child also validates the full profile digest from the owning guard.
@@ -378,6 +413,7 @@ def _run_host(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             # An abrupt host loss skips cleanup. Any orderly return retires
             # the proof before releasing the guard, including maintenance.
             stack.callback(receipts.rename, state / f"retired-receipts-{uuid4().hex}")
+            _record_scheduled_launch(receipts, args.scheduled_slot)
             epoch = str(receipts)
         else:
             epoch = stack.enter_context(

@@ -1808,6 +1808,27 @@ alone proves neither pre-login timing nor inference. Compare the timestamps
 of the launch and fresh analyzed frames against the first interactive logon
 in the same boot. Do not compare uptime across reboots.
 
+A normal desktop account may be unable to open the scheduled account's
+private launch receipts. Do not grant access to the retry directory. For an
+on-demand local rehearsal, inspect the configured control listener instead
+(default port shown). Run the check before and after the authenticated
+capabilities request from the test coordinator.
+
+```powershell
+$controlPort = 62035
+$listener = @(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $controlPort -State Listen -ErrorAction Stop)
+if ($listener.Count -ne 1) { throw 'Expected one loopback listener' }
+$owner = Get-Process -Id $listener[0].OwningProcess -ErrorAction Stop
+$owner | Select-Object Id, SessionId
+if ($owner.SessionId -ne 0) { throw 'Interactive listener cannot verify background startup' }
+```
+
+Require the same PID both times and a successful response for the expected
+camera. A changed owner, inaccessible process or failed request is inconclusive.
+This only checks which session hosts the control port. Continue through
+configuration and fresh frames. An on-demand run with a disabled boot trigger
+cannot establish automatic startup before sign-in.
+
 Before administrative setup on a clean Windows test host, prepare a disabled
 definition as an ordinary user. Use the installed Python environment and
 the dedicated operator's approved local or domain user SID.

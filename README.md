@@ -1610,6 +1610,41 @@ flow. An empty list grants no additional access.
 ### Mask localization
 When YuNet localization is enabled, Mask and NO-Mask proposals also request same-frame landmarks. A matched proposal must contain the mouth midpoint below the eyes and fit the lower face. Invalid boxes abstain in both preview and PPE observation. Missing landmarks retain the coarse size guard. Boxes are never synthesized. This does not verify respirator fit or identity.
 
+## Manual Windows session for a shared gaming laptop
+
+Use this mode instead of a boot or logon task. Copy the two SmartSite CMD
+files in deploy/ into a private local directory containing an installed
+venv/Scripts/python.exe with this package and its runtime dependencies.
+Provide Host.ps1 and session.json in that directory. Keep both outside Git.
+The foreground Host.ps1 must launch the reviewed source_host_supervisor
+with --guard-supervisor, --retry-spawn-memory, a stall timeout and an approved
+profile. Retrieve credentials only in that child. Do not detach the host.
+Return 0 for maintenance or 64 for a configuration rejection or tripped
+supervisor fuse. The optional restart of a failed outer process is bounded
+to five consecutive crashes. The existing operator still requires Backend
+generation reconciliation and available memory.
+
+Example session.json with placeholder paths:
+
+```json
+{
+  "powershell": "C:/Program Files/PowerShell/7/pwsh.exe",
+  "cloudflared": "C:/SmartSite/cloudflared.exe",
+  "tunnelConfig": "C:/SmartSite/control.yml",
+  "controlPort": 62046
+}
+```
+
+Start-SmartSite.cmd keeps one foreground session per directory. Start only
+when ready to connect to the configured Backend and publish the configured
+tunnel. A listening control port allows the tunnel to launch, but does not
+confirm cloud connectivity, a fresh video frame or a successful inference.
+Closing the browser leaves this session running. Stop-SmartSite.cmd signals
+only that session. Closing the console also drains its Windows Job, including
+descendants. Previously running services are not adopted or stopped.
+The old scheduled boot deployment below is an alternative for dedicated
+hosts only. Do not run both modes on one source profile.
+
 ## MF05 offline harness and hook detail evaluation
 
 For a reviewed YOLOE deployment set `fallGearDetail` to JSON boolean `true`

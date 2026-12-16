@@ -347,6 +347,26 @@ async def test_probe_owned_image_verifies_header_freshness_bounds_and_client_lif
         assert not hanging_client.is_closed
 
 
+def test_prediction_watchdog_only_targets_supervised_inference_child(tmp_path: Path) -> None:
+    op = _op()
+    profile_path, _, environ = _operator_bundle(tmp_path)
+    _, normal = op.build_operator_app(profile_path, environ)
+    assert normal.resume_command == normal.command
+    directory = tmp_path / "supervisor"
+    directory.mkdir()
+    _, supervised = op.build_operator_app(
+        profile_path, environ, supervisor_directory=directory, stall_timeout=120
+    )
+    assert supervised.command == normal.command
+    assert "SMARTSITE_SUPERVISOR_STATE" not in normal.environment
+    assert supervised.environment["SMARTSITE_SUPERVISOR_STATE"] == str(directory.parent)
+    assert supervised.resume_command == (*normal.command, "--prediction-stall-seconds", "120")
+    with pytest.raises(ValueError, match="prediction stall"):
+        op.build_operator_app(
+            profile_path, environ, supervisor_directory=directory, stall_timeout=1
+        )
+
+
 def test_build_operator_app_wires_driver_scope_redacted_env_and_default_cli_stays_disabled(
     tmp_path: Path,
 ) -> None:
@@ -1676,3 +1696,17 @@ async def test_single_operator_browser_worker_enforces_binding_startup_and_physi
         ValueError, match="Conflicting physical and browser worker Site attribution"
     ):
         op.build_operator_app(profile_path, environ)
+
+
+@pytest.mark.parametrize("enabled", ["1", "0", "true", None])
+def test_rtsp_probe_preset_cannot_inherit_arbitrary_ffmpeg_options(tmp_path, enabled):
+    profile, _, env = _operator_bundle(tmp_path)
+    env["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "unreviewed"
+    if enabled is not None:
+        env["SMARTSITE_AI_FAST_RTSP_PROBE"] = enabled
+    _, driver = _op().build_operator_app(profile, env)
+    expected = "rtsp_transport;tcp|analyzeduration;500000|probesize;32768"
+    assert driver.environment.get("OPENCV_FFMPEG_CAPTURE_OPTIONS") == (
+        expected if enabled == "1" else None
+    )
+    assert "SMARTSITE_AI_FAST_RTSP_PROBE" not in driver.environment

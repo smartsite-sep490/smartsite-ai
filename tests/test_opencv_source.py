@@ -845,3 +845,94 @@ async def test_opencv_frame_source_non_live_rejects_missing_or_raising_get(
             await source2.read_frame()
     finally:
         await source2.close()
+
+
+@pytest.mark.anyio
+async def test_live_source_can_open_read_and_release_when_analysis_pool_is_full(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from smartsite_ai.ingestion.opencv_source import OpenCvFrameSource
+
+    capture = FakeCapture(frames=[make_bgr_frame(8, 8)])
+    install_fake_cv2(monkeypatch, FakeCv2(lambda _: capture))
+    source = OpenCvFrameSource(make_config().model_copy(update={"is_live": True}))
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    release = threading.Event()
+    entered = asyncio.Event()
+
+    def blocked():
+        loop.call_soon_threadsafe(entered.set)
+        release.wait(6)
+
+    busy = loop.run_in_executor(None, blocked)
+    try:
+        async with asyncio.timeout(2):
+            await entered.wait()
+            await source.connect()
+            assert await source.read_frame() is not None
+            await source.close()
+            assert capture.release_calls == 1
+            assert not busy.done()
+    finally:
+        release.set()
+        await busy
+        await source.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("url", ["rtsp://camera.local/live", "rtsps://camera.local/live", "0"])
+async def test_live_rtsp_has_native_open_and_read_deadlines(monkeypatch, url):
+    from smartsite_ai.ingestion.opencv_source import OpenCvFrameSource
+
+    calls = []
+
+    class Native:
+        CAP_FFMPEG = 1900
+        CAP_PROP_OPEN_TIMEOUT_MSEC = 53
+        CAP_PROP_READ_TIMEOUT_MSEC = 54
+
+        @staticmethod
+        def VideoCapture(*args):
+            calls.append(args)
+            return FakeCapture()
+
+    source = OpenCvFrameSource(make_config(url).model_copy(update={"is_live": True}))
+    monkeypatch.setattr(source, "_load_cv2", lambda: Native)
+    try:
+        await source.connect()
+        if url == "0":
+            assert calls == [(0,)]
+        else:
+            assert calls == [(url, 1900, [53, 5000, 54, 3000])]
+    finally:
+        await source.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("elapsed, reads", [(0.05, 2), (3.01, 1)])
+async def test_rtsp_retry_does_not_multiply_native_read_timeout(monkeypatch, elapsed, reads):
+    from smartsite_ai.ingestion.opencv_source import OpenCvFrameSource
+
+    clock = FakeMonotonic()
+
+    class DelayedCapture(FakeCapture):
+        def read(self):
+            clock.value += elapsed
+            return super().read()
+
+    capture = DelayedCapture(frames=[None, make_bgr_frame(8, 8)])
+    install_fake_cv2(monkeypatch, FakeCv2(lambda _: capture))
+    source = OpenCvFrameSource(
+        make_config().model_copy(update={"is_live": True}),
+        live_read_attempts=3,
+        monotonic_clock=clock,
+        sleeper=clock.sleep,
+    )
+    try:
+        await source.connect()
+        frame = await source.read_frame()
+        assert capture.read_calls == reads
+        assert (frame is None) == (reads == 1)
+    finally:
+        await source.close()

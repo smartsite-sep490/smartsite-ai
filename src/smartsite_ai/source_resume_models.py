@@ -3,7 +3,7 @@
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
 
 class _FrozenBoundary(BaseModel):
@@ -27,14 +27,26 @@ class ResumeBinding(_FrozenBoundary):
         return str(UUID(value))
 
 
+class CaptureOnly(_FrozenBoundary):
+    mode: Literal["CAPTURE_ONLY"]
+
+
 class ResumePrepare(_FrozenBoundary):
     commandId: str
     expectedRevision: int = Field(ge=0, le=2**53 - 1)
     generationBinding: ResumeBinding
-    configuration: ResumeConfiguration
+    configuration: ResumeConfiguration | CaptureOnly
     expectedRuntimeState: Literal["EXITED"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+
+    @model_validator(mode="after")
+    def require_capture_exit(self) -> "ResumePrepare":
+        if self.expectedRuntimeState == "EXITED" and self.expectedRevision < 1:
+            raise ValueError("An exited owner needs a positive source revision")
+        if isinstance(self.configuration, CaptureOnly) and self.expectedRuntimeState != "EXITED":
+            raise ValueError("Capture recovery requires an exited generation")
+        return self
 
     @field_validator("expectedRuntimeState", mode="before")
     @classmethod
@@ -57,3 +69,11 @@ class ResumeManifest(_FrozenBoundary):
         """Call after authenticated bundle loading and before model/capture startup."""
         if configuration != self.configuration:
             raise ValueError("Expected camera configuration changed")
+
+
+class CaptureReceipt(_FrozenBoundary):
+    generationBinding: ResumeBinding
+    configuration: CaptureOnly
+
+
+saved_resume = TypeAdapter(ResumeManifest | CaptureReceipt)

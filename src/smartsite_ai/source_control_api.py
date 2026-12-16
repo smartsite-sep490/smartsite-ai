@@ -138,7 +138,7 @@ def source_control_router(
                     else {}
                 ),
                 **(
-                    {"runtimeStatusSupported": True}
+                    {"runtimeStatusSupported": True, "captureResumeSupported": True}
                     if activator is not None
                     and activator.supports_runtime_status((site_id, camera_id))
                     else {}

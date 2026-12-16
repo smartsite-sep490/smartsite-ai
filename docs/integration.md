@@ -485,6 +485,23 @@ transport, not model qualification or end-to-end readiness.
 
 ## Draft physical runtime liveness (paired Backend integration pending)
 
+The private host advertises `captureResumeSupported: true` with runtime status.
+Upgrade the Backend capability reader first. For an exited capture generation
+before a policy is available, prepare-resume accepts `configuration` equal to
+`{"mode":"CAPTURE_ONLY"}` only with `expectedRuntimeState` equal to `EXITED`.
+The persisted receipt records the new binding for idempotent commit and status.
+The child uses the original source and capture command. This receipt cannot
+serve as an inference manifest or downgrade a prior inference resume.
+Unconfirmed ownership, missing admission, manual stops and stale sessions
+remain ineligible. Roll back the host before the Backend.
+
+If a replacement child exits before readiness, the private registry records
+`CAPTURE_EXITED` against the replacement generation. A later attempt still
+requires a new command, matching host and generation evidence, a fresh EXITED
+probe, current source policy and resource admission. A timeout with ambiguous
+ownership remains blocked for reconciliation. This internal state is never
+returned as a successful activation.
+
 An opt-in physical source operator advertises `runtimeStatusSupported: true`.
 The authenticated Backend may POST `/v1/source-control/{siteId}/{cameraExternalId}/runtime-status`
 with `expectedRevision` and a `generationBinding` containing `cameraId`,

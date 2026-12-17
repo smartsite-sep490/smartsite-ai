@@ -394,9 +394,9 @@ sys.stdin.read()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows operator recovery")
-@pytest.mark.parametrize("stall", [False, True])
+@pytest.mark.parametrize("fault", ["exit", "stall", "memory"])
 def test_supervisor_relaunches_real_operator_after_abrupt_loss(
-    tmp_path, monkeypatch, stall, capsys
+    tmp_path, monkeypatch, fault, capsys
 ):
     from test_source_operator import _operator_bundle
 
@@ -417,6 +417,9 @@ async def simulated_serve(server, driver, *, watchdog=None):
     with marker.open('a') as f:
         f.write(driver.supervisor_directory.name+'\\n')
     if len(marker.read_text().splitlines()) == 1:
+        if os.environ["TEST_FAULT"] == "memory":
+            marker.with_suffix(".oom").touch()
+            raise MemoryError("controlled operator allocation failure")
         if watchdog is None:
             os._exit(17)
         assert watchdog[1] == 60
@@ -471,18 +474,36 @@ raise SystemExit(source_host_supervisor.main())
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1] / "src"))
     monkeypatch.setenv("TEST_MARKER", str(marker))
     args = ["supervisor", "--profile", str(profile)]
+    monkeypatch.setenv("TEST_FAULT", fault)
+    stall = fault == "stall"
     if stall:
         args.extend(["--stall-timeout-seconds", "60"])
     monkeypatch.setattr(sys, "argv", args)
     monkeypatch.setattr(subprocess, "Popen", synthetic_operator)
+    # After the operator fails, a low sample and an unreadable sample must both
+    # reset stabilization. The running process is real, the memory input is bounded.
+    samples = [True, True]
+    if fault == "memory":
+        samples.extend([False, True, MemoryError()])
+    samples.extend([True, True])
+    remaining = iter(samples)
+
+    def probe():
+        sample = next(remaining)
+        if isinstance(sample, MemoryError):
+            raise sample
+        return sample
+
     monkeypatch.setattr(
         host,
         "supervise",
         lambda launch, ready, paused, **kwargs: supervise(
-            launch, lambda: True, paused, sleep=lambda _: None, **kwargs
+            launch, probe, paused, sleep=lambda _: None, **kwargs
         ),
     )
     assert host.main() == 0
+    assert list(remaining) == []
+    assert marker.with_suffix(".oom").exists() == (fault == "memory")
     first, second = marker.read_text().splitlines()
     assert first == second
     assert marker.with_suffix(".preview").read_text() == "2"
@@ -620,7 +641,7 @@ def test_unreadable_maintenance_marker_stops_before_spawn(tmp_path, monkeypatch)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows supervisor launch path")
-@pytest.mark.parametrize("pressure", [False, True])
+@pytest.mark.parametrize("pressure", ["none", "profile", "environment"])
 def test_launch_rechecks_pause_marker_after_profile_reload(tmp_path, monkeypatch, pressure):
     from test_source_operator import _operator_bundle
 
@@ -637,13 +658,23 @@ def test_launch_rechecks_pause_marker_after_profile_reload(tmp_path, monkeypatch
     def load_and_pause(path):
         nonlocal load_calls
         load_calls += 1
-        if pressure and load_calls == 2:
+        if pressure == "profile" and load_calls == 2:
             raise MemoryError
         result = real_load(path)
-        if load_calls == 2 + int(pressure):
+        if load_calls == 2 + int(pressure != "none"):
             (loaded_profile.state_directory / "PAUSE_SUPERVISOR").write_text("maintenance\n")
         return result
 
+    if pressure == "environment":
+        original = type(os.environ).__getitem__
+        monkeypatch.setenv("TEST_OPERATOR_ENV_COPY", "synthetic")
+
+        def read_environment(mapping, key):
+            if load_calls == 2 and key == "TEST_OPERATOR_ENV_COPY":
+                raise MemoryError
+            return original(mapping, key)
+
+        monkeypatch.setattr(type(os.environ), "__getitem__", read_environment)
     monkeypatch.setattr(source_operator, "load_operator_profile", load_and_pause)
     monkeypatch.setattr(
         host,
@@ -666,7 +697,7 @@ def test_launch_rechecks_pause_marker_after_profile_reload(tmp_path, monkeypatch
     )
 
     assert host.main() == 0
-    assert load_calls == 2 + int(pressure)
+    assert load_calls == 2 + int(pressure != "none")
 
 
 def test_memory_error_sampling_resources_requires_two_new_checks_before_launch():

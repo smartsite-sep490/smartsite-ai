@@ -571,6 +571,24 @@ A remote protocol disconnect while fetching a browser frame uses the existing
 bounded transient recovery path. Authorization failures and invalid frame data
 remain terminal.
 
+### M2 recovery and physical worker renewal
+
+A launch that runs out of memory while building the operator environment has
+no child to reclaim. The supervisor closes the pending heartbeat and repeats
+memory admission before trying again. A failure after starting a process
+requires ownership reconciliation. A failed wait is not evidence of exit.
+
+For a running physical worker the backend sends both
+`expectedRuntimeState: RUNNING` and `purpose: LEASE_RENEWAL`. Prepare checks the
+current lease, resource threshold and owner before stopping capture. Commit
+starts a new process with fresh credentials. This is a **disruptive** rotation.
+A successful control response alone does not prove uninterrupted preview.
+
+Measure from prepare to the first decodable image captured after commit with
+the new generation header. Count consecutive successful rotations separately
+from elapsed time without frames. Do not reuse the previous image as live
+evidence, or treat a loopback control fixture as an unattended backend soak.
+
 ### Assigned live source before AI activation
 
 The configuration-only process for an assigned LIVE camera also publishes

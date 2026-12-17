@@ -456,10 +456,11 @@ def _run_host(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                         return None
                     lifetime.enter_context(heartbeat)
                     context[HEARTBEAT_ENV] = tag
-                env = dict(os.environ)
-                env.pop(HEARTBEAT_ENV, None)
-                child = _spawn_operator(
-                    [
+                try:
+                    env = dict(os.environ)
+                    env.pop(HEARTBEAT_ENV, None)
+                    env.update(context)
+                    command = [
                         sys.executable,
                         "-m",
                         "smartsite_ai.tools.source_host_supervisor",
@@ -467,9 +468,12 @@ def _run_host(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                         "--stall-timeout-seconds",
                         str(args.stall_timeout_seconds),
                         *mode,
-                    ],
-                    env={**env, **context},
-                )
+                    ]
+                except MemoryError:
+                    # No child exists yet. Release the heartbeat before retrying
+                    # admission. Never catch ambiguous launch or wait failures here.
+                    return None
+                child = _spawn_operator(command, env=env)
                 if child is None:
                     return None
                 code = (

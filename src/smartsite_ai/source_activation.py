@@ -41,6 +41,13 @@ class SourceDriver(Protocol):
 
 
 @runtime_checkable
+class RenewalDriver(Protocol):
+    def owns_prepared_renewal(self, scope: Scope, source: str, request: ResumePrepare) -> bool: ...
+
+    async def prepare_renewal(self, scope: Scope, request: ResumePrepare) -> None: ...
+
+
+@runtime_checkable
 class ResumeDriver(Protocol):
     def supports_resume(self, scope: Scope) -> bool: ...
     def owns_resume(self, scope: Scope, source: str, binding: ResumeBinding) -> bool: ...
@@ -758,6 +765,13 @@ class SourceActivator:
                     return self._public(row)
                 source = row.get("source")
                 if (
+                    request.purpose == "LEASE_RENEWAL"
+                    and isinstance(source, str)
+                    and isinstance(driver, RenewalDriver)
+                    and driver.owns_prepared_renewal(scope, source, request)
+                ):
+                    return self._public(row)
+                if (
                     (not isinstance(source, str) or not driver.owns_resume(scope, source, binding))
                     and isinstance(driver, StoppedOwnerResumeDriver)
                     and driver.supports_stopped_owner_resume(scope)
@@ -852,7 +866,10 @@ class SourceActivator:
                 resumeHistory={**history, request.commandId: request.model_dump()},
             )
             self.registry.write(scope, row)
-            await self.driver.stop(scope)
+            if request.purpose == "LEASE_RENEWAL" and isinstance(driver, RenewalDriver):
+                await driver.prepare_renewal(scope, request)
+            else:
+                await self.driver.stop(scope)
             row["state"] = "PREPARED"
             self.registry.write(scope, row)
             return self._public(row)

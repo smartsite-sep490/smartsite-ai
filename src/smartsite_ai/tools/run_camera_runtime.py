@@ -103,6 +103,7 @@ from smartsite_ai.runtime.supervisor import (
     exit_code,
     report_payload,
 )
+from smartsite_ai.runtime.warm_renewal import WarmResources
 from smartsite_ai.source_resume_models import ResumeBinding, ResumeConfiguration, ResumeManifest
 from smartsite_ai.tools.run_source_control import HostManifest
 
@@ -181,6 +182,7 @@ async def run_manifest(
     preview_port: int | None = None,
     require_resume_manifest: bool = False,
     source_control_profile: Path | None = None,
+    warm: WarmResources | None = None,
     check_only: bool = False,
     report_callback: Callable[[dict[str, object]], None] | None = None,
 ) -> int:
@@ -197,6 +199,7 @@ async def run_manifest(
             preview_port=preview_port,
             require_resume_manifest=require_resume_manifest,
             source_control_profile=source_control_profile,
+            warm=warm,
             check_only=check_only,
         )
     except Exception as exc:
@@ -258,6 +261,7 @@ async def _run_manifest_report(
     preview_port: int | None = None,
     require_resume_manifest: bool = False,
     source_control_profile: Path | None = None,
+    warm: WarmResources | None = None,
     check_only: bool = False,
 ) -> RuntimeReport:
     if check_only and (preview_port is not None or source_control_profile is not None):
@@ -295,7 +299,10 @@ async def _run_manifest_report(
         raise CameraRuntimeError("Preview service token must be configured")
     if not manifest_path.is_absolute() or not manifest_path.is_file():
         raise CameraRuntimeError("manifest path must identify an absolute existing file")
-    manifest = load_manifest_bytes(manifest_path.read_bytes())
+    raw_manifest = manifest_path.read_bytes()
+    if warm is not None:
+        warm.check_manifest(raw_manifest)
+    manifest = load_manifest_bytes(raw_manifest)
     browser_cameras = tuple(
         camera for camera in manifest.cameras if isinstance(camera.source, BrowserCameraSource)
     )
@@ -471,6 +478,8 @@ async def _run_manifest_report(
     async def open_model() -> DetectorProtocol:
         nonlocal runner, supplement_runner, goggles_supplement_runner, mask_supplement_runner
         nonlocal present_only_runner, person_runner, eye_landmark_extractor
+        if warm is not None and warm.detector is not None:
+            return warm.detector
         detector, loaded_runner, _artifact, _class_map = load_yolo11_detector(
             bound.model_spec,
             runner_factory=UltralyticsYoloRunner,
@@ -650,9 +659,16 @@ async def _run_manifest_report(
         present_only_runner = loaded_present_only_runner
         person_runner = loaded_person_runner
         eye_landmark_extractor = loaded_eye_landmark_extractor
+        if warm is not None:
+            warm.detector = shared
+            warm.release_model = release_model
         return shared
 
     async def close_model() -> None:
+        if warm is None:
+            await release_model()
+
+    async def release_model() -> None:
         with ExitStack() as stack:
             for item in (
                 runner,
@@ -675,6 +691,8 @@ async def _run_manifest_report(
         def source_factory(config: StreamConfig) -> OpenCvFrameSource | BrowserUplinkFrameSource:
             assignment = browser_assignment
             if assignment is None:
+                if warm is not None:
+                    return warm.source(config)
                 return OpenCvFrameSource(config, live_read_attempts=3 if config.is_live else 1)
             backend = backend_client_factory()
 
@@ -757,6 +775,8 @@ async def _run_manifest_report(
             }
             if browser_push_bindings is not None:
                 preview_options["browser_push_bindings"] = browser_push_bindings
+        if warm is not None:
+            preview_options["renewal"] = warm.preview
         if runtime_settings.preview_object_overlay_v2:
             preview_options["allow_overlay_v2"] = True
         with inference_execution():

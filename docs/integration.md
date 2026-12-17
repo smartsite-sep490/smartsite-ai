@@ -580,14 +580,26 @@ requires ownership reconciliation. A failed wait is not evidence of exit.
 
 For a running physical worker the backend sends both
 `expectedRuntimeState: RUNNING` and `purpose: LEASE_RENEWAL`. Prepare checks the
-current lease, resource threshold and owner before stopping capture. Commit
-starts a new process with fresh credentials. This is a **disruptive** rotation.
-A successful control response alone does not prove uninterrupted preview.
+current lease, resource threshold and owner. On Windows, a supervised RTSP
+analysis child with unchanged configuration can retain its native reader,
+capture lock, loopback listener and model. The old runtime drains before the
+private pipe acknowledges prepare. Frames between owners are discarded.
+Commit validates the configuration again and supplies a new generation and
+stream session through the pipe. Only new frames are published. Track state
+and event delivery clients are not carried across generations.
 
-Measure from prepare to the first decodable image captured after commit with
-the new generation header. Count consecutive successful rotations separately
-from elapsed time without frames. Do not reuse the previous image as live
-evidence, or treat a loopback control fixture as an unattended backend soak.
+The loopback listener waits up to 1.5 seconds for new images during the switch
+(up to 16 waiting requests). Configuration images can resume independently of
+analysis. Unavailable frames return 503. Existing streaming clients still need
+to handle a session boundary. The child releases retained resources if no
+commit arrives within 45 seconds. Unsupported sources and changed policies
+retain the cooperative stop and restart path. A failed drain must never
+authorize two capture owners.
+
+Measure the largest gap between successive capture timestamps while continuously
+requesting preview and configuration images. Verify a new generation header,
+an unchanged RTSP socket, and advancing frames for each rotation. A loopback
+control fixture does not replace an unattended backend soak.
 
 ### Assigned live source before AI activation
 

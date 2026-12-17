@@ -47,6 +47,7 @@ from smartsite_ai.processing_worker import (
 from smartsite_ai.runtime.manifest import load_manifest_bytes
 from smartsite_ai.runtime.source_control_child import _require_live_source
 from smartsite_ai.runtime.supervisor import _finish_cleanup
+from smartsite_ai.runtime.warm_renewal import WarmResources, run_renewable
 from smartsite_ai.source_activation import SourceActivator, SourceRegistry
 from smartsite_ai.source_control_api import ProbeFrame
 from smartsite_ai.source_control_models import resolve_physical_resource_id
@@ -381,6 +382,7 @@ def build_operator_app(
         scope=scope,
         command=command,
         resume_command=resume_command,
+        warm_renewal=os.name == "nt",
         stop_file=profile.state_directory / "STOP",
         supervisor_directory=supervisor_directory,
         generation_file=profile.state_directory / "generation.json",
@@ -793,16 +795,22 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
                 else:
                     os.environ.pop(name, None)
             os.environ["SMARTSITE_AI_HOST"] = "127.0.0.1"
-            runtime_task = asyncio.create_task(
-                run_manifest(
+
+            async def run_once(warm: WarmResources | None = None) -> int:
+                return await run_manifest(
                     profile.runtime_manifest,
                     expected_camera_id=profile.camera_id,
                     preview_port=profile.preview_port,
                     require_resume_manifest=True,
                     source_control_profile=profile.host_manifest,
                     report_callback=record_outcome,
+                    **({"warm": warm} if warm is not None else {}),
                 )
-            )
+
+            if values.get("SMARTSITE_AI_WARM_RENEWAL") == "1":
+                runtime_task = asyncio.create_task(run_renewable(expected, run_once))
+            else:
+                runtime_task = asyncio.create_task(run_once())
             stopped = asyncio.create_task(requested.wait())
             try:
                 done, _ = await asyncio.wait(

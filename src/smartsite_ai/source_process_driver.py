@@ -12,7 +12,12 @@ from uuid import UUID, uuid4
 from smartsite_ai.ingestion.configuration_process_lease import ConfigurationProcessLease
 from smartsite_ai.source_activation import Scope, SourceActivationError
 from smartsite_ai.source_control_models import resolve_physical_resource_id
-from smartsite_ai.source_resume_models import ResumeBinding, ResumeConfiguration, ResumeManifest
+from smartsite_ai.source_resume_models import (
+    ResumeBinding,
+    ResumeConfiguration,
+    ResumeManifest,
+    ResumePrepare,
+)
 from smartsite_ai.source_runtime_models import RuntimeState
 from smartsite_ai.training.dataset_integrity import DatasetIntegrityError, is_link_like
 
@@ -39,6 +44,7 @@ class SourceProcessDriver:
         environment: Mapping[str, str],
         ready: Callable[[str], Awaitable[bool]],
         allow_unowned_start: bool = False,
+        warm_renewal: bool = False,
         resume_command: tuple[str, ...] | None = None,
         resume_camera_id: str | None = None,
         resume_manifest_supported: bool = False,
@@ -89,6 +95,9 @@ class SourceProcessDriver:
         self.capture_lease_directory = capture_lease_directory
         self.capture_lease_resource_id = capture_lease_resource_id
         self.base_lease_owner_known = base_lease_owner_known
+        self._warm_renewal = warm_renewal
+        self._active_manifest: ResumeManifest | None = None
+        self._parked = False
         self.process: asyncio.subprocess.Process | None = None
         self._current_source: str | None = None
         self._owned_generation: dict[str, str] | None = None
@@ -387,6 +396,8 @@ class SourceProcessDriver:
         required = self._required_recovery_lease_ids(persisted_lease_id, source)
         self._verify_leases_released(required)
         self.process = None
+        self._parked = False
+        self._active_manifest = None
         self._current_source = None
         self._owned_generation = None
 
@@ -448,6 +459,53 @@ class SourceProcessDriver:
             allow_missing=self.allow_unowned_start and self.process is None
         )
 
+    def owns_prepared_renewal(self, scope: Scope, source: str, request: ResumePrepare) -> bool:
+        return (
+            self._parked
+            and not self._reconciliation_required
+            and self.supports(scope)
+            and self._current_source == source
+            and self._active_manifest is not None
+            and self._active_manifest.generationBinding == request.generationBinding
+            and self._active_manifest.configuration == request.configuration
+            and self.process is not None
+            and self.process.returncode is None
+        )
+
+    async def prepare_renewal(self, scope: Scope, request: ResumePrepare) -> None:
+        child = self.process
+        current = self._active_manifest
+        if not self.supports(scope) or request.purpose != "LEASE_RENEWAL" or self._parked:
+            raise SourceActivationError()
+        if child is None or current is None or current.configuration != request.configuration:
+            await self.stop(scope)
+            return
+        if (
+            not self.owns_resume(scope, self._current_source or "", request.generationBinding)
+            or current.generationBinding != request.generationBinding
+            or self._reconciliation_required
+            or child.stdin is None
+            or child.stdout is None
+            or child.returncode is not None
+        ):
+            raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+        # Only a drained pipeline may acknowledge PREPARED. No credential is
+        # written to disk or reused to publish during the commit window.
+        try:
+            async with asyncio.timeout(12):
+                child.stdin.write(b"prepare\n")
+                await child.stdin.drain()
+                if await child.stdout.readline() != b"drained\n":
+                    raise OSError("Missing worker drain acknowledgement")
+        except asyncio.CancelledError:
+            await self.stop(scope)
+            raise
+        except (OSError, TimeoutError, ValueError):
+            await self.stop(scope)
+            return
+        self._parked = True
+        self._owned_generation = None
+
     async def stop(self, scope: Scope) -> None:
         if not self.supports(scope):
             raise SourceActivationError()
@@ -467,6 +525,8 @@ class SourceProcessDriver:
                 await self.process.wait()
                 raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED") from None
             self.process = None
+        self._parked = False
+        self._active_manifest = None
         self._current_source = None
         self._owned_generation = None
         # The operator must stop any pre-existing reader before this driver starts.
@@ -507,7 +567,18 @@ class SourceProcessDriver:
     ) -> None:
         if self._reconciliation_required:
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
-        if not self.supports(scope) or self.process is not None:
+        if self._parked and self.process is not None and self.process.returncode is not None:
+            await self.stop(scope)
+        if not self.supports(scope) or (self.process is not None and not self._parked):
+            raise SourceActivationError()
+        if self._parked and (
+            source != self._current_source
+            or manifest is None
+            or self._active_manifest is None
+            or manifest.configuration != self._active_manifest.configuration
+            or self.process is None
+            or self.process.stdin is None
+        ):
             raise SourceActivationError()
         self.stop_file.unlink(missing_ok=True)
         if self.capture_lease_directory is not None and self.capture_lease_resource_id is not None:
@@ -531,14 +602,34 @@ class SourceProcessDriver:
         env.pop("SMARTSITE_AI_SOURCE_RUNTIME_EXPECTED_CONFIGURATION", None)
         if manifest is not None:
             env["SMARTSITE_AI_SOURCE_RUNTIME_EXPECTED_CONFIGURATION"] = manifest.model_dump_json()
-        self.process = await asyncio.create_subprocess_exec(
-            *(self.resume_command if manifest is not None else self.command),
-            env=env,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-            creationflags=int(getattr(__import__("subprocess"), "CREATE_NO_WINDOW", 0)),
+        warm = (
+            self._warm_renewal
+            and manifest is not None
+            and source.lower().startswith(("rtsp://", "rtsps://"))
         )
+        if self._parked:
+            assert self.process is not None and self.process.stdin is not None
+            packet = json.dumps(dict(generation)).encode()
+            if len(packet) > 4096:
+                raise SourceActivationError()
+            self.process.stdin.write(packet + b"\n")
+            self._parked = False
+            await self.process.stdin.drain()
+        else:
+            pipe = asyncio.subprocess.PIPE if warm else asyncio.subprocess.DEVNULL
+            if warm:
+                env["SMARTSITE_AI_WARM_RENEWAL"] = "1"
+            else:
+                env.pop("SMARTSITE_AI_WARM_RENEWAL", None)
+            self.process = await asyncio.create_subprocess_exec(
+                *(self.resume_command if manifest is not None else self.command),
+                env=env,
+                stdin=pipe,
+                stdout=pipe,
+                stderr=asyncio.subprocess.DEVNULL,
+                creationflags=int(getattr(__import__("subprocess"), "CREATE_NO_WINDOW", 0)),
+            )
+        self._active_manifest = manifest if warm else None
         self._current_source = source
         self._owned_generation = dict(generation)
         if self.supervisor_directory is not None and self.capture_lease_resource_id is not None:

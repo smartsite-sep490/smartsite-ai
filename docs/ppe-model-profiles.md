@@ -83,3 +83,22 @@ Reject both candidates for promotion. Fewer hook boxes on confusers at
 640 came with lower hook recall on the seven photos and more unmatched
 harness boxes on 440 validation images. Partially labeled photos cannot
 establish precision. Keep the existing helmet and vest paths unchanged.
+
+### Local detector head and hard-negative follow-up (2026-12-18)
+
+Using the same training split and evaluation script as trial 11, trial 13
+froze the first 23 layers for three epochs from the native parent. Trial 14
+started from trial 10, froze the first 16 layers, and used one epoch at
+lr0 0.00004. Training used the RTX 4060 Laptop and only the two-class fall
+gear branch. The harness counts use the separate 440-image development set.
+No runtime weights were replaced.
+
+| Candidate | Hook targets /7 at 640,960 | Other wide /4 at 640,960 | Hook / harness boxes on 30 confusers at 640 | Harness matches /704 | Small harness matches /290 | Unmatched harness predictions |
+| --- | --- | --- | --- | --- | --- | --- |
+| Trial 13 | 0,0 | 0,0 | 2 / 2 | 551 | 190 | 60 |
+| Trial 14 | 3,4 | 1,0 | 5 / 4 | 554 | 186 | 60 |
+
+Both regress relative to trial 10 on distant hooks and add unmatched harness
+boxes. Neither qualifies for promotion. These figures describe repeatedly
+inspected development examples. Unmatched boxes require label review before
+counting them as false positives.

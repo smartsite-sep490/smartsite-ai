@@ -1905,3 +1905,13 @@ the read budget goes to reconnect immediately. Short empty reads still retry.
 Webcams, finite clips and builds without the FFmpeg controls retain their
 existing capture options. Each connected live source owns one serial I/O
 thread separate from the preview encoder and the shared inference pool.
+
+### Scheduled physical worker handoff
+
+A paired Backend can rotate an active lease via guarded prepare-resume with
+`expectedRuntimeState=RUNNING` and `purpose=LEASE_RENEWAL`. The host requires
+memory admission and an owned, unexpired live session. It does not extend its
+own authority. Prepare drains the reader and commit starts a fresh generation,
+so the stream may briefly pause. An exact retry reuses the command. Manual
+stop and ambiguous ownership remain blocked. This does not install an OS
+startup task or activate a camera while SmartSite is off.

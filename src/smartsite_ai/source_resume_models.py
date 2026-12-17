@@ -36,23 +36,26 @@ class ResumePrepare(_FrozenBoundary):
     expectedRevision: int = Field(ge=0, le=2**53 - 1)
     generationBinding: ResumeBinding
     configuration: ResumeConfiguration | CaptureOnly
-    expectedRuntimeState: Literal["EXITED"] | None = Field(
+    purpose: Literal["LEASE_RENEWAL"] | None = Field(default=None, exclude_if=lambda v: v is None)
+    expectedRuntimeState: Literal["EXITED", "RUNNING"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 
     @model_validator(mode="after")
     def require_capture_exit(self) -> "ResumePrepare":
-        if self.expectedRuntimeState == "EXITED" and self.expectedRevision < 1:
-            raise ValueError("An exited owner needs a positive source revision")
-        if isinstance(self.configuration, CaptureOnly) and self.expectedRuntimeState != "EXITED":
-            raise ValueError("Capture recovery requires an exited generation")
+        if (self.expectedRuntimeState == "RUNNING") != (self.purpose == "LEASE_RENEWAL"):
+            raise ValueError("Running preparation requires a lease renewal")
+        if self.expectedRuntimeState is not None and self.expectedRevision < 1:
+            raise ValueError("A guarded owner needs a positive source revision")
+        if isinstance(self.configuration, CaptureOnly) and self.expectedRuntimeState is None:
+            raise ValueError("Capture recovery requires a guarded generation")
         return self
 
-    @field_validator("expectedRuntimeState", mode="before")
+    @field_validator("purpose", "expectedRuntimeState", mode="before")
     @classmethod
     def explicit_exit_guard(cls, value: object) -> object:
         if value is None:
-            raise ValueError("Expected runtime state must be EXITED when provided")
+            raise ValueError("Explicit resume guards cannot be null")
         return value
 
     @field_validator("commandId")

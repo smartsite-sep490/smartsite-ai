@@ -449,6 +449,79 @@ def test_automatic_prepare_rechecks_exit_and_resources_under_same_guard(
     assert observed_locks and all(observed_locks)
 
 
+@pytest.mark.parametrize(
+    "state,available,allowed",
+    [
+        ("RUNNING", 101, True),
+        ("EXITED", 101, False),
+        ("STOPPED", 101, False),
+        ("RUNNING", 99, False),
+        ("RECONCILIATION_REQUIRED", 101, False),
+    ],
+)
+def test_lease_rotation_only_stops_running_owner_under_lock(tmp_path, state, available, allowed):
+    from test_source_resume import request as resume_request
+
+    from smartsite_ai.source_resume_models import ResumePrepare
+
+    active, driver = setup(tmp_path)
+
+    def inspect(*_args):
+        assert active.lock.locked()
+        return state
+
+    driver.runtime_state = inspect
+    active.minimum_available_memory_bytes = 100
+    active.memory_probe = lambda floor: probe_memory_admission(
+        floor, available_bytes=lambda: available
+    )
+    req = ResumePrepare.model_validate(
+        {
+            **resume_request().model_dump(),
+            "expectedRuntimeState": "RUNNING",
+            "purpose": "LEASE_RENEWAL",
+        }
+    )
+    before = active.registry.path.read_bytes()
+    if allowed:
+        for _ in range(2):
+            assert asyncio.run(active.prepare_resume(SCOPE, req))["state"] == "PREPARED"
+        assert driver.calls == ["stop"]
+    else:
+        with pytest.raises(SourceActivationError):
+            asyncio.run(active.prepare_resume(SCOPE, req))
+        assert active.registry.path.read_bytes() == before
+        assert driver.calls == []
+
+
+@pytest.mark.parametrize("race", ["expired", "lost_owner", "missing_admission"])
+def test_running_lease_cannot_replace_untrusted_owner(tmp_path, race):
+    from datetime import datetime
+
+    from test_source_resume import request as resume_request
+
+    from smartsite_ai.source_resume_models import ResumePrepare
+
+    active, driver = setup(tmp_path)
+    driver.runtime_state = lambda *_: "RUNNING"
+    active.minimum_available_memory_bytes = None if race == "missing_admission" else 100
+    active.memory_probe = lambda floor: probe_memory_admission(floor, available_bytes=lambda: 200)
+    if race == "expired":
+        active.clock = lambda: datetime.fromisoformat(OLD["expiresAt"])
+    if race == "lost_owner":
+        driver.owned = False
+    body = {**resume_request().model_dump(), "purpose": "LEASE_RENEWAL"}
+    for state in ["EXITED", None]:
+        with pytest.raises(ValueError):
+            ResumePrepare.model_validate({**body, "expectedRuntimeState": state})
+    req = ResumePrepare.model_validate({**body, "expectedRuntimeState": "RUNNING"})
+    before = active.registry.path.read_bytes()
+    with pytest.raises(SourceActivationError):
+        asyncio.run(active.prepare_resume(SCOPE, req))
+    assert active.registry.path.read_bytes() == before
+    assert driver.calls == []
+
+
 def test_capture_recovery_requires_exit_and_reuses_source_without_inference(tmp_path):
     from test_source_resume import request as resume_request
 
@@ -646,6 +719,28 @@ for _ in range(200):
                 (tmp_path / (new["workerGenerationId"] + str(seq))).read_bytes() for seq in (1, 2)
             ]
             assert [data[-4:] for data in frames] == [bytes([1]) * 4, bytes([2]) * 4]
+            # Exercise two successive guarded rotations against real owned children.
+            for _ in range(2):
+                old_process = driver.process
+                status = await active.resume_status(SCOPE, req.commandId)
+                req = ResumePrepare.model_validate(
+                    {
+                        **req.model_dump(),
+                        "commandId": str(uuid4()),
+                        "generationBinding": status["newGenerationBinding"],
+                        "expectedRuntimeState": "RUNNING",
+                        "purpose": "LEASE_RENEWAL",
+                    }
+                )
+                await active.prepare_resume(SCOPE, req)
+                assert old_process.returncode is not None
+                new = {**OLD, "workerGenerationId": str(uuid4()), "streamSessionId": str(uuid4())}
+                result = await active.commit_resume(SCOPE, req.commandId, new)
+                assert result["currentGenerationId"] == new["workerGenerationId"]
+                assert await ready(new["workerGenerationId"])
+                process = driver.process
+                assert await active.commit_resume(SCOPE, req.commandId, new) == result
+                assert driver.process is process and process.returncode is None
         finally:
             await driver.stop(SCOPE)
 

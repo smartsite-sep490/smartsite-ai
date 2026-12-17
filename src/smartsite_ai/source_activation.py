@@ -775,7 +775,7 @@ class SourceActivator:
                         raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
                     await self._verify_stopped_owner(driver, scope, source, binding)
                 return self._public(row)
-            if request.expectedRuntimeState == "EXITED":
+            if request.expectedRuntimeState is not None:
                 # Never replace an inference owner with capture-only on missing policy data.
                 if isinstance(request.configuration, CaptureOnly) and row:
                     if row.get("operation") == "RESUME" and not self._is_capture_receipt(
@@ -794,7 +794,15 @@ class SourceActivator:
                         generationBinding=request.generationBinding,
                     ),
                 )
-                if status["state"] != "EXITED" or status["resourcesReady"] is not True:
+                if status["state"] != request.expectedRuntimeState:
+                    raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+                if request.expectedRuntimeState == "RUNNING":
+                    if (
+                        self.minimum_available_memory_bytes is None
+                        or not self.memory_probe(self.minimum_available_memory_bytes).ready
+                    ):
+                        raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+                elif status["resourcesReady"] is not True:
                     raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
             prior = row.get("generation") if row else None
             reconciled_resume = (
@@ -824,7 +832,15 @@ class SourceActivator:
                 or not isinstance(row.get("source"), str)
             ):
                 raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
-            if not driver.owns_resume(scope, row["source"], binding):
+            if request.expectedRuntimeState == "RUNNING":
+                try:
+                    expiry = datetime.fromisoformat(prior["expiresAt"])
+                    valid = expiry.tzinfo is not None and expiry > self.clock()
+                except (KeyError, TypeError, ValueError):
+                    valid = False
+                if not valid or not driver.owns_resume(scope, row["source"], binding):
+                    raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+            elif not driver.owns_resume(scope, row["source"], binding):
                 await self._verify_stopped_owner(driver, scope, row["source"], binding)
             row.pop("reconciledFailedGenerationId", None)
             row.update(

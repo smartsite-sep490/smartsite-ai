@@ -1,9 +1,9 @@
 """Explicit two-artifact composition: person localization separate from PPE objects."""
 
+import dataclasses
 import hashlib
 import json
 from collections import OrderedDict
-from dataclasses import dataclass
 from typing import ClassVar
 from uuid import UUID
 
@@ -20,53 +20,9 @@ from smartsite_ai.inference.ppe_profiles import (
     MaskSupplementProfile,
 )
 from smartsite_ai.inference.protocol import DetectorProtocol, preliminary_inference
+from smartsite_ai.inference.small_ppe import deduplicate_small_ppe, same_small_object
 from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.tracking.iou_tracker import bounding_box_iou
-
-
-def _same_small_object(a: NormalizedBoundingBox, b: NormalizedBoundingBox) -> bool:
-    # Distinct hands can overlap strongly. Require centers within one eighth
-    # of the smaller dimension on each axis before applying class-wise NMS.
-    return (
-        abs((a.x1 + a.x2) - (b.x1 + b.x2)) <= 0.25 * min(a.x2 - a.x1, b.x2 - b.x1)
-        and abs((a.y1 + a.y2) - (b.y1 + b.y2)) <= 0.25 * min(a.y2 - a.y1, b.y2 - b.y1)
-        and bounding_box_iou(a, b) >= 0.5
-    )
-
-
-def _deduplicate_small_ppe(
-    rows: tuple[NormalizedDetection, ...],
-) -> tuple[NormalizedDetection, ...]:
-    # Compare against fixed anchors to avoid chaining across adjacent hands.
-    kept: dict[int, list[int]] = {}
-    groups: dict[int, list[NormalizedDetection]] = {}
-    result = list(rows)
-    remove: set[int] = set()
-    for index in sorted(range(len(rows)), key=lambda i: -rows[i].confidence):
-        d = rows[index]
-        if d.class_id not in (5, 6, 9, 10):
-            continue
-        anchors = kept.setdefault(d.class_id, [])
-        for anchor in anchors:
-            if _same_small_object(d.bounding_box, rows[anchor].bounding_box):
-                groups.setdefault(anchor, [rows[anchor]]).append(d)
-                remove.add(index)
-                break
-        else:
-            anchors.append(index)
-    for anchor, members in groups.items():
-        weight = sum(m.confidence for m in members)
-        if weight:
-            coords = {
-                axis: min(
-                    1.0, sum(getattr(m.bounding_box, axis) * m.confidence for m in members) / weight
-                )
-                for axis in ("x1", "y1", "x2", "y2")
-            }
-            result[anchor] = rows[anchor].model_copy(
-                update={"bounding_box": NormalizedBoundingBox(**coords)}
-            )
-    return tuple(d for i, d in enumerate(result) if i not in remove)
 
 
 class PersonAnchoredPpeDetector:
@@ -171,7 +127,7 @@ class SupplementalPpeDetector:
             model_artifact_id="supplemental-ppe",
             model_version="v1",
             model_sha256=digest,
-            detections=(*core.detections, *_deduplicate_small_ppe(noncore)),
+            detections=(*core.detections, *deduplicate_small_ppe(noncore)),
         )
 
 
@@ -385,7 +341,7 @@ class Nov26GogglesOnlySupplementDetector:
         return batch, tuple(d for d in raw.detections if d.class_id in (1, 8))
 
 
-@dataclass(slots=True)
+@dataclasses.dataclass(slots=True)
 class _DetailSweep:
     sequence: int = -1
     step: int = -1
@@ -1183,7 +1139,7 @@ def _refine_hands(rows: list[NormalizedDetection], hints: tuple[NormalizedDetect
             j != i
             and (
                 bounding_box_iou(other.bounding_box, hint.bounding_box) >= 0.55
-                or _same_small_object(other.bounding_box, hand.bounding_box)
+                or same_small_object(other.bounding_box, hand.bounding_box)
             )
             for j, other in hands
         ):
@@ -1276,7 +1232,7 @@ class CompositeSupplementalDetector:
                     row
                     for row in merged
                     if row.class_id != 14
-                    or not any(_same_small_object(row.bounding_box, box) for box in eyewear)
+                    or not any(same_small_object(row.bounding_box, box) for box in eyewear)
                 ]
         digest = hashlib.sha256(
             json.dumps(provenance, sort_keys=True, separators=(",", ":")).encode()

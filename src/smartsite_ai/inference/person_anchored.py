@@ -7,6 +7,7 @@ from collections import OrderedDict
 from typing import ClassVar
 from uuid import UUID
 
+import smartsite_ai.tracking.iou_tracker as iou_tracker
 from smartsite_ai.inference.models import DetectionBatch, NormalizedBoundingBox, NormalizedDetection
 from smartsite_ai.inference.ppe_profiles import (
     GLOVES_BOOTS_FOUR_CLASS_MAP,
@@ -22,7 +23,6 @@ from smartsite_ai.inference.ppe_profiles import (
 from smartsite_ai.inference.protocol import DetectorProtocol, preliminary_inference
 from smartsite_ai.inference.small_ppe import deduplicate_small_ppe, same_small_object
 from smartsite_ai.ingestion.envelope import FrameEnvelope
-from smartsite_ai.tracking.iou_tracker import bounding_box_iou
 
 
 class PersonAnchoredPpeDetector:
@@ -468,7 +468,7 @@ class PresentOnlyObjectSupplementDetector:
             matches = [
                 i
                 for i, belt in enumerate(anchors)
-                if side_hint is not None and bounding_box_iou(side_hint, belt) >= 0.5
+                if side_hint is not None and iou_tracker.bounding_box_iou(side_hint, belt) >= 0.5
             ]
             slot = matches[0] if len(matches) == 1 else len(anchors)
         elif step != 10:
@@ -593,7 +593,8 @@ class PresentOnlyObjectSupplementDetector:
             check = seam_hooks(await inspect_tile(x, y, tw, th))
             if (
                 len(check) != 1
-                or bounding_box_iou(primary[0].bounding_box, check[0].bounding_box) < 0.75
+                or iou_tracker.bounding_box_iou(primary[0].bounding_box, check[0].bounding_box)
+                < 0.75
             ):
                 return []
             if sweep.sequence == frame.sequence_number:
@@ -638,7 +639,7 @@ class PresentOnlyObjectSupplementDetector:
                             confirmed_hook.y2 - confirmed_hook.y1,
                         )
                         > 0.12
-                        or bounding_box_iou(target, confirmed_hook) < 0.75
+                        or iou_tracker.bounding_box_iou(target, confirmed_hook) < 0.75
                     ):
                         return []
                     # The normal side pass below independently requires a
@@ -787,7 +788,7 @@ class PresentOnlyObjectSupplementDetector:
                     box = project(b)
                     if any(_overlapping_detail(box, existing) for existing in seen):
                         continue
-                    if sum(bounding_box_iou(box, f) >= 0.5 for f in fragments) != 1:
+                    if sum(iou_tracker.bounding_box_iou(box, f) >= 0.5 for f in fragments) != 1:
                         continue
                     supporting = [
                         belt for belt in belts if _within_harness_reach(b, belt.bounding_box)
@@ -803,7 +804,10 @@ class PresentOnlyObjectSupplementDetector:
                         nearby = [a for a in anchors if _within_harness_reach(box, a)]
                         if (
                             len(nearby) != 1
-                            or bounding_box_iou(nearby[0], project(support.bounding_box)) < 0.5
+                            or iou_tracker.bounding_box_iou(
+                                nearby[0], project(support.bounding_box)
+                            )
+                            < 0.5
                         ):
                             continue
                     verified_hooks.append(d.model_copy(update={"bounding_box": box}))
@@ -837,7 +841,7 @@ class PresentOnlyObjectSupplementDetector:
                         complete = min(b.x1 * tw, b.y1 * th, (1 - b.x2) * tw, (1 - b.y2) * th) > 1
                         confirmed = project(b)
                         clipped = clipped_x or clipped_y
-                        if complete and bounding_box_iou(target, confirmed) >= (
+                        if complete and iou_tracker.bounding_box_iou(target, confirmed) >= (
                             0.85 if clipped else 0.75
                         ):
                             paired_belts.append(
@@ -1129,7 +1133,11 @@ def _refine_hands(rows: list[NormalizedDetection], hints: tuple[NormalizedDetect
     """Use same-frame Nov26 geometry only. The primary model owns presence and score."""
     hands = [(i, d) for i, d in enumerate(rows) if d.class_id in (5, 6)]
     for i, hand in hands:
-        matches = [h for h in hints if bounding_box_iou(hand.bounding_box, h.bounding_box) >= 0.55]
+        matches = [
+            h
+            for h in hints
+            if iou_tracker.bounding_box_iou(hand.bounding_box, h.bounding_box) >= 0.55
+        ]
         if len(matches) != 1:
             continue
         hint = matches[0]
@@ -1138,7 +1146,7 @@ def _refine_hands(rows: list[NormalizedDetection], hints: tuple[NormalizedDetect
         if any(
             j != i
             and (
-                bounding_box_iou(other.bounding_box, hint.bounding_box) >= 0.55
+                iou_tracker.bounding_box_iou(other.bounding_box, hint.bounding_box) >= 0.55
                 or same_small_object(other.bounding_box, hand.bounding_box)
             )
             for j, other in hands

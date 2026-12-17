@@ -1633,3 +1633,26 @@ smaller one and has at least twice its area. This may hide overlapping hooks.
 A visible hook gives no evidence that it is attached. No missing classes,
 permissions or violation decisions are added. Qualify latency and false
 positives before connecting this option to a shared camera runtime.
+
+## MF05 / MF06 · M3 person proposals before tracking
+
+The two-artifact person-anchored detector records `personPostprocess=edge-and-detail-v1`
+in its composition digest. Restart with a fresh stream session when changing builds.
+The person checkpoint, tracker association rules, PPE classes and event schemas stay unchanged.
+
+* A lower-confidence alternative sharing the same clipped side, top and width
+  with a stronger box can be discarded before ambiguous associations retire both tracks.
+  This cannot disambiguate all occlusions. Validate people standing close together at
+  both frame edges before promotion.
+* At most one weak, small, near-square interior proposal gets a second pass
+  using a fourfold context window from the same BGR frame. Only a matching local
+  person supports the original box. Unexamined candidates remain, and crop detections
+  never enter the output directly. Smaller than 24 pixels on either side bypasses
+  this check to protect distant subjects. This costs up to one extra detector call.
+* The check is independent of camera coordinates and identity. It does not grant
+  access, classify a worker or replace tracker continuity tests. Review recall on
+  crouched and partially visible people and benchmark latency before deployment.
+
+Run `uv run --frozen pytest tests/test_person_anchored_detector.py` for deterministic
+edge, bystander, crop and track-continuity cases. Reverting the change and starting a
+new session restores the prior composition.

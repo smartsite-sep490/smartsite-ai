@@ -16,6 +16,7 @@ from smartsite_ai.domain.policy_configuration_bundle import CameraPolicyConfigur
 from smartsite_ai.domain.regions import CameraRegionConfiguration
 from smartsite_ai.domain.tracked_observations import TrackedScopeTransitionRequired
 from smartsite_ai.inference.models import DetectionBatch
+from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.pipelines._geometry import (
     FaceEyeMouthLandmarks,
     OwnerBoxKey,
@@ -24,6 +25,7 @@ from smartsite_ai.pipelines._geometry import (
 from smartsite_ai.pipelines.observation_frame import ObservationFrame
 from smartsite_ai.pipelines.ppe import PpePipeline
 from smartsite_ai.pipelines.zones import RestrictedZonePipeline, ZoneTemporalState
+from smartsite_ai.tracking.iou_tracker import IoUPersonTracker
 from smartsite_ai.tracking.protocol import TrackerProtocol
 
 
@@ -129,6 +131,7 @@ class Mf05Mf06Pipeline:
         *,
         region_configuration: CameraRegionConfiguration | CameraBundle,
         event_id: str,
+        source_frame: FrameEnvelope | None = None,
         face_landmarks_by_owner: Mapping[OwnerBoxKey, FaceEyeMouthLandmarks] | None = None,
     ) -> ObservationFrame | None:
         """Observe the whole frame before transport capacity or delivery filtering."""
@@ -137,6 +140,7 @@ class Mf05Mf06Pipeline:
             batch,
             region_configuration=region_configuration,
             event_id=event_id,
+            source_frame=source_frame,
             face_landmarks_by_owner=face_landmarks_by_owner,
         )
         return frame if frame.observations else None
@@ -147,6 +151,7 @@ class Mf05Mf06Pipeline:
         *,
         region_configuration: CameraRegionConfiguration | CameraBundle,
         event_id: str,
+        source_frame: FrameEnvelope | None = None,
         face_landmarks_by_owner: Mapping[OwnerBoxKey, FaceEyeMouthLandmarks] | None = None,
     ) -> ObservationFrame:
         """Keep captured-frame lifecycle internally, including no-person observations.
@@ -214,10 +219,13 @@ class Mf05Mf06Pipeline:
                     "Tracked source requires a trusted scope transition"
                 )
             self._tracked_scope = scope
-        tracked_frame = self._tracker.update(
-            batch,
-            view_revision=(region_configuration.view_revision if is_bundle else None),
-        )
+        revision = region_configuration.view_revision if is_bundle else None
+        if source_frame is not None and isinstance(self._tracker, IoUPersonTracker):
+            tracked_frame = self._tracker.update(
+                batch, view_revision=revision, source_frame=source_frame
+            )
+        else:
+            tracked_frame = self._tracker.update(batch, view_revision=revision)
         person_observations = tuple(
             PersonObservation.model_validate(
                 {

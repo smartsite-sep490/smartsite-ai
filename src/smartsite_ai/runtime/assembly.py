@@ -465,6 +465,7 @@ def assemble_sessions(
         person_tracking = camera.entry.person_tracking
         pipeline = Mf05Mf06Pipeline(
             tracker=IoUPersonTracker(
+                require_motion_after_dropout=True,
                 continuity_policy=continuity_policy,
                 new_track_confidence=(
                     person_tracking.new_track_confidence if person_tracking is not None else None

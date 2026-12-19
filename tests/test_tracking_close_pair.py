@@ -1,0 +1,1411 @@
+"""Same-frame evidence for resolving overlapping person pairs."""
+
+from datetime import timedelta
+
+from test_tracking import batch, detection
+
+from smartsite_ai.ingestion.envelope import FrameEnvelope
+from smartsite_ai.tracking import IoUPersonTracker
+from smartsite_ai.tracking.continuity import FrameContinuityPolicy
+
+A = (0.30, 0.30, 0.50, 0.80)
+B = (0.36, 0.19, 0.56, 0.69)
+RED = b"\x15\x15\xdc"
+BLUE = b"\xdd\x22\x22"
+
+
+def observe(
+    tracker,
+    k,
+    people,
+    *,
+    revision=1,
+    period=100,
+    confidence=0.95,
+    stripe=None,
+    sides=None,
+    flank=None,
+    stripe_rows=None,
+    inner_rows=None,
+    shoulder_rows=None,
+    covered_tint=None,
+    lower_center=None,
+    right_patch=None,
+    visible_bodies=None,
+    narrow_band=None,
+):
+    b = batch(
+        k,
+        *(
+            detection("person", box, confidence if j == 0 else 0.94)
+            for j, (box, _) in enumerate(people)
+        ),
+    )
+    b = b.model_copy(
+        update={"captured_at": batch(0).captured_at + timedelta(milliseconds=period * k)}
+    )
+    pixels = bytearray(640 * 480 * 3)
+    for (x, y, r, z), color in people if visible_bodies is None else visible_bodies:
+        center = round(320 * (x + r))
+        for row in range(round(y * 480), round(z * 480)):
+            start = (row * 640 + center - 17) * 3
+            pixels[start : start + 105] = color * 35
+    if stripe is not None:
+        center, tint = stripe
+        for row in range(194, 280):
+            start = (row * 640 + center - 17) * 3
+            pixels[start : start + 105] = tint * 35
+    if lower_center:
+        for y in range(207, 245):
+            start = (y * 640 + 270) * 3
+            pixels[start : start + 63] = lower_center * 21
+    if covered_tint:
+        for y in range(231, 310):
+            start = (y * 640 + 254) * 3
+            pixels[start : start + 63] = covered_tint * 21
+    if right_patch:
+        for y in range(194, 280):
+            start = (y * 640 + 263) * 3
+            pixels[start : start + 60] = right_patch * 20
+    if sides:
+        for x, shade in zip((235, 277), sides, strict=True):
+            for y in range(195, 284):
+                start = (y * 640 + x - 14) * 3
+                pixels[start : start + 87] = shade * 29
+    if flank:
+        for x, shade in zip((293, 305), flank, strict=True):
+            for y in range(228, 305):
+                start = (y * 640 + x - 4) * 3
+                pixels[start : start + 27] = shade * 9
+    if narrow_band:
+        for y, shade in ((167, BLUE), (194, BLUE), (241, narrow_band), (268, narrow_band)):
+            for row in range(y - 3, y + 4):
+                start = (row * 640 + 296) * 3
+                pixels[start : start + 21] = shade * 7
+    if shoulder_rows:
+        for y, color in zip((167, 194, 220), shoulder_rows, strict=True):
+            for row in range(y - 4, y + 5):
+                start = (row * 640 + 301) * 3
+                pixels[start : start + 27] = color * 9
+    for x, rows in ((305, stripe_rows), (293, inner_rows)):
+        if rows is None:
+            continue
+        for y, color in zip((241, 268, 294), rows, strict=True):
+            for row in range(y - 4, y + 5):
+                start = (row * 640 + x - 4) * 3
+                pixels[start : start + 27] = color * 9
+    frame = FrameEnvelope(
+        stream_id=b.stream_id,
+        session_id=b.session_id,
+        camera_external_id=b.camera_external_id,
+        captured_at=b.captured_at,
+        width=640,
+        height=480,
+        sequence_number=k,
+        payload=bytes(pixels),
+    )
+    return {
+        p.track_id: p.bounding_box.x1
+        for p in tracker.update(b, source_frame=frame, view_revision=revision).persons
+    }
+
+
+def test_close_pair_matches_by_position_and_color_despite_reversed_order():
+    t = IoUPersonTracker()
+    observe(t, 0, [(A, RED), (B, BLUE)])
+    assert observe(t, 1, [(B, BLUE), (A, RED)]) == {1: 0.30, 2: 0.36}
+
+
+def test_color_contradiction_or_merge_cannot_inherit_either_id():
+    for case in [[(A, BLUE), (B, RED)], [(A, RED)], [(A, RED), (B, BLUE), (B, BLUE)]]:
+        t = IoUPersonTracker()
+        observe(t, 0, [(A, RED), (B, BLUE)])
+        assert not {1, 2}.intersection(observe(t, 1, case))
+
+
+def test_close_pair_cannot_cross_view_revision():
+    t = IoUPersonTracker()
+    observe(t, 0, [(A, RED), (B, BLUE)])
+    assert not {1, 2}.intersection(observe(t, 1, [(B, BLUE), (A, RED)], revision=2))
+
+
+def test_indistinguishable_overlaps_do_not_resolve_by_order():
+    t = IoUPersonTracker()
+    observe(t, 0, [(A, RED), (A, RED)])
+    assert set(observe(t, 1, [(A, RED), (A, RED)])) == {3, 4}
+
+
+def test_partial_return_behind_foreground_needs_motion_and_color():
+    for color in (RED, BLUE):
+        t = IoUPersonTracker()
+        for k, center in enumerate((0.75, 0.72, 0.70)):
+            observe(
+                t,
+                k,
+                [
+                    ((center - 0.04, 0.25, center + 0.04, 0.55), RED),
+                    ((0.55, 0.36, 0.64, 0.71), BLUE),
+                ],
+            )
+        observe(t, 3, [((0.56, 0.36, 0.65, 0.71), BLUE)])
+        # A cropped detection reappears near the head of the other person.
+        partial = (0.62, 0.25, 0.67, 0.41)
+        result = observe(t, 4, [((0.56, 0.36, 0.65, 0.71), BLUE), (partial, color)])
+        assert (1 in result) == (color == RED)
+        assert result[2] == 0.56
+
+
+def test_five_hz_crossings_use_both_trajectories_without_swapping_clipped_boxes():
+    t = IoUPersonTracker()
+    for k, (left, right) in enumerate(((0.31, 0.67), (0.36, 0.62), (0.41, 0.57), (0.46, 0.52))):
+        red = (left - 0.09, 0.24, left + 0.09, 0.53 if k == 3 else 0.69)
+        blue = (right - 0.09, 0.38, right + 0.09, 0.83)
+        assert observe(t, k, [(red, RED), (blue, BLUE)], period=200) == {1: red[0], 2: blue[0]}
+    result = observe(
+        t, 4, [((0.34, 0.37, 0.52, 0.82), BLUE), ((0.42, 0.27, 0.60, 0.72), RED)], period=200
+    )
+    assert result == {1: 0.42, 2: 0.34}
+
+
+def test_partly_hidden_pair_requires_strong_spatial_and_color_agreement():
+    clipped = (0.36, 0.19, 0.56, 0.49)
+    for color in [BLUE, RED]:
+        t = IoUPersonTracker()
+        observe(t, 0, [(A, RED), (B, BLUE)])
+        ids = observe(t, 1, [(clipped, color), (A, RED)], confidence=0.29)
+        if color == BLUE:
+            assert ids == {1: 0.30, 2: 0.36}
+        else:
+            assert not {1, 2}.intersection(ids)
+
+
+def test_lateral_occlusion_samples_only_the_remaining_side():
+    original = (0.30, 0.30, 0.54, 0.80)
+    cropped = (0.30, 0.30, 0.46, 0.80)
+    other = (0.37, 0.19, 0.57, 0.69)
+    for side in (0.38, 0.46):
+        t = IoUPersonTracker()
+        observe(t, 0, [(original, BLUE), (other, BLUE)], stripe=(round(side * 640), RED))
+        ids = observe(t, 1, [(cropped, RED), (other, BLUE)])
+        if side == 0.38:
+            assert ids == {1: 0.30, 2: 0.37}
+        else:
+            assert not {1, 2}.intersection(ids)
+
+
+def test_lower_band_when_feet_reappear_requires_same_top_and_torso():
+    short = (0.36, 0.19, 0.56, 0.59)
+    for tint in (RED, BLUE):
+        t = IoUPersonTracker()
+        observe(t, 0, [(A, RED), (short, BLUE)])
+        ids = observe(t, 1, [(A, RED), (B, RED)], stripe=(round(0.46 * 640), tint))
+        if tint == BLUE:
+            assert ids == {1: 0.30, 2: 0.36}
+        else:
+            assert not {1, 2}.intersection(ids)
+
+
+def _approach(t, color=BLUE):
+    for k in range(3):
+        front = (0.26 + 0.01 * k, 0.31, 0.40 + 0.01 * k, 0.61)
+        back = (0.38 - 0.02 * k, 0.28, 0.48 - 0.02 * k, 0.47)
+        observe(t, k, [(front, RED), (back, color), ((0.68, 0.43, 0.80, 0.73), RED)])
+
+
+def test_one_sample_clipped_crossing_only_displays_visible_people():
+    t = IoUPersonTracker()
+    _approach(t)
+    foreground = (0.298, 0.29, 0.438, 0.61)
+    third = (0.68, 0.43, 0.80, 0.73)
+    assert observe(t, 3, [(foreground, RED), (third, RED)]) == {1: 0.298, 3: 0.68}
+    after = (0.32, 0.30, 0.46, 0.61)
+    rear = (0.30, 0.28, 0.40, 0.58)
+    assert observe(t, 4, [(rear, BLUE), (third, RED), (after, RED)]) == {1: 0.32, 2: 0.30, 3: 0.68}
+
+
+def test_missing_companion_cannot_be_reused_for_an_unrelated_person():
+    t = IoUPersonTracker()
+    _approach(t)
+    observe(t, 3, [((0.298, 0.29, 0.438, 0.61), RED)])
+    assert 2 not in observe(t, 4, [((0.34, 0.28, 0.44, 0.47), RED)])
+
+
+def test_hidden_track_expires_on_ambiguous_split_or_discontinuity():
+    front = ((0.32, 0.30, 0.46, 0.61), RED)
+    back = ((0.30, 0.28, 0.40, 0.58), BLUE)
+    for scene, revision, step in [
+        ([front, back, back], 1, 4),
+        ([front, (back[0], RED)], 1, 4),
+        ([front, back], 2, 4),
+        ([front, back], 1, 9),
+        ([], 1, 4),
+    ]:
+        t = IoUPersonTracker()
+        _approach(t)
+        assert observe(t, 3, [((0.298, 0.29, 0.438, 0.61), RED)]) == {1: 0.298}
+        assert 2 not in observe(t, step, scene, revision=revision)
+        assert 2 not in observe(t, step + 1, [front, back], revision=revision)
+
+
+def test_identical_torsos_do_not_resolve_merge_by_motion_alone():
+    t = IoUPersonTracker()
+    _approach(t, color=RED)
+    assert not {1, 2}.intersection(observe(t, 3, [((0.298, 0.29, 0.438, 0.61), RED)]))
+
+
+def test_three_neighbours_require_reciprocal_visual_matches_even_when_input_order_changes():
+    left = ((0.1, 0.3, 0.32, 0.72), RED)
+    mid = ((0.2, 0.3, 0.42, 0.72), BLUE)
+    right = ((0.3, 0.3, 0.52, 0.72), b"\x11\xdd\x11")
+    for scene, accepted in [
+        ([right, mid, left], True),
+        ([right, left], False),
+        ([right, mid, mid, left], False),
+        ([right, (mid[0], RED), left], False),
+    ]:
+        t = IoUPersonTracker()
+        observe(t, 0, [left, mid, right])
+        ids = observe(t, 1, scene)
+        if accepted:
+            assert ids == {1: 0.1, 2: 0.2, 3: 0.3}
+        else:
+            assert not set(ids).intersection({1, 2, 3})
+
+
+def test_stable_foreground_keeps_its_number_when_background_splits():
+    front = ((0.20, 0.32, 0.40, 0.74), RED)
+    back = ((0.30, 0.32, 0.50, 0.74), BLUE)
+    fragment = ((0.32, 0.33, 0.49, 0.68), BLUE)
+    for color, keep in [(RED, True), (BLUE, False)]:
+        t = IoUPersonTracker()
+        for i in range(4):
+            observe(t, i, [front, back])
+        ids = observe(t, 4, [fragment, back, (front[0], color)])
+        assert (ids.get(1) == 0.2) == keep
+        assert 2 not in ids
+
+
+def test_fast_frames_can_hold_a_distinct_new_foreground_without_claiming_a_split():
+    front = ((0.20, 0.32, 0.40, 0.74), RED)
+    back = ((0.30, 0.32, 0.50, 0.74), BLUE)
+    fragment = ((0.32, 0.33, 0.49, 0.68), BLUE)
+    for period, expected in [(33, True), (200, False)]:
+        t = IoUPersonTracker()
+        observe(t, 0, [front, back], period=period)
+        ids = observe(t, 1, [fragment, back, front], period=period)
+        assert (ids.get(1) == 0.2) == expected
+        assert 2 not in ids
+
+
+def test_weak_sliver_does_not_interrupt_a_clean_high_rate_match():
+    front = ((0.2, 0.3, 0.4, 0.7), RED)
+    fragment = ((0.25, 0.3, 0.4, 0.7), RED)
+    for confidence, keep in [(0.27, True), (0.70, False)]:
+        t = IoUPersonTracker()
+        observe(t, 0, [front], period=33)
+        ids = observe(t, 1, [fragment, front], period=33, confidence=confidence)
+        assert (ids.get(1) == 0.2) == keep
+
+
+def test_repeated_alternate_crop_cannot_steal_the_stable_torso():
+    front = ((0.2, 0.3, 0.4, 0.7), RED)
+    narrow = ((0.268, 0.3, 0.4, 0.7), RED)
+    for period, color, keep in [(33, RED, True), (33, BLUE, False), (200, RED, False)]:
+        t = IoUPersonTracker()
+        observe(t, 0, [narrow, front], period=period, confidence=0.27)
+        ids = observe(t, 1, [narrow, (front[0], color)], period=period, confidence=0.27)
+        assert (ids.get(1) == 0.2) == keep
+
+
+def test_repeated_equal_crops_do_not_resolve_by_order():
+    t = IoUPersonTracker()
+    same = ((0.2, 0.3, 0.4, 0.7), RED)
+    observe(t, 0, [same, same], period=33, confidence=0.3)
+    assert not {1, 2}.intersection(observe(t, 1, [same, same], period=33, confidence=0.3))
+
+
+def test_shifted_torso_beside_a_split_keeps_only_the_display_number():
+    before = ((0.20, 0.30, 0.40, 0.70), RED)
+    moved = ((0.234, 0.30, 0.434, 0.70), RED)
+    other = ((0.30, 0.30, 0.50, 0.70), BLUE)
+    for group in ([moved, other], [other, moved]):
+        tracker = IoUPersonTracker(require_motion_after_dropout=True)
+        observe(tracker, 0, [before], period=33)
+        previous = tracker.checkpoint_state().segments.previous
+        prior = {item.segment_id for item in previous.subject_segments}
+        assert prior
+        assert observe(tracker, 1, group, period=33).get(1) == moved[0][0]
+        current = tracker.checkpoint_state().segments.previous
+        assert prior.isdisjoint(item.segment_id for item in current.subject_segments)
+
+
+def test_shifted_torso_rejects_rivals_changed_colours_and_slow_samples():
+    for left, colour, period in [(0.26, RED, 33), (0.30, BLUE, 33), (0.30, RED, 100)]:
+        tracker = IoUPersonTracker(require_motion_after_dropout=True)
+        observe(tracker, 0, [((0.20, 0.30, 0.40, 0.70), RED)], period=period)
+        group = [((0.234, 0.30, 0.434, 0.70), colour), ((left, 0.30, left + 0.20, 0.70), BLUE)]
+        assert 1 not in observe(tracker, 1, group, period=period)
+
+
+def test_consistent_crops_survive_an_unrelated_split_at_video_rate():
+    a = ((0.2, 0.3, 0.4, 0.7), RED)
+    b = ((0.24, 0.3, 0.44, 0.7), BLUE)
+    c = ((0.33, 0.3, 0.53, 0.7), RED)
+    t = IoUPersonTracker()
+    observe(t, 0, [a, b, c], period=33)
+    now = observe(t, 1, [b, c, a, c], period=33)
+    assert now.get(1) == 0.2 and now.get(2) == 0.24
+    assert 3 not in now
+
+
+def test_fast_high_overlap_uses_distinct_torso_bands_only():
+    a = ((0.2, 0.3, 0.44, 0.7), RED)
+    b = ((0.24, 0.3, 0.48, 0.7), BLUE)
+    c = ((0.34, 0.3, 0.58, 0.7), RED)
+    for colour, keep in [(BLUE, True), (RED, False)]:
+        t = IoUPersonTracker()
+        b = (b[0], colour)
+        observe(t, 0, [a, b, c], period=33)
+        now = observe(t, 1, [b, c, a, c], period=33)
+        assert (now.get(1) == 0.2) == keep
+        assert 3 not in now
+
+
+def test_one_weak_crop_needs_strong_recent_owner_and_exclusive_visual_match():
+    a = ((0.2, 0.3, 0.4, 0.7), RED)
+    b = ((0.28, 0.3, 0.48, 0.7), BLUE)
+    for previous, current, shade, period, keep in [
+        (0.9, 0.30, RED, 33, True),
+        (0.3, 0.30, RED, 33, False),
+        (0.9, 0.30, BLUE, 33, False),
+        (0.9, 0.30, RED, 100, False),
+        (0.9, 0.25, RED, 33, False),
+    ]:
+        t = IoUPersonTracker()
+        initial = observe(t, 0, [a, b], period=period, confidence=previous)
+        owner = next(k for k, x in initial.items() if x == 0.2)
+        ids = observe(t, 1, [(a[0], shade), b, b], period=period, confidence=current)
+        assert (ids.get(owner) == 0.2) == keep
+        assert not (initial.keys() - {owner}) & ids.keys()
+
+
+def test_rejected_return_cannot_retire_its_replacement_on_the_next_frame():
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    scene = [(A, RED), ((0.75, 0.19, 0.9, 0.69), BLUE)]
+    initial = observe(tracker, 0, scene, period=33)
+    observe(tracker, 1, scene[1:], period=33)
+    replacement = [(A, BLUE), scene[1]]
+    returned = observe(tracker, 2, replacement, period=33)
+    assert 1 in initial and 1 not in returned
+    assert observe(tracker, 3, replacement, period=33) == returned
+
+
+def test_two_stable_bands_distinguish_moderate_contrast_neighbours():
+    a = ((0.2, 0.3, 0.44, 0.7), RED)
+    c = ((0.34, 0.3, 0.58, 0.7), RED)
+    for shade, keep in [(bytes([65, 65, 176]), True), (bytes([26, 26, 215]), False)]:
+        b = ((0.24, 0.3, 0.48, 0.7), shade)
+        t = IoUPersonTracker(require_motion_after_dropout=True)
+        observe(t, 0, [a, b, c], period=33)
+        now = observe(t, 1, [b, c, a, c], period=33)
+        assert (now.get(1) == 0.2) == keep
+        assert 3 not in now
+
+
+def test_weak_shorter_duplicate_requires_a_single_stable_owner():
+    full = ((0.41, 0.3, 0.45, 0.5), RED)
+    crop = ((0.408, 0.3, 0.45, 0.445), RED)
+    for confidence, count in [(0.26, 1), (0.65, 2)]:
+        tracker = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(3):
+            observe(tracker, k, [full])
+        result = observe(tracker, 3, [crop, full], confidence=confidence)
+        assert len(result) == count
+        if count == 1:
+            assert result == {1: 0.41}
+    fresh = IoUPersonTracker(require_motion_after_dropout=True)
+    assert len(observe(fresh, 0, [crop, full], confidence=0.26)) == 2
+
+
+def test_wide_composite_requires_two_stable_people_and_no_third_owner():
+    front = ((0.30, 0.30, 0.40, 0.80), RED)
+    back = ((0.35, 0.18, 0.46, 0.75), BLUE)
+    wide = ((0.30, 0.30, 0.46, 0.80), RED)
+    for reverse in (True, False):
+        tracker = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(4):
+            before = observe(tracker, k, [front, back], period=33)
+        assert len(before) == 2
+        for k in range(4, 7):
+            people = [wide, front, back] if reverse else [wide, back, front]
+            assert observe(tracker, k, people, period=33, confidence=0.55) == before
+
+    for scene in ([wide, front, back], [front], [back], []):
+        tracker = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(3):
+            observe(tracker, k, scene, period=33)
+        assert len(observe(tracker, 3, [wide, front, back], period=33, confidence=0.55)) == 3
+
+
+def test_weak_torso_beside_stable_neighbour_does_not_reset_owner():
+    front = ((0.30, 0.30, 0.40, 0.80), RED)
+    back = ((0.35, 0.18, 0.46, 0.75), BLUE)
+    short = ((0.35, 0.18, 0.46, 0.59), BLUE)
+    t = IoUPersonTracker(require_motion_after_dropout=True)
+    for k in range(3):
+        before = observe(t, k, [front, back], period=33)
+    assert observe(t, 3, [short, front, back], period=33, confidence=0.26) == before
+
+
+def test_brief_central_occlusion_requires_both_distinct_sides():
+    person = ((0.30, 0.30, 0.50, 0.70), RED)
+    neighbour = ((0.39, 0.30, 0.59, 0.70), BLUE)
+    for sides, keep in [((RED, BLUE), True), ((RED, RED), False), ((BLUE, RED), False)]:
+        t = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(3):
+            observe(t, k, [person, neighbour], period=33, sides=(RED, BLUE))
+        ids = observe(
+            t,
+            3,
+            [(person[0], bytes([60, 65, 180])), neighbour],
+            period=33,
+            confidence=0.27,
+            sides=sides,
+        )
+        assert (ids.get(1) == 0.30) == keep
+
+
+def test_stable_sides_keep_foreground_only_when_alternate_crop_is_distinct():
+    person = ((0.3, 0.3, 0.5, 0.7), RED)
+    for width, keep in [(0.32, True), (0.205, False)]:
+        t = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(3):
+            observe(t, k, [person], period=33, sides=(RED, BLUE))
+        rival = ((0.30, 0.30, 0.30 + width, 0.7), BLUE)
+        ids = observe(t, 3, [person, rival], period=33, confidence=0.33, sides=(RED, BLUE))
+        assert (1 in ids) == keep
+
+
+def test_hidden_neighbour_returns_only_with_independent_support():
+    front = ((0.30, 0.30, 0.40, 0.80), RED)
+    back = ((0.34, 0.18, 0.46, 0.75), BLUE)
+    for misses, returned, keep in [
+        (1, [back], True),
+        (2, [back], True),
+        (3, [back], True),
+        (4, [back], False),
+        (1, [(back[0], RED)], False),
+        (1, [back, back], False),
+    ]:
+        t = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(3):
+            assert observe(t, k, [front, back], period=33) == {1: 0.30, 2: 0.34}
+        previous = t.checkpoint_state().segments.previous
+        segment = next(s.segment_id for s in previous.subject_segments if s.track_id == 2)
+        for k in range(3, 3 + misses):
+            assert observe(t, k, [front], period=33) == {1: 0.30}
+        state = t.checkpoint_state()
+        scene = [*returned, front]
+        result = observe(t, 3 + misses, scene, period=33)
+        assert (result.get(2) == 0.34) == keep
+        current = t.checkpoint_state().segments.previous
+        assert all(s.segment_id != segment for s in current.subject_segments)
+        if keep:
+            assert (
+                next(
+                    s for s in current.subject_segments if s.track_id == 2
+                ).previous_sequence_number
+                is None
+            )
+        t.restore_state(state)
+        assert observe(t, 3 + misses, scene, period=33) == result
+        t.restore_state(state)
+        assert 2 not in observe(t, 3 + misses, scene, revision=2, period=33)
+
+
+def test_confirmed_return_keeps_composite_filter_until_fresh_history_is_ready():
+    front = ((0.30, 0.30, 0.40, 0.80), RED)
+    back = ((0.34, 0.18, 0.46, 0.75), BLUE)
+    combined = ((0.30, 0.30, 0.46, 0.80), RED)
+    t = IoUPersonTracker(require_motion_after_dropout=True)
+    for k in range(3):
+        observe(t, k, [front, back], period=33)
+    assert observe(t, 3, [front], period=33) == {1: 0.30}
+    for k in range(4, 8):
+        assert observe(t, k, [combined, front, back], period=33, confidence=0.55) == {
+            1: 0.30,
+            2: 0.34,
+        }
+
+
+def test_near_stationary_occlusion_needs_stable_exposed_flank_and_front():
+    front = ((0.34, 0.30, 0.44, 0.80), RED)
+    rear = (0.38, 0.20, 0.50, 0.75)
+    for flank, other, keep in [
+        ((BLUE, RED), RED, True),
+        ((RED, BLUE), RED, False),
+        ((BLUE, RED), BLUE, False),
+    ]:
+        t = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(4):
+            initial = observe(t, k, [front, (rear, BLUE)], period=33, flank=(BLUE, RED))
+        result = observe(t, 4, [(front[0], other), (rear, RED)], period=33, flank=flank)
+        assert (result == initial) == keep
+
+
+def test_weakly_overlapping_third_person_can_still_cover_the_exposed_flank():
+    front = ((0.34, 0.30, 0.44, 0.80), RED)
+    rear = (0.38, 0.20, 0.50, 0.75)
+    third = ((0.47, 0.44, 0.59, 0.91), BLUE)
+    for enters in (True, False):
+        t = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(4):
+            people = [front, (rear, BLUE)]
+            if not enters:
+                people.append(third)
+            initial = observe(t, k, people, period=33, flank=(BLUE, RED))
+        rear_id = next(i for i, x in initial.items() if x == rear[0])
+        people = [front, (rear, RED)]
+        if enters:
+            people.append(third)
+        result = observe(t, 4, people, period=33, flank=(BLUE, RED))
+        assert rear_id not in result
+        assert rear[0] in result.values()
+
+
+def test_hidden_return_matching_only_upper_band_cannot_inherit_rear_id():
+    front = ((0.30, 0.30, 0.40, 0.80), RED)
+    back = ((0.34, 0.18, 0.46, 0.75), BLUE)
+    for misses in (1, 2):
+        tracker = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(3):
+            assert observe(tracker, k, [front, back], period=33) == {1: 0.30, 2: 0.34}
+        for k in range(3, 3 + misses):
+            assert observe(tracker, k, [front], period=33) == {1: 0.30}
+        # Same upper shirt, but a different colour across every lower band.
+        result = observe(tracker, 3 + misses, [back, front], period=33, stripe=(256, RED))
+        assert result == {1: 0.30, 3: 0.34}
+
+
+def test_hidden_return_rejects_mixed_moderate_and_strong_lower_disagreement():
+    front = ((0.30, 0.30, 0.40, 0.80), RED)
+    back = ((0.34, 0.18, 0.46, 0.75), BLUE)
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    for k in range(3):
+        assert observe(tracker, k, [front, back], period=33) == {1: 0.30, 2: 0.34}
+    for k in (3, 4):
+        assert observe(tracker, k, [front], period=33) == {1: 0.30}
+    changed = bytes((185, 34, 34))
+    result = observe(tracker, 5, [back, front], period=33, stripe=(256, changed), right_patch=RED)
+    assert result == {1: 0.30, 3: 0.34}
+
+
+def test_hidden_return_must_have_one_neighbour_in_current_geometry_too():
+    front = ((0.30, 0.30, 0.40, 0.80), RED)
+    back = ((0.34, 0.18, 0.46, 0.75), BLUE)
+    shifted = ((0.347, 0.18, 0.467, 0.75), BLUE)
+    third = ((0.422, 0.18, 0.542, 0.75), BLUE)
+    for scene in ([front, shifted, third], [third, shifted, front]):
+        tracker = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(3):
+            assert observe(tracker, k, [front, back], period=33) == {1: 0.30, 2: 0.34}
+        assert observe(tracker, 3, [front], period=33) == {1: 0.30}
+        # Third proposal overlaps the old crop by 19%, the new crop by 23%.
+        result = observe(tracker, 4, scene, period=33)
+        assert 2 not in result
+        assert result[1] == 0.30
+        assert sorted(result.values()) == [0.30, 0.347, 0.422]
+
+
+def test_independently_tracked_passer_above_exposed_side_does_not_break_continuity():
+    front = ((0.34, 0.30, 0.44, 0.80), RED)
+    rear = (0.38, 0.20, 0.50, 0.75)
+    passer = ((0.386, 0.16, 0.495, 0.335), b"\x11\xdd\x11")
+    for established in (True, False):
+        t = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(4):
+            scene = [front, (rear, BLUE)]
+            if established:
+                scene.append(passer)
+            initial = observe(t, k, scene, period=33, flank=(BLUE, RED))
+        result = observe(t, 4, [passer, front, (rear, RED)], period=33, flank=(BLUE, RED))
+        assert (result.get(2) == rear[0]) == established
+        if established:
+            assert result == initial
+
+
+def test_distant_lower_person_keeps_number_beside_a_taller_merged_proposal():
+    rear = ((0.39, 0.32, 0.42, 0.48), BLUE)
+    front = ((0.37, 0.40, 0.414, 0.56), RED)
+    merged = ((0.381, 0.32, 0.438, 0.56), BLUE)
+    visible = ((0.38, 0.40, 0.437, 0.56), RED)
+    for reverse in (True, False):
+        for colour, rival in ((RED, BLUE), (BLUE, BLUE), (RED, RED)):
+            t = IoUPersonTracker(require_motion_after_dropout=True)
+            for k in range(3):
+                assert observe(t, k, [front, rear], stripe=(251, RED)) == {1: 0.37, 2: 0.39}
+            scene = [(merged[0], rival), (visible[0], colour)]
+            if reverse:
+                scene.reverse()
+            before = t.checkpoint_state().segments.previous
+            result = observe(t, 3, scene, stripe=(261, colour))
+            keep = colour == RED and rival == BLUE
+            assert (result.get(1) == 0.38) == keep
+            assert 2 not in result
+            if keep:
+                after = t.checkpoint_state().segments.previous
+                assert {s.segment_id for s in before.subject_segments}.isdisjoint(
+                    s.segment_id for s in after.subject_segments
+                )
+                assert observe(t, 4, scene, stripe=(261, colour))[1] == 0.38
+                split = [((0.395, 0.40, 0.441, 0.56), BLUE), rear]
+                assert 1 not in observe(t, 5, split, stripe=(267, BLUE))
+
+
+def test_sparse_nested_pair_needs_consistent_motion_before_retaining_display_number():
+    rear = ((0.39, 0.32, 0.42, 0.48), BLUE)
+    merged = ((0.381, 0.32, 0.438, 0.56), BLUE)
+    visible = ((0.38, 0.40, 0.437, 0.56), RED)
+    for starts, keep in (((0.34, 0.355, 0.37), True), ((0.37, 0.37, 0.37), False)):
+        tracker = IoUPersonTracker(require_motion_after_dropout=True)
+        for k, x in enumerate(starts):
+            front = ((x, 0.40, x + 0.044, 0.56), RED)
+            assert (
+                observe(
+                    tracker, k, [front, rear], period=200, stripe=(round(640 * (x + 0.022)), RED)
+                )[1]
+                == x
+            )
+        result = observe(tracker, 3, [merged, visible], period=200, stripe=(261, RED))
+        assert (result.get(1) == 0.38) == keep
+
+
+def test_sparse_motion_below_iou_gate_preserves_display_only_with_contrast():
+    rear = ((0.39, 0.32, 0.42, 0.48), BLUE)
+    merged = ((0.382, 0.32, 0.425, 0.56), BLUE)
+    for colour in (RED, BLUE):
+        tracker = IoUPersonTracker(require_motion_after_dropout=True)
+        for k, x in enumerate((0.31, 0.33, 0.35)):
+            front = ((x, 0.40, x + 0.04, 0.56), RED)
+            assert (
+                observe(
+                    tracker, k, [front, rear], period=200, stripe=(round(640 * (x + 0.02)), RED)
+                )[1]
+                == x
+            )
+        visible = ((0.37, 0.40, 0.425, 0.56), colour)
+        before = tracker.checkpoint_state().segments.previous
+        result = observe(tracker, 3, [merged, visible], period=200, stripe=(255, colour))
+        assert (result.get(1) == 0.37) == (colour == RED)
+        if colour == RED:
+            after = tracker.checkpoint_state().segments.previous
+            assert {s.segment_id for s in before.subject_segments}.isdisjoint(
+                s.segment_id for s in after.subject_segments
+            )
+
+
+def test_sparse_widening_after_crossing_requires_exposed_colour_and_resets_segment():
+    for other, shade, extra in (
+        (BLUE, RED, []),
+        (RED, RED, []),
+        (BLUE, BLUE, []),
+        (BLUE, RED, [((0.423, 0.39, 0.46, 0.55), RED)]),
+    ):
+        rear = ((0.371, 0.27, 0.405, 0.45), other)
+        tracker = IoUPersonTracker(require_motion_after_dropout=True)
+        for k, x in enumerate((0.36, 0.375, 0.39)):
+            front = ((x, 0.40, x + 0.032, 0.56), RED)
+            assert observe(tracker, k, [rear, front], period=200)[2] == x
+        before = tracker.checkpoint_state().segments.previous
+        widened = ((0.403, 0.40, 0.456, 0.56), b"\x90\x90\x90")
+        result = observe(tracker, 3, [rear, widened, *extra], period=200, stripe=(255, shade))
+        assert (result.get(2) == 0.403) == (other == BLUE and shade == RED and not extra)
+        if other == BLUE and shade == RED and not extra:
+            after = tracker.checkpoint_state().segments.previous
+            assert before.subject_segments[1].segment_id not in {
+                s.segment_id for s in after.subject_segments
+            }
+
+
+def test_dropped_sample_near_a_nested_pair_needs_consistent_exposed_edge():
+    rear = ((0.39, 0.32, 0.415, 0.48), BLUE)
+    merged = ((0.384, 0.32, 0.427, 0.56), BLUE)
+    for start, colour, retain, skip in (
+        (0.354, RED, True, 0),
+        (0.376, RED, False, 0),
+        (0.354, BLUE, False, 0),
+        (0.35, RED, True, 1),
+    ):
+        tracker = IoUPersonTracker(
+            require_motion_after_dropout=True,
+            continuity_policy=FrameContinuityPolicy(
+                max_source_sequence_gap=2, max_capture_gap=timedelta(milliseconds=250)
+            ),
+        )
+        for k, (x, right) in enumerate(((start, 0.397), (0.364, 0.398), (0.37, 0.399))):
+            front = ((x, 0.40, right, 0.56), RED)
+            assert (
+                observe(
+                    tracker,
+                    k + (skip if k else 0),
+                    [front, rear],
+                    stripe=(round(320 * (x + right)), RED),
+                )[1]
+                == x
+            )
+        visible = ((0.383, 0.40, 0.426, 0.56), colour)
+        before = tracker.checkpoint_state().segments.previous
+        result = observe(tracker, 4 + skip, [merged, visible], stripe=(259, colour))
+        assert (result.get(1) == 0.383) == retain
+        if retain:
+            after = tracker.checkpoint_state().segments.previous
+            assert {s.segment_id for s in before.subject_segments}.isdisjoint(
+                s.segment_id for s in after.subject_segments
+            )
+
+
+def test_longer_merge_needs_two_matching_bands_and_a_continuous_neighbour():
+    front = ((0.30, 0.30, 0.40, 0.80), RED)
+    back = ((0.34, 0.18, 0.46, 0.75), BLUE)
+    for misses, period, changed, keep in (
+        (3, 33, False, True),
+        (2, 100, False, True),
+        (3, 100, False, True),
+        (3, 100, True, False),
+        (4, 33, False, False),
+        (3, 120, False, False),
+    ):
+        t = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(3):
+            assert observe(t, k, [front, back], period=period) == {1: 0.30, 2: 0.34}
+        for k in range(3, 3 + misses):
+            assert observe(t, k, [front], period=period) == {1: 0.30}
+        checkpoint = t.checkpoint_state()
+        for order in ([front, back], [back, front]):
+            t.restore_state(checkpoint)
+            result = observe(
+                t, 3 + misses, order, period=period, stripe=(256, RED) if changed else None
+            )
+            assert (result.get(2) == 0.34) == keep
+            if keep:
+                segments = t.checkpoint_state().segments.previous.subject_segments
+                assert next(s for s in segments if s.track_id == 2).previous_sequence_number is None
+
+
+def test_sparse_crossing_after_two_or_three_missing_frames_needs_distinct_stable_neighbour():
+    rear = ((0.39, 0.29, 0.42, 0.45), BLUE)
+    for elapsed, colour, keep in (
+        (3, RED, True),
+        (4, RED, True),
+        (4, BLUE, False),
+        (5, RED, False),
+    ):
+        tracker = IoUPersonTracker(
+            require_motion_after_dropout=True,
+            continuity_policy=FrameContinuityPolicy(
+                max_source_sequence_gap=5, max_capture_gap=timedelta(milliseconds=500)
+            ),
+        )
+        for k, x in enumerate((0.34, 0.355, 0.37)):
+            front = ((x, 0.4, x + 0.04, 0.56), RED)
+            assert observe(tracker, k, [front, rear], stripe=(round((x + 0.02) * 640), RED))[1] == x
+        x = 0.37 + elapsed * 0.015
+        before = tracker.checkpoint_state().segments.previous
+        result = observe(
+            tracker,
+            2 + elapsed,
+            [rear, ((x, 0.4, x + 0.04, 0.56), colour)],
+            stripe=(round((x + 0.02) * 640), colour),
+        )
+        assert (result.get(1) == x) == keep
+        if keep:
+            after = tracker.checkpoint_state().segments.previous
+            assert before.subject_segments[0].segment_id not in {
+                s.segment_id for s in after.subject_segments
+            }
+
+
+def test_three_misses_allow_only_a_supported_outer_patch_on_exposed_side():
+    front = ((0.30, 0.30, 0.40, 0.80), RED)
+    back = ((0.34, 0.18, 0.46, 0.75), BLUE)
+    for stripe_x, keep in ((240, True), (272, False)):
+        t = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(3):
+            observe(t, k, [front, back], period=33)
+        for k in range(3, 6):
+            observe(t, k, [front], period=33)
+        result = observe(t, 6, [front, back], stripe=(stripe_x, RED), period=33)
+        assert (result.get(2) == 0.34) == keep
+
+
+def test_dropout_with_similar_shirts_requires_unbroken_exposed_texture():
+    front = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    pattern = (BLUE, RED, BLUE)
+    for misses in (2, 3):
+        for fault in (None, "flat", "lower", "replacement", "covered", "interrupted", "revision"):
+            t = IoUPersonTracker(require_motion_after_dropout=True)
+            rows = (BLUE,) * 3 if fault == "flat" else pattern
+            for k in range(3):
+                initial = observe(t, k, [front, rear], period=33, stripe_rows=rows)
+            target = next(i for i, left in initial.items() if left == 0.38)
+            for k in range(3, 3 + misses):
+                people = [front]
+                if fault == "covered" and k == 4:
+                    people.append(((0.47, 0.44, 0.59, 0.91), RED))
+                visible = observe(
+                    t,
+                    k,
+                    people,
+                    period=33,
+                    stripe_rows=None if fault == "interrupted" and k == 4 else rows,
+                )
+                assert target not in visible
+            saved = t.checkpoint_state()
+            for order in ([front, rear], [rear, front]):
+                t.restore_state(saved)
+                result = observe(
+                    t,
+                    3 + misses,
+                    order,
+                    period=33,
+                    revision=2 if fault == "revision" else 1,
+                    stripe=(282, RED) if fault == "lower" else None,
+                    stripe_rows=(RED, BLUE, RED) if fault == "replacement" else rows,
+                )
+                assert (result.get(target) == 0.38) == (fault is None), fault
+                if fault is None:
+                    segments = t.checkpoint_state().segments.previous.subject_segments
+                    assert (
+                        next(s for s in segments if s.track_id == target).previous_sequence_number
+                        is None
+                    )
+
+
+def test_slightly_shifted_return_needs_two_matching_torso_bands_beside_exposed_stripe():
+    front = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    pattern = (BLUE, RED, BLUE)
+    for changed in (False, True):
+        t = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(3):
+            initial = observe(t, k, [front, rear], period=33, stripe_rows=pattern)
+        target = next(i for i, left in initial.items() if left == 0.38)
+        for k in range(3, 6):
+            observe(t, k, [front], period=33, stripe_rows=pattern)
+        shifted = ((0.39, 0.21, 0.51, 0.76), BLUE)
+        result = observe(
+            t,
+            6,
+            [front, shifted],
+            period=33,
+            stripe_rows=pattern,
+            stripe=(282, RED) if changed else None,
+        )
+        assert (result.get(target) == 0.39) == (not changed)
+
+
+def test_inner_stripe_must_remain_visible_on_every_frame_of_a_dropout():
+    front = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    pattern = (BLUE, RED, BLUE)
+    for fault in (None, "swap", "blocked"):
+        t = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(3):
+            initial = observe(t, k, [front, rear], period=33, inner_rows=pattern)
+        target = next(i for i, left in initial.items() if left == 0.38)
+        for k in range(3, 6):
+            visible = [front]
+            if fault == "blocked" and k == 4:
+                visible.append(((0.455, 0.46, 0.58, 0.95), RED))
+            swap = fault == "swap" and k == 4
+            assert target not in observe(
+                t,
+                k,
+                visible,
+                period=33,
+                inner_rows=None if swap else pattern,
+                stripe_rows=pattern if swap else None,
+            )
+        result = observe(t, 6, [front, rear], period=33, inner_rows=pattern)
+        assert (result.get(target) == 0.38) == (fault is None)
+
+
+def test_missing_front_is_not_replaced_by_a_weak_box_covering_both_people():
+    front = ((0.30, 0.30, 0.40, 0.80), RED)
+    back = ((0.35, 0.18, 0.46, 0.75), BLUE)
+    wide = ((0.30, 0.30, 0.46, 0.80), RED)
+    for others in ([], [((0.76, 0.1, 0.9, 0.8), BLUE)]):
+        for confidence in (0.45, 0.95):
+            t = IoUPersonTracker(require_motion_after_dropout=True)
+            for k in range(4):
+                before = observe(t, k, [front, back], period=33)
+            result = observe(
+                t,
+                4,
+                [wide, back, *others],
+                period=33,
+                confidence=confidence,
+                visible_bodies=[front, back, *others],
+            )
+            if confidence < 0.5:
+                assert sorted(result.values()) == [0.35] + [0.76] * len(others)
+            else:
+                assert len(result) == 2 + len(others)
+            assert len(before) == 2
+
+
+def test_close_group_after_two_misses_needs_stronger_colour_support():
+    for colour in (BLUE, bytes((185, 34, 34))):
+        t = IoUPersonTracker(require_motion_after_dropout=True)
+        front = ((0.23, 0.27, 0.295, 0.63), BLUE)
+        rear = ((0.264, 0.28, 0.339, 0.674), BLUE)
+        for k in range(4):
+            assert observe(t, k, [front, rear], period=33) == {1: 0.23, 2: 0.264}
+        for k in (4, 5):
+            assert observe(t, k, [front], period=33) == {1: 0.23}
+        result = observe(
+            t,
+            6,
+            [((0.239, 0.27, 0.301, 0.64), BLUE), ((0.269, 0.285, 0.345, 0.674), colour)],
+            period=33,
+        )
+        assert (result.get(2) == 0.269) == (colour == BLUE)
+
+
+def test_two_stable_obstructions_need_a_continuous_exposed_stripe():
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    left = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    high = ((0.35, 0.10, 0.46, 0.52), RED)
+    pattern = (BLUE, RED, BLUE)
+    for misses in (2, 3):
+        for fault in (None, "vanish", "interrupted", "replacement", "new"):
+            t = IoUPersonTracker(require_motion_after_dropout=True)
+            for k in range(3):
+                initial = observe(t, k, [left, high, rear], period=33, stripe_rows=pattern)
+            target = next(i for i, x in initial.items() if x == 0.38)
+            for k in range(3, 3 + misses):
+                scene = [left] if k == 4 and fault == "vanish" else [high, left]
+                rows = None if k == 4 and fault == "interrupted" else pattern
+                assert target not in observe(t, k, scene, period=33, stripe_rows=rows)
+            saved = t.checkpoint_state()
+            for order in ([left, high, rear], [rear, high, left]):
+                t.restore_state(saved)
+                if fault == "new":
+                    order.append(((0.41, 0.20, 0.51, 0.78), RED))
+                result = observe(
+                    t,
+                    3 + misses,
+                    order,
+                    period=33,
+                    stripe_rows=pattern,
+                    stripe=(282, RED) if fault == "replacement" else None,
+                )
+                assert (result.get(target) == 0.38) == (fault is None)
+
+
+def test_similar_shoulders_require_two_distinct_lower_patches_through_return():
+    front = ((0.30, 0.30, 0.40, 0.80), BLUE)
+    rear = ((0.34, 0.18, 0.46, 0.75), BLUE)
+    for misses in (2, 3):
+        for replacement in (False, True):
+            t = IoUPersonTracker(require_motion_after_dropout=True)
+            for k in range(3):
+                before = observe(t, k, [front, rear], period=33, stripe=(256, RED))
+            target = next(i for i, x in before.items() if x == 0.34)
+            for k in range(3, 3 + misses):
+                assert target not in observe(t, k, [front], period=33)
+            result = observe(
+                t, 3 + misses, [rear, front], period=33, stripe=None if replacement else (256, RED)
+            )
+            assert (result.get(target) == 0.34) == (not replacement)
+
+
+def test_matching_shirt_does_not_override_a_changed_side_after_two_misses():
+    front = ((0.34, 0.30, 0.44, 0.80), RED)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    for replacement in (False, True):
+        t = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(3):
+            initial = observe(t, k, [front, rear], period=33, flank=(BLUE, BLUE))
+        target = next(i for i, x in initial.items() if x == 0.38)
+        for k in (3, 4):
+            assert target not in observe(t, k, [front], period=33)
+        result = observe(
+            t, 5, [rear, front], period=33, flank=(RED, RED) if replacement else (BLUE, BLUE)
+        )
+        assert (result.get(target) == 0.38) == (not replacement)
+
+
+def test_partial_stripe_needs_same_two_distinct_rows_throughout():
+    front = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    original = (BLUE, RED, BLUE)
+    neutral = bytes((80, 80, 80))
+    for fault in (None, "alternate", "flat", "return"):
+        t = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(3):
+            initial = observe(t, k, [front, rear], period=33, stripe_rows=original)
+        target = next(i for i, x in initial.items() if x == 0.38)
+        for k in range(3, 6):
+            rows = (neutral, RED, BLUE)
+            if fault == "alternate" and k == 4:
+                rows = (BLUE, RED, neutral)
+            if fault == "flat":
+                rows = (BLUE, neutral, BLUE)
+            assert target not in observe(t, k, [front], period=33, stripe_rows=rows)
+        result = observe(
+            t,
+            6,
+            [rear, front],
+            period=33,
+            stripe_rows=original if fault != "return" else (BLUE, BLUE, RED),
+        )
+        assert (result.get(target) == 0.38) == (fault is None)
+
+
+def test_covered_side_colour_change_needs_stable_opposite_texture():
+    front = ((0.34, 0.30, 0.445, 0.80), RED)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    for textured in (True, False):
+        t = IoUPersonTracker(require_motion_after_dropout=True)
+        rows = (BLUE, RED, BLUE) if textured else (BLUE, BLUE, BLUE)
+        for k in range(3):
+            initial = observe(t, k, [front, rear], period=33, stripe_rows=rows, inner_rows=rows)
+        target = next(i for i, x in initial.items() if x == 0.38)
+        for k in (3, 4):
+            observe(t, k, [front], period=33)
+        result = observe(
+            t,
+            5,
+            [front, rear],
+            period=33,
+            stripe_rows=rows,
+            inner_rows=rows,
+            covered_tint=bytes((90, 95, 100)),
+        )
+        assert (result.get(target) == 0.38) == textured
+
+
+def test_continuous_upper_patch_survives_untextured_lower_torso():
+    front = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    pattern = (BLUE, RED, BLUE)
+    for misses in (2, 3):
+        for fault in (None, "covered", "interrupted", "changed"):
+            t = IoUPersonTracker(require_motion_after_dropout=True)
+            for k in range(3):
+                initial = observe(t, k, [front, rear], period=33, shoulder_rows=pattern)
+            target = next(i for i, x in initial.items() if x == 0.38)
+            for k in range(3, 3 + misses):
+                scene = [front]
+                if fault == "covered" and k == 4:
+                    scene.append(((0.47, 0.28, 0.55, 0.42), RED))
+                rows = None if fault == "interrupted" and k == 4 else pattern
+                assert target not in observe(t, k, scene, period=33, shoulder_rows=rows)
+            result = observe(
+                t,
+                3 + misses,
+                [rear, front],
+                period=33,
+                shoulder_rows=(RED, BLUE, RED) if fault == "changed" else pattern,
+            )
+            assert (result.get(target) == 0.38) == (fault is None)
+
+
+def test_foreground_contrast_loss_needs_uninterrupted_alternative_support():
+    front = ((0.34, 0.30, 0.44, 0.80), RED)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    pattern = (BLUE, RED, BLUE)
+    for misses in (2, 3):
+        for interrupted in (False, True):
+            t = IoUPersonTracker(require_motion_after_dropout=True)
+            for k in range(3):
+                initial = observe(t, k, [front, rear], period=33, shoulder_rows=pattern)
+            target = next(i for i, x in initial.items() if x == 0.38)
+            for k in range(3, 3 + misses):
+                person = front if k == 3 else (front[0], BLUE)
+                rows = None if interrupted and k == 3 else pattern
+                assert target not in observe(t, k, [person], period=33, shoulder_rows=rows)
+            result = observe(
+                t, 3 + misses, [rear, (front[0], BLUE)], period=33, shoulder_rows=pattern
+            )
+            assert (result.get(target) == 0.38) == (not interrupted)
+
+
+def test_exposed_upper_and_lower_colour_survive_without_a_vertical_edge():
+    # Two plain bands with a boundary between strips. No single strip has texture.
+    front = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    colours = {"stripe_rows": (RED,) * 3, "shoulder_rows": (BLUE,) * 3}
+    for misses in (2, 3):
+        for fault in (None, "covered", "flat", "changed", "duplicate", "view", "lost"):
+            tracker = IoUPersonTracker(require_motion_after_dropout=True)
+            for k in range(3):
+                before = observe(tracker, k, [front, rear], period=33, **colours)
+            target = next(i for i, x in before.items() if x == 0.38)
+            for k in range(3, 3 + misses):
+                people = [front]
+                samples = colours
+                if k == 4:
+                    if fault == "covered":
+                        people.append(((0.47, 0.28, 0.55, 0.42), RED))
+                    if fault == "flat":
+                        samples = dict(colours, shoulder_rows=(RED,) * 3)
+                    if fault == "lost":
+                        people = []
+                assert target not in observe(tracker, k, people, period=33, **samples)
+            state = tracker.checkpoint_state()
+            for order in ([front, rear], [rear, front]):
+                tracker.restore_state(state)
+                if fault == "duplicate":
+                    order.append(rear)
+                result = observe(
+                    tracker,
+                    3 + misses,
+                    order,
+                    period=33,
+                    revision=2 if fault == "view" else 1,
+                    stripe=(282, RED) if fault == "changed" else None,
+                    **colours,
+                )
+                assert (result.get(target) == 0.38) == (fault is None), fault
+                if fault is None:
+                    subjects = tracker.checkpoint_state().segments.previous.subject_segments
+                    assert (
+                        next(s for s in subjects if s.track_id == target).previous_sequence_number
+                        is None
+                    )
+
+
+def test_matching_foreground_band_cannot_link_a_replacement_to_the_hidden_person():
+    front = ((0.34, 0.30, 0.455, 0.80), BLUE)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    patches = {"stripe_rows": (RED, BLUE, RED), "shoulder_rows": (BLUE, RED, BLUE)}
+    for misses in (2, 3):
+        tracker = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(3):
+            seen = observe(tracker, k, [front, rear], period=33, **patches)
+        target = next(i for i, x in seen.items() if x == 0.38)
+        for k in range(3, 3 + misses):
+            assert target not in observe(tracker, k, [front], period=33, **patches)
+        # Both central bands overlap the obstruction. The unchanged lower
+        # colour can belong to that person, not the new upper torso.
+        result = observe(
+            tracker, 3 + misses, [(rear[0], RED), front], period=33, lower_center=BLUE, **patches
+        )
+        assert target not in result
+        assert 0.38 in result.values()
+
+
+def test_new_neighbour_of_shifted_return_blocks_exposed_points_recovery():
+    front = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    patches = {"stripe_rows": (RED,) * 3, "shoulder_rows": (BLUE,) * 3}
+    for misses in (2, 3):
+        tracker = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(3):
+            seen = observe(tracker, k, [front, rear], period=33, **patches)
+        target = next(i for i, x in seen.items() if x == 0.38)
+        for k in range(3, 3 + misses):
+            assert target not in observe(tracker, k, [front], period=33, **patches)
+        checkpoint = tracker.checkpoint_state()
+        # The extra neighbour competes only at the old position, then only
+        # at the new position. In isolation both small shifts are legitimate.
+        for shift_x, rival_x in ((0.385, 0.302), (0.375, 0.298)):
+            shifted = ((shift_x, 0.20, shift_x + 0.12, 0.75), BLUE)
+            rival = ((rival_x, 0.20, rival_x + 0.12, 0.75), RED)
+            for order in ([shifted, front], [front, shifted]):
+                tracker.restore_state(checkpoint)
+                control = observe(tracker, 3 + misses, order, period=33, **patches)
+                assert control.get(target) == shift_x
+            for scene in ([shifted, front, rival], [rival, front, shifted]):
+                tracker.restore_state(checkpoint)
+                result = observe(tracker, 3 + misses, scene, period=33, **patches)
+                assert target not in result
+                assert sorted(result.values()) == [rival_x, 0.34, shift_x]
+
+
+def test_missing_obstruction_requires_continuous_two_band_evidence_and_unique_return():
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    left = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    high = ((0.35, 0.10, 0.46, 0.52), RED)
+    distant = ((0.75, 0.2, 0.91, 0.7), RED)
+    patches = {"stripe_rows": (RED,) * 3, "shoulder_rows": (BLUE,) * 3}
+    for remaining in ([], [high]):
+        for misses in (2, 3):
+            for fault in (
+                None,
+                "front_returns",
+                "replaced",
+                "lost",
+                "rival",
+                "revision",
+                "flat",
+                "empty",
+            ):
+                tracker = IoUPersonTracker(require_motion_after_dropout=True)
+                for k in range(3):
+                    seen = observe(
+                        tracker, k, [left, *remaining, rear, distant], period=33, **patches
+                    )
+                owner = next(i for i, x in seen.items() if x == 0.38)
+                for k in range(3, 3 + misses):
+                    visible = [*remaining, distant]
+                    samples = patches
+                    if fault == "front_returns" and k >= 4:
+                        visible.append(left)
+                    if k == 4:
+                        if fault == "lost":
+                            samples = {}
+                        if fault == "flat":
+                            samples = dict(patches, shoulder_rows=(RED,) * 3)
+                        if fault == "empty":
+                            visible = []
+                    assert owner not in observe(tracker, k, visible, period=33, **samples)
+                state = tracker.checkpoint_state()
+                scene = [rear, *remaining, distant]
+                if fault == "front_returns":
+                    scene.append(left)
+                if fault == "rival":
+                    scene.append(((0.41, 0.2, 0.53, 0.75), BLUE))
+                for order in (scene, scene[::-1]):
+                    tracker.restore_state(state)
+                    result = observe(
+                        tracker,
+                        3 + misses,
+                        order,
+                        period=33,
+                        revision=2 if fault == "revision" else 1,
+                        stripe=(282, RED) if fault == "replaced" else None,
+                        **patches,
+                    )
+                    assert (result.get(owner) == 0.38) == (fault in (None, "front_returns")), (
+                        remaining,
+                        misses,
+                        fault,
+                    )
+                    if fault is None:
+                        segments = tracker.checkpoint_state().segments.previous.subject_segments
+                        segment = next(s for s in segments if s.track_id == owner)
+                        assert segment.previous_sequence_number is None
+
+
+def test_return_cannot_use_one_merged_detection_as_both_obstructions():
+    left = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    second = ((0.325, 0.30, 0.425, 0.80), RED)
+    merged = ((0.3325, 0.30, 0.4325, 0.80), BLUE)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    distant = ((0.75, 0.20, 0.91, 0.70), RED)
+    patches = {"stripe_rows": (RED,) * 3, "shoulder_rows": (BLUE,) * 3}
+    for misses in (2, 3):
+        tracker = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(3):
+            seen = observe(tracker, k, [second, left, rear, distant], period=33, **patches)
+        owner = next(i for i, x in seen.items() if x == 0.38)
+        assert owner not in observe(tracker, 3, [left, distant], period=33, **patches)
+        for k in range(4, 3 + misses):
+            assert owner not in observe(tracker, k, [merged, distant], period=33, **patches)
+        state = tracker.checkpoint_state()
+        for scene in ([merged, distant, rear], [rear, distant, merged]):
+            tracker.restore_state(state)
+            result = observe(tracker, 3 + misses, scene, period=33, **patches)
+            assert 0.38 in result.values()
+            assert owner not in result
+
+
+def test_an_intermediate_flat_patch_cannot_support_two_initially_distinct_bands():
+    left = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    distant = ((0.75, 0.20, 0.91, 0.70), RED)
+    patches = {"stripe_rows": (bytes([100] * 3),) * 3, "shoulder_rows": (bytes([148] * 3),) * 3}
+    flat = (bytes([124] * 3),) * 3
+    for interrupted in (False, True):
+        tracker = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(3):
+            seen = observe(tracker, k, [left, rear, distant], period=33, **patches)
+        owner = next(i for i, x in seen.items() if x == 0.38)
+        for k in (3, 4):
+            samples = (
+                dict(stripe_rows=flat, shoulder_rows=flat) if interrupted and k == 4 else patches
+            )
+            assert owner not in observe(tracker, k, [distant], period=33, **samples)
+        result = observe(tracker, 5, [rear, distant], period=33, **patches)
+        assert (result.get(owner) == 0.38) == (not interrupted)
+
+
+def test_one_weak_obstruction_cannot_enable_a_stationary_reassociation():
+    left = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    other = ((0.75, 0.20, 0.91, 0.70), RED)
+    patches = {"stripe_rows": (RED,) * 3, "shoulder_rows": (BLUE,) * 3}
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    for k in range(2):
+        seen = observe(tracker, k, [rear, other], period=33, **patches)
+    owner = next(i for i, x in seen.items() if x == 0.38)
+    assert owner in observe(tracker, 2, [left, rear, other], confidence=0.10, period=33, **patches)
+    for k in (3, 4):
+        assert owner not in observe(tracker, k, [other], period=33, **patches)
+    assert owner not in observe(tracker, 5, [rear, other], period=33, **patches)
+
+
+def test_thin_exposed_band_needs_distinct_points_at_both_heights():
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    front = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    distant = ((0.75, 0.2, 0.91, 0.7), RED)
+    for misses in (2, 3):
+        for fault in ("absent", "flat", "different", "continuous"):
+            tracker = IoUPersonTracker(require_motion_after_dropout=True)
+            for k in range(3):
+                seen = observe(tracker, k, [front, rear, distant], period=33, narrow_band=RED)
+            owner = next(i for i, x in seen.items() if x == 0.38)
+            for k in range(3, 3 + misses):
+                band = RED
+                if k == 4:
+                    if fault == "absent":
+                        band = None
+                    if fault == "flat":
+                        band = BLUE
+                seen = observe(tracker, k, [distant], period=33, narrow_band=band)
+                assert owner not in seen
+            result = observe(
+                tracker,
+                3 + misses,
+                [distant, rear],
+                period=33,
+                narrow_band=BLUE if fault == "different" else RED,
+            )
+            assert (result.get(owner) == 0.38) == (fault == "continuous"), (misses, fault)
+
+
+def test_transient_weak_overlap_needs_independent_texture_before_and_through_dropout():
+    owner = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    extra = ((0.395, 0.18, 0.58, 0.77), RED)
+    distant = ((0.75, 0.2, 0.91, 0.7), RED)
+    textured = {"stripe_rows": (RED,) * 3, "shoulder_rows": (BLUE,) * 3}
+    for misses in (2, 3):
+        for fault in ("clean", "new-colours", "established", "strong", "gap", "replacement"):
+            tracker = IoUPersonTracker(require_motion_after_dropout=True)
+            for k in range(3):
+                others = [extra] if k == 2 or (fault == "established" and k == 1) else []
+                samples = {} if fault == "new-colours" and k < 2 else textured
+                seen = observe(
+                    tracker,
+                    k,
+                    [*others, owner, distant],
+                    period=33,
+                    confidence=0.95 if not others or fault == "strong" else 0.30,
+                    **samples,
+                )
+                if k == 1:
+                    tid = next(i for i, x in seen.items() if x == 0.38)
+            assert seen.get(tid) == 0.38
+            for k in range(3, 3 + misses):
+                samples = {} if fault == "gap" and k == 4 else textured
+                assert tid not in observe(tracker, k, [distant], period=33, **samples)
+            state = tracker.checkpoint_state()
+            for scene in ([distant, owner], [owner, distant]):
+                tracker.restore_state(state)
+                samples = {} if fault == "replacement" else textured
+                actual = observe(tracker, 3 + misses, scene, period=33, **samples)
+                assert (actual.get(tid) == 0.38) == (fault == "clean"), (misses, fault)

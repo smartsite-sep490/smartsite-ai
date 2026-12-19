@@ -11,6 +11,7 @@ from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from math import isfinite
 from typing import Literal, Protocol
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -41,6 +42,7 @@ from smartsite_ai.integrations.outbox import OutboxCounts, OutboxDispatcher, Sql
 from smartsite_ai.integrations.tracked_capture import stage_tracked_capture
 from smartsite_ai.integrations.worker_generation import WorkerGenerationCredential
 from smartsite_ai.pipelines.analysis_frame import AnalysisFrame
+from smartsite_ai.pipelines.mf05_mf06 import Mf05Mf06Pipeline
 from smartsite_ai.pipelines.observation_frame import ObservationFrame
 from smartsite_ai.pipelines.ppe_temporal import (
     TemporalPpeCandidateGate,
@@ -1118,6 +1120,8 @@ class HeadlessCameraProcessingWorker:
                 f"{batch.session_id}:{batch.sequence_number}",
             )
         )
+        if isinstance(self._pipeline, Mf05Mf06Pipeline):
+            observe = partial(observe, source_frame=frame)
         if face_landmarks:
             event = observe(
                 batch,

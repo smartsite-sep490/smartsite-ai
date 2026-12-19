@@ -722,6 +722,90 @@ attestations, not automated certification. Real recordings and review ledgers re
 Full tracker selection still requires independently annotated media, boxes/occlusion review,
 held-out splits, and integrated PPE/event measurements.
 
+### Brief tracking interruptions
+
+Workers reject overlap alone after a missed detection. For an isolated
+moving person, two consistent displacements from three strong observations
+can bridge one empty frame within 500 ms. With exact source frames, separate
+visual checks can preserve a display ID when a torso stays visible. Small
+silhouettes require continuous support through every miss (at most three
+misses, or six for distant silhouettes). A failed return must not compete
+with its replacement in the next frame. The tracker emits no box during
+absence. Each return begins a new evidence segment. A numeric ID carries
+neither identity nor permission. Multi-frame admission still retires a
+track immediately on a miss.
+
+An unrelated merge cannot erase a continuously visible small silhouette.
+The visual return is checked while ambiguous prior owners can still veto it.
+For consecutive high-rate frames, a close rival can be distinguished using
+two stable, contrasting torso bands. In a small box with one established
+owner, a weak duplicate truncating only the legs can be dropped before
+association. These are display continuity heuristics. Review close groups
+on labelled footage before making claims about ID switches or person recall.
+
+For live motion-gated tracking at the default overlap and miss settings, a
+stable pair can also bridge up to three missing proposals over at most 400 ms.
+For three misses or slower sampling, both torso bands must agree with
+the returning subject. Ambiguous matches expire without a prediction.
+For the contrasting-shirt path, the same foreground neighbour must remain
+independently matched. A single
+return must agree with the prior crop and be visually distinct from that
+neighbour. A third neighbour overlapping the new crop can veto the return
+even if it barely overlaps the old crop. For large crops, a match in the upper torso cannot restore a
+display number if all three lower samples strongly contradict the prior crop.
+The first miss ends the evidence segment. During the gap the
+hidden number cannot compete for visible detections or generate a box.
+A view change, ambiguous return or timeout discards it. This short display
+heuristic does not establish who returned after a full occlusion.
+
+When shirts look similar or the foreground track changes number, a separate
+check requires an upper or lower strip on the exposed side to retain stable contrast
+at the same two or three heights through every missed frame. Each check
+can only remove sample positions. Alternating strips or pairs do not count.
+One or two established foreground obstructions must each have a unique
+current match on every sample. Two obstructions must leave the same side
+visible. Merged boxes or an extra obstruction invalidate the match.
+Any other box covering the strip interrupts this check.
+A returning box must uniquely match the old geometry and both torso bands.
+During a gap both the foreground match and the exposed strip can stay
+eligible. When one loses support the other can still be used only if it was
+continuously supported from the first miss. Do not combine partial histories.
+Only the display number can return. Full occlusion provides no strip evidence.
+
+When one obstruction is also lost on the first missed sample, the strip
+check cannot continue. For a two- or three-sample gap a separate check
+can preserve a display number if the same exposed points in both torso
+bands remain visible and retain their contrast, including at the returning
+box. Only one missing obstruction is tolerated. It must have confidence
+of at least 0.25 and have overlapped the old target by at most 0.65 IoU.
+Its original geometry is kept solely to reject ambiguity. A detection
+matching both obstructions, a second loss, an empty scene, a new rival
+or a change of view blocks this recovery. The detector must still supply
+the returning box. No box or PPE evidence is emitted for the absent person.
+When a weak box spans two people and the front detection is missing, stable
+front geometry and matching image samples can veto that combined box only
+with independent current support for the rear person. This creates no detection.
+When shoulder colours converge, the same foreground track can still support a
+return if two distinct lower patches remain consistent and distinguish the
+people. After two or more misses, strongly contradictory samples in both
+columns of either flank veto an otherwise plausible match. The only exception
+is a neighbouring box covering both contradictory columns while the opposite
+side has two unobstructed, contrasting columns with stable samples.
+For two or more missed frames, reciprocal group matching also requires closer
+torso colour agreement than uninterrupted motion. This can fragment an ID when
+illumination changes. It is not evidence of worker identity.
+
+During live visual tracking, a near-stationary rear box can survive a brief
+central obstruction when its exposed side stays distinctive at three heights.
+This requires one independently matched neighbour and an unambiguous box.
+An established, separately matched passer entirely above the torso samples
+in both frames does not count as a competing torso.
+The tracker rejects this fallback when another person's box covers the
+sampled patch in either frame, even if the two full boxes barely overlap.
+The comparison uses transient colour samples. A missing box still ends the
+evidence segment, even if a later frame recovers the same display number.
+Display continuity is never proof of identity or access.
+
 ## Reviewed frame-level Person count metrics
 
 `evaluation.person_count_metrics.compute_person_count_metrics` is a pure diagnostic for

@@ -15,6 +15,29 @@ def ids(frame):
     return [item.track_id for item in frame.persons]
 
 
+def test_old_positions_after_shared_dropout_do_not_restore_owners_or_replace_bystander():
+    tracker = IoUPersonTracker()
+    left, right, visible = person(0.1, 0.3), person(0.4, 0.6), person(0.75, 0.95)
+    first = tracker.update(batch(1, left, right, visible))
+    assert ids(first) == [1, 2, 3]
+    assert ids(tracker.update(batch(2, visible))) == [3]
+
+    # Both old positions are occupied again. IoU alone cannot tell who returned.
+    returned = tracker.update(batch(3, right, left, visible))
+    assert ids(returned) == [3, 4, 5]
+    assert returned.persons[0].detection is visible
+    assert returned.persons[1].detection is left
+    assert returned.persons[2].detection is right
+
+
+def test_second_person_entering_at_recovery_prevents_overlap_only_reuse():
+    tracker = IoUPersonTracker()
+    old = person(0.1, 0.3)
+    assert ids(tracker.update(batch(1, old))) == [1]
+    assert not tracker.update(batch(2)).persons
+    assert ids(tracker.update(batch(3, old, person(0.7, 0.9)))) == [2, 3]
+
+
 def test_merge_retires_both_old_tracks_without_dropping_person_or_bystander():
     tracker = IoUPersonTracker()
     assert ids(
@@ -79,3 +102,29 @@ def test_merged_person_cannot_inherit_previous_persons_missing_confirmation():
     assert len(confirmed) == 1
     assert confirmed[0].track_id == 3
     assert confirmed[0].first_seen_at == batch(3).captured_at
+
+
+def test_one_gap_resumes_only_unique_consistent_motion_and_preserves_rollback():
+    from datetime import timedelta
+
+    def sample(n, *xs):
+        return batch(n, *(detection("person", (x, 0.4, x + 0.04, 0.53)) for x in xs)).model_copy(
+            update={"captured_at": batch(1).captured_at + timedelta(milliseconds=n * 320)}
+        )
+
+    tracker = IoUPersonTracker()
+    for i in range(3):
+        assert ids(tracker.update(sample(i + 1, 0.3 + 0.015 * i))) == [1]
+    assert ids(tracker.update(sample(4))) == []
+    saved = tracker.checkpoint_state()
+    assert ids(tracker.update(sample(5, 0.36))) == [1]
+    tracker.restore_state(saved)
+    assert ids(tracker.update(sample(5, 0.36, 0.365))) == [2, 3]
+    tracker.restore_state(saved)
+    assert ids(tracker.update(sample(5, 0.30))) == [2]
+    tracker.restore_state(saved)
+    assert ids(tracker.update(sample(5, 0.38))) == [2]
+    tracker.restore_state(saved)
+    assert ids(
+        tracker.update(sample(5, 0.36).model_copy(update={"captured_at": batch(10).captured_at}))
+    ) == [2]

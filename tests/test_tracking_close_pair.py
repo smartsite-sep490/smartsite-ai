@@ -27,6 +27,7 @@ def observe(
     flank=None,
     stripe_rows=None,
     inner_rows=None,
+    covered_tint=None,
     right_patch=None,
     visible_bodies=None,
 ):
@@ -51,6 +52,10 @@ def observe(
         for row in range(194, 280):
             start = (row * 640 + center - 17) * 3
             pixels[start : start + 105] = tint * 35
+    if covered_tint:
+        for y in range(231, 310):
+            start = (y * 640 + 254) * 3
+            pixels[start : start + 63] = covered_tint * 21
     if right_patch:
         for y in range(194, 280):
             start = (y * 640 + 263) * 3
@@ -1017,3 +1022,26 @@ def test_partial_stripe_needs_same_two_distinct_rows_throughout():
             stripe_rows=original if fault != "return" else (BLUE, BLUE, RED),
         )
         assert (result.get(target) == 0.38) == (fault is None)
+
+
+def test_covered_side_colour_change_needs_stable_opposite_texture():
+    front = ((0.34, 0.30, 0.445, 0.80), RED)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    for textured in (True, False):
+        t = IoUPersonTracker(require_motion_after_dropout=True)
+        rows = (BLUE, RED, BLUE) if textured else (BLUE, BLUE, BLUE)
+        for k in range(3):
+            initial = observe(t, k, [front, rear], period=33, stripe_rows=rows, inner_rows=rows)
+        target = next(i for i, x in initial.items() if x == 0.38)
+        for k in (3, 4):
+            observe(t, k, [front], period=33)
+        result = observe(
+            t,
+            5,
+            [front, rear],
+            period=33,
+            stripe_rows=rows,
+            inner_rows=rows,
+            covered_tint=bytes((90, 95, 100)),
+        )
+        assert (result.get(target) == 0.38) == textured

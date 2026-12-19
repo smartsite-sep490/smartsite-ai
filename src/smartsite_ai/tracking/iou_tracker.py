@@ -184,7 +184,12 @@ def _flanks(frame: FrameEnvelope, box: NormalizedBoundingBox) -> tuple[int, ...]
     return tuple(samples)
 
 
-def _side_changed(before: tuple[int, ...], after: tuple[int, ...]) -> bool:
+def _side_changed(
+    before: tuple[int, ...],
+    after: tuple[int, ...],
+    people: tuple[NormalizedDetection, ...],
+    index: int,
+) -> bool:
     """Reject a matching shirt when both columns on one side strongly disagree."""
     if not before or not after:
         return False
@@ -198,7 +203,37 @@ def _side_changed(before: tuple[int, ...], after: tuple[int, ...]) -> bool:
             >= 2
         )
 
-    return (changed(0) and changed(9)) or (changed(18) and changed(27))
+    box = people[index].bounding_box
+    for side, opposite in ((0, 18), (18, 0)):
+        if not (changed(side) and changed(side + 9)):
+            continue
+        # One neighbour must explain both contradictory columns. Require
+        # both opposite columns to remain distinctive and unobstructed.
+        if not any(
+            k != index
+            and _covers_stripe(box, d.bounding_box, side)
+            and _covers_stripe(box, d.bounding_box, side + 9)
+            for k, d in enumerate(people)
+        ):
+            return True
+        for start in (opposite, opposite + 9):
+            if any(
+                k != index and _covers_stripe(box, d.bounding_box, start)
+                for k, d in enumerate(people)
+            ):
+                return True
+            samples = before[start : start + 9]
+            if max(max(samples[k::3]) - min(samples[k::3]) for k in range(3)) < 32:
+                return True
+            if (
+                sum(
+                    max(abs(before[i] - after[i]) for i in range(row, row + 3)) <= 16
+                    for row in range(start, start + 9, 3)
+                )
+                < 2
+            ):
+                return True
+    return False
 
 
 def _covers_stripe(box: NormalizedBoundingBox, other: NormalizedBoundingBox, side: int) -> bool:
@@ -664,6 +699,8 @@ class IoUPersonTracker:
                     and _side_changed(
                         candidate.flanks,
                         _flanks(source_frame, person_detections[index].bounding_box),
+                        person_detections,
+                        index,
                     )
                 ):
                     del assignments[tid]

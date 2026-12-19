@@ -774,7 +774,9 @@ with independent current support for the rear person. This creates no detection.
 When shoulder colours converge, the same foreground track can still support a
 return if two distinct lower patches remain consistent and distinguish the
 people. After two or more misses, strongly contradictory samples in both
-columns of either flank veto an otherwise plausible match.
+columns of either flank veto an otherwise plausible match. The only exception
+is a neighbouring box covering both contradictory columns while the opposite
+side has two unobstructed, contrasting columns with stable samples.
 For two or more missed frames, reciprocal group matching also requires closer
 torso colour agreement than uninterrupted motion. This can fragment an ID when
 illumination changes. It is not evidence of worker identity.

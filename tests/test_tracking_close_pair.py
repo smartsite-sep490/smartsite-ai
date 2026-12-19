@@ -2,6 +2,7 @@
 
 from datetime import timedelta
 
+import pytest
 from test_tracking import batch, detection
 
 from smartsite_ai.ingestion.envelope import FrameEnvelope
@@ -33,6 +34,7 @@ def observe(
     right_patch=None,
     visible_bodies=None,
     narrow_band=None,
+    band_shift=0,
 ):
     b = batch(
         k,
@@ -79,7 +81,7 @@ def observe(
                 pixels[start : start + 27] = shade * 9
     if narrow_band:
         for y, shade in ((167, BLUE), (194, BLUE), (241, narrow_band), (268, narrow_band)):
-            for row in range(y - 3, y + 4):
+            for row in range(y + band_shift - 3, y + band_shift + 4):
                 start = (row * 640 + 296) * 3
                 pixels[start : start + 21] = shade * 7
     if shoulder_rows:
@@ -1349,7 +1351,8 @@ def test_one_weak_obstruction_cannot_enable_a_stationary_reassociation():
     assert owner not in observe(tracker, 5, [rear, other], period=33, **patches)
 
 
-def test_thin_exposed_band_needs_distinct_points_at_both_heights():
+@pytest.mark.parametrize("band_shift", [0, 13])
+def test_thin_exposed_band_needs_distinct_points_at_both_heights(band_shift):
     rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
     front = ((0.34, 0.30, 0.44, 0.80), BLUE)
     distant = ((0.75, 0.2, 0.91, 0.7), RED)
@@ -1357,7 +1360,14 @@ def test_thin_exposed_band_needs_distinct_points_at_both_heights():
         for fault in ("absent", "flat", "different", "continuous"):
             tracker = IoUPersonTracker(require_motion_after_dropout=True)
             for k in range(3):
-                seen = observe(tracker, k, [front, rear, distant], period=33, narrow_band=RED)
+                seen = observe(
+                    tracker,
+                    k,
+                    [front, rear, distant],
+                    period=33,
+                    band_shift=band_shift,
+                    narrow_band=RED,
+                )
             owner = next(i for i, x in seen.items() if x == 0.38)
             for k in range(3, 3 + misses):
                 band = RED
@@ -1366,13 +1376,16 @@ def test_thin_exposed_band_needs_distinct_points_at_both_heights():
                         band = None
                     if fault == "flat":
                         band = BLUE
-                seen = observe(tracker, k, [distant], period=33, narrow_band=band)
+                seen = observe(
+                    tracker, k, [distant], period=33, band_shift=band_shift, narrow_band=band
+                )
                 assert owner not in seen
             result = observe(
                 tracker,
                 3 + misses,
                 [distant, rear],
                 period=33,
+                band_shift=band_shift,
                 narrow_band=BLUE if fault == "different" else RED,
             )
             assert (result.get(owner) == 0.38) == (fault == "continuous"), (misses, fault)

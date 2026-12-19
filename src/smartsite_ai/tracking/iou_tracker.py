@@ -176,11 +176,23 @@ def _shirt(
 
 
 _FLANK_COLUMNS = (0.35, 0.20, 0.65, 0.80)
-_FLANK_ROWS = ((0.55, 0.65, 0.75), (0.27, 0.37, 0.47))
-# Extra points between the existing columns can see a narrow section of torso.
-# Preserve the first four columns in each band for the paired flank checks.
-_POINT_COLUMNS = (*_FLANK_COLUMNS, 0.275, 0.725, 0.425, 0.575)
-_FLANK_STRIPS = tuple((u, rows) for rows in _FLANK_ROWS for u in _POINT_COLUMNS)
+# Keep the paired columns first in each half. Stagger the intermediate
+# columns vertically as well so a visible stripe between rows can survive.
+# Only individual points use the extra samples, never the paired stripe test.
+_INTERMEDIATE_COLUMNS = (0.275, 0.725, 0.425, 0.575)
+_FLANK_STRIPS = tuple(
+    (u, rows)
+    for primary, staggered in (
+        ((0.55, 0.65, 0.75), (0.60, 0.70, 0.80)),
+        ((0.27, 0.37, 0.47), (0.22, 0.32, 0.42)),
+    )
+    for columns, rows in (
+        (_FLANK_COLUMNS, primary),
+        (_INTERMEDIATE_COLUMNS, primary),
+        (_INTERMEDIATE_COLUMNS, staggered),
+    )
+    for u in columns
+)
 
 
 def _flanks(frame: FrameEnvelope, box: NormalizedBoundingBox) -> tuple[int, ...]:

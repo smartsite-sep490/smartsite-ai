@@ -794,7 +794,10 @@ When one obstruction is also lost on the first missed sample, the strip
 check cannot continue. For a two- or three-sample gap a separate check
 can preserve a display number if the same exposed points in both torso
 bands remain visible and retain their contrast, including at the returning
-box. Only one missing obstruction is tolerated. It must have confidence
+box. Intermediate columns also sample between the main rows. A narrow
+exposed pattern must still have at least two continuously supported points
+per band. The paired stripe check uses only the original columns and rows.
+Only one missing obstruction is tolerated. It must have confidence
 of at least 0.25 and have overlapped the old target by at most 0.65 IoU.
 Its original geometry is kept solely to reject ambiguity. A detection
 matching both obstructions, a second loss, an empty scene, a new rival

@@ -399,6 +399,8 @@ class _MutableTrack:
     upper: tuple[int, ...] = field(default=(), repr=False)
     lower: tuple[int, ...] = field(default=(), repr=False)
     flanks: tuple[int, ...] = field(default=(), repr=False)
+    # Indices only. Never persist a crop or carry evidence across a missed frame.
+    prior_points: tuple[int, ...] = ()
     exposed: _Exposed | None = None
     behind: int | None = None
     lower_required: bool = False
@@ -620,6 +622,7 @@ class IoUPersonTracker:
             for detection in batch.detections
             if detection.class_name.casefold() in self._person_class_names
         )
+        prior_boxes = {k: t.detection.bounding_box for k, t in self._tracks.items()}
         dormant, self._dormant = self._dormant, ()
         if gap or source_frame is None:
             dormant = ()
@@ -630,6 +633,7 @@ class IoUPersonTracker:
                 track.lower = ()
                 track.upper = ()
                 track.flanks = ()
+                track.prior_points = ()
         visual_pairs = (
             source_frame is not None
             and self._new_track_confidence is None
@@ -831,6 +835,8 @@ class IoUPersonTracker:
 
             if track.missed_frames:
                 track.motion = ()
+            previous_flanks = track.flanks
+            previous_score = track.detection.confidence
             track.detection = person_detections[detection_index]
             track.shirt = shirts[detection_index]
             track.flanks = (
@@ -838,6 +844,26 @@ class IoUPersonTracker:
                 if source_frame and visual_pairs and self._require_motion_after_dropout
                 else ()
             )
+            track.prior_points = ()
+            if (
+                previous_flanks
+                and track.flanks
+                and not track.missed_frames
+                and track_id in prior_boxes
+                and min(previous_score, track.detection.confidence) >= 0.6
+                and any(
+                    i not in matched_detection_indexes
+                    and 0.25 <= d.confidence < 0.4
+                    and bounding_box_iou(track.detection.bounding_box, d.bounding_box) > 0.2
+                    for i, d in enumerate(person_detections)
+                )
+            ):
+                clean = _visible_points(
+                    prior_boxes[track_id],
+                    tuple(b for k, b in prior_boxes.items() if k != track_id),
+                    tuple(range(0, len(previous_flanks), 3)),
+                )
+                track.prior_points = _persistent_points(previous_flanks, track.flanks, clean)
             track.upper = (
                 _body_band(source_frame, track.detection.bounding_box, upper=True)
                 if visual_pairs and source_frame
@@ -1369,6 +1395,25 @@ class IoUPersonTracker:
             if bounding_box_iou(old, missing) > 0.65:
                 return False
             anchors = tuple(a for a in anchors if a is not missing)
+            # A single weak alternate crop can mask the owner's entire torso
+            # just before both detections vanish. Only reuse points that were
+            # unobstructed before it appeared and persisted under that crop.
+            if (
+                len(points) < 4
+                and rear.prior_points
+                and absent[0].confidence < 0.4
+                and any(t.detection is absent[0] and len(t.history) == 1 for t in neighbours)
+            ):
+                points = _visible_points(
+                    old,
+                    tuple(
+                        t.detection.bounding_box
+                        for t in self._tracks.values()
+                        if t is not rear and t.detection is not absent[0]
+                    ),
+                    rear.prior_points,
+                )
+
         if missing is not None:
             if not people:
                 return False

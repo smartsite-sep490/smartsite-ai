@@ -1353,3 +1353,36 @@ def test_thin_exposed_band_needs_distinct_points_at_both_heights():
                 narrow_band=BLUE if fault == "different" else RED,
             )
             assert (result.get(owner) == 0.38) == (fault == "continuous"), (misses, fault)
+
+
+def test_transient_weak_overlap_needs_independent_texture_before_and_through_dropout():
+    owner = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    extra = ((0.395, 0.18, 0.58, 0.77), RED)
+    distant = ((0.75, 0.2, 0.91, 0.7), RED)
+    textured = {"stripe_rows": (RED,) * 3, "shoulder_rows": (BLUE,) * 3}
+    for misses in (2, 3):
+        for fault in ("clean", "new-colours", "established", "strong", "gap", "replacement"):
+            tracker = IoUPersonTracker(require_motion_after_dropout=True)
+            for k in range(3):
+                others = [extra] if k == 2 or (fault == "established" and k == 1) else []
+                samples = {} if fault == "new-colours" and k < 2 else textured
+                seen = observe(
+                    tracker,
+                    k,
+                    [*others, owner, distant],
+                    period=33,
+                    confidence=0.95 if not others or fault == "strong" else 0.30,
+                    **samples,
+                )
+                if k == 1:
+                    tid = next(i for i, x in seen.items() if x == 0.38)
+            assert seen.get(tid) == 0.38
+            for k in range(3, 3 + misses):
+                samples = {} if fault == "gap" and k == 4 else textured
+                assert tid not in observe(tracker, k, [distant], period=33, **samples)
+            state = tracker.checkpoint_state()
+            for scene in ([distant, owner], [owner, distant]):
+                tracker.restore_state(state)
+                samples = {} if fault == "replacement" else textured
+                actual = observe(tracker, 3 + misses, scene, period=33, **samples)
+                assert (actual.get(tid) == 0.38) == (fault == "clean"), (misses, fault)

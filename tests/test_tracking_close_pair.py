@@ -27,6 +27,7 @@ def observe(
     flank=None,
     stripe_rows=None,
     inner_rows=None,
+    shoulder_rows=None,
     covered_tint=None,
     right_patch=None,
     visible_bodies=None,
@@ -70,6 +71,11 @@ def observe(
             for y in range(228, 305):
                 start = (y * 640 + x - 4) * 3
                 pixels[start : start + 27] = shade * 9
+    if shoulder_rows:
+        for y, color in zip((167, 194, 220), shoulder_rows, strict=True):
+            for row in range(y - 4, y + 5):
+                start = (row * 640 + 301) * 3
+                pixels[start : start + 27] = color * 9
     for x, rows in ((305, stripe_rows), (293, inner_rows)):
         if rows is None:
             continue
@@ -1045,3 +1051,49 @@ def test_covered_side_colour_change_needs_stable_opposite_texture():
             covered_tint=bytes((90, 95, 100)),
         )
         assert (result.get(target) == 0.38) == textured
+
+
+def test_continuous_upper_patch_survives_untextured_lower_torso():
+    front = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    pattern = (BLUE, RED, BLUE)
+    for misses in (2, 3):
+        for fault in (None, "covered", "interrupted", "changed"):
+            t = IoUPersonTracker(require_motion_after_dropout=True)
+            for k in range(3):
+                initial = observe(t, k, [front, rear], period=33, shoulder_rows=pattern)
+            target = next(i for i, x in initial.items() if x == 0.38)
+            for k in range(3, 3 + misses):
+                scene = [front]
+                if fault == "covered" and k == 4:
+                    scene.append(((0.47, 0.28, 0.55, 0.42), RED))
+                rows = None if fault == "interrupted" and k == 4 else pattern
+                assert target not in observe(t, k, scene, period=33, shoulder_rows=rows)
+            result = observe(
+                t,
+                3 + misses,
+                [rear, front],
+                period=33,
+                shoulder_rows=(RED, BLUE, RED) if fault == "changed" else pattern,
+            )
+            assert (result.get(target) == 0.38) == (fault is None)
+
+
+def test_foreground_contrast_loss_needs_uninterrupted_alternative_support():
+    front = ((0.34, 0.30, 0.44, 0.80), RED)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    pattern = (BLUE, RED, BLUE)
+    for misses in (2, 3):
+        for interrupted in (False, True):
+            t = IoUPersonTracker(require_motion_after_dropout=True)
+            for k in range(3):
+                initial = observe(t, k, [front, rear], period=33, shoulder_rows=pattern)
+            target = next(i for i, x in initial.items() if x == 0.38)
+            for k in range(3, 3 + misses):
+                person = front if k == 3 else (front[0], BLUE)
+                rows = None if interrupted and k == 3 else pattern
+                assert target not in observe(t, k, [person], period=33, shoulder_rows=rows)
+            result = observe(
+                t, 3 + misses, [rear, (front[0], BLUE)], period=33, shoulder_rows=pattern
+            )
+            assert (result.get(target) == 0.38) == (not interrupted)

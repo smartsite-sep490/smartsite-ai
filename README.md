@@ -759,7 +759,7 @@ A view change, ambiguous return or timeout discards it. This short display
 heuristic does not establish who returned after a full occlusion.
 
 When shirts look similar or the foreground track changes number, a separate
-check requires one of two strips on the exposed side to retain stable contrast
+check requires an upper or lower strip on the exposed side to retain stable contrast
 at the same two or three heights through every missed frame. Each check
 can only remove sample positions. Alternating strips or pairs do not count.
 One or two established foreground obstructions must each have a unique
@@ -767,6 +767,9 @@ current match on every sample. Two obstructions must leave the same side
 visible. Merged boxes or an extra obstruction invalidate the match.
 Any other box covering the strip interrupts this check.
 A returning box must uniquely match the old geometry and both torso bands.
+During a gap both the foreground match and the exposed strip can stay
+eligible. When one loses support the other can still be used only if it was
+continuously supported from the first miss. Do not combine partial histories.
 Only the display number can return. Full occlusion provides no strip evidence.
 When a weak box spans two people and the front detection is missing, stable
 front geometry and matching image samples can veto that combined box only

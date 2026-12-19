@@ -163,24 +163,39 @@ def _shirt(
 
 
 _FLANK_COLUMNS = (0.35, 0.20, 0.65, 0.80)
+_FLANK_ROWS = ((0.55, 0.65, 0.75), (0.27, 0.37, 0.47))
+_FLANK_STRIPS = tuple((u, rows) for rows in _FLANK_ROWS for u in _FLANK_COLUMNS)
 
 
 def _flanks(frame: FrameEnvelope, box: NormalizedBoundingBox) -> tuple[int, ...]:
-    """Transient colour bands on both lower sides, without retaining pixels."""
+    """Transient colour bands on both sides of the torso, without retaining pixels."""
     width = (box.x2 - box.x1) * frame.width
     height = (box.y2 - box.y1) * frame.height
     if width < 64 or height < 140:
         return ()
     samples = []
-    for u in _FLANK_COLUMNS:
+    pixels = frame.payload
+    # Median of the centre and its four neighbours two pixels away.
+    # Compute the BGR byte strides once instead of building an offset list
+    # and generator per channel for each person on every frame.
+    vertical = 6 * frame.width
+    for u, rows in _FLANK_STRIPS:
         x = round(box.x1 * frame.width + u * width)
-        for v in (0.55, 0.65, 0.75):
+        for v in rows:
             y = round(box.y1 * frame.height + v * height)
-            offsets = [
-                3 * ((y + j) * frame.width + x + i)
-                for i, j in ((0, 0), (-2, 0), (2, 0), (0, -2), (0, 2))
-            ]
-            samples.extend(sorted(frame.payload[o + k] for o in offsets)[2] for k in range(3))
+            start = 3 * (y * frame.width + x)
+            for i in range(start, start + 3):
+                samples.append(
+                    sorted(
+                        (
+                            pixels[i],
+                            pixels[i - 6],
+                            pixels[i + 6],
+                            pixels[i - vertical],
+                            pixels[i + vertical],
+                        )
+                    )[2]
+                )
     return tuple(samples)
 
 
@@ -239,12 +254,13 @@ def _side_changed(
 def _covers_stripe(box: NormalizedBoundingBox, other: NormalizedBoundingBox, side: int) -> bool:
     # Include median radius and pixel rounding at the minimum 64 x 140 crop.
     w, h = box.x2 - box.x1, box.y2 - box.y1
-    x = box.x1 + _FLANK_COLUMNS[side // 9] * w
+    column, rows = _FLANK_STRIPS[side // 9]
+    x = box.x1 + column * w
     return (
         other.x1 <= x + 0.04 * w
         and other.x2 >= x - 0.04 * w
-        and other.y1 <= box.y1 + 0.77 * h
-        and other.y2 >= box.y1 + 0.53 * h
+        and other.y1 <= box.y1 + (rows[-1] + 0.02) * h
+        and other.y2 >= box.y1 + (rows[0] - 0.02) * h
     )
 
 
@@ -1047,7 +1063,9 @@ class IoUPersonTracker:
                 for tid, t in self._tracks.items()
                 if tid != rear.track_id and bounding_box_iou(old, t.detection.bounding_box) > 0.20
             ]
-            if rear.exposed is not None:
+            if rear.exposed is not None and (
+                rear.behind is None or len(neighbours) != 1 or neighbours[0] not in assigned
+            ):
                 self._bridge_exposed(frame, rear, people, assigned, retired, hidden, ())
                 continue
             if len(neighbours) == 2 and not rear.missed_frames:
@@ -1097,7 +1115,7 @@ class IoUPersonTracker:
                     for t in hidden
                 )
             ):
-                if not rear.missed_frames:
+                if not rear.missed_frames or rear.exposed is not None:
                     self._bridge_exposed(frame, rear, people, assigned, retired, hidden, (front,))
                 continue
             others = [
@@ -1106,12 +1124,27 @@ class IoUPersonTracker:
                 if j != i and bounding_box_iou(old, d.bounding_box) > 0.20
             ]
             if not others and rear.missed_frames < 3:
+                # Carry both proofs while available. Never start a second
+                # proof halfway through a gap or revive an interrupted one.
+                if (not rear.missed_frames or rear.exposed is not None) and self._bridge_exposed(
+                    frame,
+                    rear,
+                    people,
+                    assigned,
+                    retired,
+                    hidden,
+                    (front,),
+                    behind=front_id,
+                    lower_required=lower_required,
+                ):
+                    continue
                 if not rear.missed_frames:
                     retired.add(rear.track_id)
                 self._hidden += (
                     replace(
                         rear,
                         behind=front_id,
+                        exposed=None,
                         lower_required=lower_required,
                         missed_frames=rear.missed_frames + 1,
                         trace=None,
@@ -1176,9 +1209,18 @@ class IoUPersonTracker:
                         for tid, t in self._tracks.items()
                     )
                 ):
+                    if rear.exposed is not None and not any(
+                        k not in (i, j) and bounding_box_iou(d.bounding_box, box) > 0.20
+                        for k, d in enumerate(people)
+                    ):
+                        self._bridge_exposed(frame, rear, people, assigned, retired, hidden, ())
                     continue
                 self._tracks[rear.track_id] = replace(
-                    rear, behind=None, lower_required=False, rejoined_at=batch.captured_at
+                    rear,
+                    exposed=None,
+                    behind=None,
+                    lower_required=False,
+                    rejoined_at=batch.captured_at,
                 )
                 assigned[rear.track_id] = j
 
@@ -1191,6 +1233,9 @@ class IoUPersonTracker:
         retired: set[int],
         hidden: tuple[_MutableTrack, ...],
         neighbours: tuple[_MutableTrack, ...],
+        *,
+        behind: int | None = None,
+        lower_required: bool = False,
     ) -> bool:
         """Verify a continuously visible stripe independently of a neighbour ID."""
         old = rear.detection.bounding_box
@@ -1212,9 +1257,9 @@ class IoUPersonTracker:
             # Start with both columns on the exposed side. Once a column
             # loses support it cannot be reintroduced during this dropout.
             columns = tuple(
-                side
-                for side in (9, 0, 27, 18)
-                if all(side in ((9, 0) if anchor.x1 > old.x1 else (27, 18)) for anchor in anchors)
+                i * 9
+                for i, (column, _) in enumerate(_FLANK_STRIPS)
+                if all((column < 0.5) == (anchor.x1 > old.x1) for anchor in anchors)
             )
             columns_with_rows = tuple(
                 (side, 0b111)
@@ -1282,6 +1327,8 @@ class IoUPersonTracker:
                 replace(
                     rear,
                     exposed=(tuple(supported), tuple(people[i].bounding_box for i in fronts)),
+                    behind=behind,
+                    lower_required=lower_required,
                     missed_frames=rear.missed_frames + 1,
                     trace=None,
                 ),
@@ -1319,7 +1366,9 @@ class IoUPersonTracker:
             or max(abs(a - b) for a, b in zip(current[:6], rear.shirt[:6], strict=True)) > tolerance
         ):
             return False
-        self._tracks[rear.track_id] = replace(rear, exposed=None, rejoined_at=frame.captured_at)
+        self._tracks[rear.track_id] = replace(
+            rear, exposed=None, behind=None, lower_required=False, rejoined_at=frame.captured_at
+        )
         assigned[rear.track_id] = j
         return True
 

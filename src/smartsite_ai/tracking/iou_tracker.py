@@ -324,6 +324,62 @@ def _torso_difference(
     return color
 
 
+@dataclass(frozen=True, slots=True)
+class _Exposed:
+    anchors: tuple[NormalizedBoundingBox, ...]
+    strips: tuple[tuple[int, int], ...]
+    points: tuple[int, ...]
+
+
+# Byte offsets in _flanks. A sample can support the track only where it was
+# outside every other detection at the original position and on every miss.
+_FLANK_POINTS = tuple((u, v) for u, rows in _FLANK_STRIPS for v in rows)
+
+
+def _visible_points(
+    box: NormalizedBoundingBox,
+    obstacles: tuple[NormalizedBoundingBox, ...],
+    points: tuple[int, ...],
+) -> tuple[int, ...]:
+    w, h = box.x2 - box.x1, box.y2 - box.y1
+    visible = []
+    for offset in points:
+        u, v = _FLANK_POINTS[offset // 3]
+        x, y = box.x1 + u * w, box.y1 + v * h
+        if not any(
+            other.x1 - 0.04 * w <= x <= other.x2 + 0.04 * w
+            and other.y1 - 0.02 * h <= y <= other.y2 + 0.02 * h
+            for other in obstacles
+        ):
+            visible.append(offset)
+    return tuple(visible)
+
+
+def _persistent_points(
+    reference: tuple[int, ...], sampled: tuple[int, ...], points: tuple[int, ...]
+) -> tuple[int, ...]:
+    """Preserve contrast across the waist even when individual strips are plain."""
+    if not sampled or len(points) < 4:
+        return ()
+    stable = tuple(
+        i
+        for i in points
+        if max(reference[i : i + 3]) >= 16
+        and min(reference[i : i + 3]) < 240
+        and all(abs(reference[j] - sampled[j]) <= 24 for j in range(i, i + 3))
+    )
+    # At least two samples in each band, and distributed colour evidence.
+    half = len(reference) // 2
+    lower = sum(i < half for i in stable)
+    if min(lower, len(stable) - lower) < 2:
+        return ()
+    for channel in range(3):
+        values = sorted(reference[i + channel] for i in stable)
+        if values[-2] - values[1] >= 40:
+            return stable
+    return ()
+
+
 @dataclass(slots=True)
 class _MutableTrack:
     track_id: int
@@ -332,7 +388,7 @@ class _MutableTrack:
     upper: tuple[int, ...] = field(default=(), repr=False)
     lower: tuple[int, ...] = field(default=(), repr=False)
     flanks: tuple[int, ...] = field(default=(), repr=False)
-    exposed: tuple[tuple[tuple[int, int], ...], tuple[NormalizedBoundingBox, ...]] | None = None
+    exposed: _Exposed | None = None
     behind: int | None = None
     lower_required: bool = False
     rejoined_at: datetime | None = None
@@ -1249,10 +1305,13 @@ class IoUPersonTracker:
         ):
             return False
         if rear.exposed is None:
-            if not neighbours or any(
-                t.missed_frames or (len(neighbours) > 1 and len(t.history) < 3) for t in neighbours
-            ):
+            if not neighbours or any(t.missed_frames for t in neighbours):
                 return False
+            points = _visible_points(
+                old,
+                tuple(t.detection.bounding_box for t in self._tracks.values() if t is not rear),
+                tuple(range(0, len(rear.flanks), 3)),
+            )
             anchors = tuple(t.detection.bounding_box for t in neighbours)
             # Start with both columns on the exposed side. Once a column
             # loses support it cannot be reintroduced during this dropout.
@@ -1269,8 +1328,15 @@ class IoUPersonTracker:
                     for t in self._tracks.values()
                 )
             )
+            if len(neighbours) > 1 and any(len(t.history) < 3 for t in neighbours):
+                # A recently acquired obstruction cannot support a single stripe.
+                columns_with_rows = ()
         else:
-            columns_with_rows, anchors = rear.exposed
+            columns_with_rows, anchors, points = (
+                rear.exposed.strips,
+                rear.exposed.anchors,
+                rear.exposed.points,
+            )
         # Require a unique current box for every original obstruction. Never
         # interpret a merged obstruction or an extra neighbour as the return.
         close = [i for i, d in enumerate(people) if bounding_box_iou(old, d.bounding_box) > 0.2]
@@ -1316,7 +1382,9 @@ class IoUPersonTracker:
             colours = [rear.flanks[side + r * 3 : side + r * 3 + 3] for r in rows]
             if max(max(channel) - min(channel) for channel in zip(*colours, strict=True)) >= 32:
                 supported.append((side, sum(1 << r for r in rows)))
-        if not supported:
+        obstacles = tuple(d.bounding_box for j, d in enumerate(people) if j not in close)
+        points = _persistent_points(rear.flanks, sampled, _visible_points(old, obstacles, points))
+        if not supported and not points:
             return False
         if not close:
             if rear.missed_frames >= 3:
@@ -1326,7 +1394,9 @@ class IoUPersonTracker:
             self._hidden += (
                 replace(
                     rear,
-                    exposed=(tuple(supported), tuple(people[i].bounding_box for i in fronts)),
+                    exposed=_Exposed(
+                        tuple(people[i].bounding_box for i in fronts), tuple(supported), points
+                    ),
                     behind=behind,
                     lower_required=lower_required,
                     missed_frames=rear.missed_frames + 1,
@@ -1342,16 +1412,27 @@ class IoUPersonTracker:
             or j in assigned.values()
             or people[j].confidence < 0.5
             or overlap < 0.8
+            # The old crop can miss a new neighbour at the returning position.
+            # Only the original, uniquely matched obstructions are exempt.
+            or any(
+                k != j and k not in fronts and bounding_box_iou(box, other.bounding_box) > 0.20
+                for k, other in enumerate(people)
+            )
             or any(
                 bounding_box_iou(box, t.detection.bounding_box) > 0.65
                 for t in self._tracks.values()
             )
-            or not any(
-                not any(
-                    k != j and _covers_stripe(box, d.bounding_box, side)
-                    for k, d in enumerate(people)
-                )
-                for side, _ in supported
+        ):
+            return False
+        stripe_matches = any(
+            not any(_covers_stripe(box, other, side) for other in obstacles)
+            for side, _ in supported
+        )
+        if not stripe_matches and not (
+            rear.missed_frames >= 2
+            and points
+            and _persistent_points(
+                rear.flanks, _flanks(frame, box), _visible_points(box, obstacles, points)
             )
         ):
             return False

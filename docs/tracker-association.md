@@ -63,3 +63,19 @@ The option delays admission and can miss brief real people; persistent false
 detections can still confirm. No runtime profile enables it automatically. A
 reviewed profile and bounded physical/crowd/latency evaluation are required before
 operational adoption; synthetic tests alone do not establish an accuracy gain.
+
+## Short occlusions in the motion-aware tracker
+
+When a person drops out behind known neighbours, the tracker can retain
+a display ID using visible samples from the same source frames. The extra
+two-band path needs at least two stable, exposed samples in each band with
+distributed contrast. Samples that become covered or inconsistent cannot
+re-enter during that gap. Both the old box and the returning position must
+be free from additional competing neighbours. A matching foreground strip
+alone cannot restore the ID.
+
+No person box is emitted for the hidden track during the gap. A recovered
+number begins a fresh subject segment without a predecessor. It cannot
+provide worker identity, permission or prior PPE evidence. Compare links
+between boxes when replaying reordered detections. The initial numeric ID
+assignment can legitimately change with input order.

@@ -314,7 +314,7 @@ def _load_realtime_stack(
     if configuration.camera_external_id != settings.realtime_camera_external_id:
         raise ValueError("realtime camera id does not match the region configuration")
     pipeline = Mf05Mf06Pipeline(
-        tracker=IoUPersonTracker(max_missed_frames=1, require_motion_after_dropout=True),
+        tracker=IoUPersonTracker(require_motion_after_dropout=True),
         ppe=PpePipeline(),
         zones=RestrictedZonePipeline(),
         ppe_region_id=settings.realtime_ppe_region_id,

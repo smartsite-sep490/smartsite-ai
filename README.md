@@ -724,17 +724,49 @@ held-out splits, and integrated PPE/event measurements.
 
 ### Brief tracking interruptions
 
-After three strong observations of one isolated moving person, a single empty
-frame can retain the numeric overlay ID on return when ordinary IoU matching
-fails. The return must follow the measured movement within 500 ms. In live
-workers, overlap alone cannot restore an ID. Both consecutive centre shifts must agree in direction on at least one axis
-and each must project beyond the stationary tolerance on that axis.
-If the old centre still fits
-inside the predicted tolerance on both axes, start a new ID. This trades
-numeric continuity for stationary subjects for safer reassociation. No box is
-emitted during absence. Evidence starts a fresh segment on return. A track
-ID supplies neither a name nor access rights. The stricter multi-frame
-admission mode continues to retire tracks immediately on a missed frame.
+Workers reject overlap alone after a missed detection. For an isolated
+moving person, two consistent displacements from three strong observations
+can bridge one empty frame within 500 ms. With exact source frames, separate
+visual checks can preserve a display ID when a torso stays visible. Small
+silhouettes require continuous support through every miss (at most three
+misses, or six for distant silhouettes). A failed return must not compete
+with its replacement in the next frame. The tracker emits no box during
+absence. Each return begins a new evidence segment. A numeric ID carries
+neither identity nor permission. Multi-frame admission still retires a
+track immediately on a miss.
+
+An unrelated merge cannot erase a continuously visible small silhouette.
+The visual return is checked while ambiguous prior owners can still veto it.
+For consecutive high-rate frames, a close rival can be distinguished using
+two stable, contrasting torso bands. In a small box with one established
+owner, a weak duplicate truncating only the legs can be dropped before
+association. These are display continuity heuristics. Review close groups
+on labelled footage before making claims about ID switches or person recall.
+
+For live motion-gated tracking at the default overlap and miss settings, a
+stable pair can also bridge up to three missing proposals over at most 400 ms.
+For three misses or slower sampling, both torso bands must agree with
+the returning subject. Ambiguous matches expire without a prediction.
+The same foreground neighbour must remain independently matched. A single
+return must agree with the prior crop and be visually distinct from that
+neighbour. A third neighbour overlapping the new crop can veto the return
+even if it barely overlaps the old crop. For large crops, a match in the upper torso cannot restore a
+display number if all three lower samples strongly contradict the prior crop.
+The first miss ends the evidence segment. During the gap the
+hidden number cannot compete for visible detections or generate a box.
+A view change, ambiguous return or timeout discards it. This short display
+heuristic does not establish who returned after a full occlusion.
+
+During live visual tracking, a near-stationary rear box can survive a brief
+central obstruction when its exposed side stays distinctive at three heights.
+This requires one independently matched neighbour and an unambiguous box.
+An established, separately matched passer entirely above the torso samples
+in both frames does not count as a competing torso.
+The tracker rejects this fallback when another person's box covers the
+sampled patch in either frame, even if the two full boxes barely overlap.
+The comparison uses transient colour samples. A missing box still ends the
+evidence segment, even if a later frame recovers the same display number.
+Display continuity is never proof of identity or access.
 
 ## Reviewed frame-level Person count metrics
 

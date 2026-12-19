@@ -1,7 +1,8 @@
 """Small deterministic IoU tracker for the technical pipeline boundary."""
 
 from collections import Counter
-from dataclasses import dataclass
+from collections.abc import Collection, Iterator, Mapping
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from math import isfinite
 from typing import Final
@@ -12,9 +13,11 @@ from smartsite_ai.inference.models import (
     NormalizedBoundingBox,
     NormalizedDetection,
 )
+from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.tracking.continuity import FrameContinuityPolicy
 from smartsite_ai.tracking.models import TrackedFrame, TrackedPerson
 from smartsite_ai.tracking.segment_lifecycle import SegmentLifecycle, SegmentLifecycleState
+from smartsite_ai.tracking.torso_trace import TorsoTrace
 
 _DEFAULT_PERSON_CLASS_NAMES: Final[frozenset[str]] = frozenset({"person"})
 
@@ -33,13 +36,226 @@ def bounding_box_iou(first: NormalizedBoundingBox, second: NormalizedBoundingBox
     return intersection / (first_area + second_area - intersection)
 
 
+def _competes(
+    other: NormalizedDetection,
+    reference: NormalizedBoundingBox,
+    other_color: tuple[int, ...],
+    age: float,
+    overlap: float,
+    confidence: float,
+    bands: tuple[tuple[int, ...], tuple[int, ...]],
+) -> bool:
+    rival = bounding_box_iou(other.bounding_box, reference)
+    if age > 0.05 or rival < 0.60:
+        return rival >= 0.60
+    if rival >= overlap - 0.15:
+        return True
+    weak = other.confidence < 0.4 and confidence - other.confidence >= 0.22
+    if weak and rival < overlap - 0.20 or overlap >= 0.90 and rival < overlap - 0.30:
+        return False
+    # A stable upper AND lower band can separate moderately contrasting
+    # neighbours. Reject if either band drifts or the rival resembles either frame.
+    if (
+        overlap >= 0.92
+        and min(map(len, (*bands, other_color))) >= 6
+        and max(abs(bands[0][k] - bands[1][k]) for k in range(6)) <= 12
+        and all(
+            max(abs(other_color[k] - band[k]) for k in channels) >= 36
+            for band in bands
+            for channels in (range(3), range(3, 6))
+        )
+    ):
+        return False
+    # A nearly coincident crop can be rejected only if both frames
+    # distinguish the competing torso from the stable one.
+    return not (
+        overlap >= 0.85
+        and other_color
+        and all(
+            max(abs(x - y) for x, y in zip(other_color[:3], band[:3], strict=True)) >= 60
+            for band in bands
+        )
+    )
+
+
+def _nested_fragment(part: NormalizedDetection, whole: NormalizedDetection) -> bool:
+    """Two weak proposals sharing the same crown and silhouette at different crop heights."""
+    if part.confidence > 0.46 or part.confidence > whole.confidence + 0.08:
+        return False
+    a, b = part.bounding_box, whole.bounding_box
+    w, h = b.x2 - b.x1, b.y2 - b.y1
+    if (
+        (min(a.x2, b.x2) > 0.999 or max(a.x1, b.x1) < 0.001)
+        and w < 0.06
+        and 0.45 * w < a.x2 - a.x1 < 0.8 * w
+        and whole.confidence >= part.confidence + 0.20
+        and (
+            (part.confidence < 0.35 and max(abs(a.y1 - b.y1), abs(a.y2 - b.y2)) < 0.10 * h)
+            or (
+                whole.confidence >= 0.7
+                and part.confidence < 0.4
+                and abs(a.y1 - b.y1) < 0.03 * h
+                and 0.55 * h < a.y2 - a.y1 < 1.05 * h
+            )
+        )
+    ):
+        return True
+    return (
+        abs(a.y1 - b.y1) <= 0.04 * h
+        and 0.36 * h <= a.y2 - a.y1 <= 0.68 * h
+        and max(abs(a.x1 - b.x1), abs(a.x2 - b.x2)) <= 0.22 * w
+        and abs(a.x1 + a.x2 - b.x1 - b.x2) <= 0.30 * w
+    )
+
+
+def _body_band(
+    frame: FrameEnvelope, box: NormalizedBoundingBox, *, upper: bool = False
+) -> tuple[int, ...]:
+    """Transient torso or lower-body colour when the opposite edge is clipped."""
+    x = (box.x1 + box.x2) * frame.width / 2
+    y = box.y2 * frame.height
+    w = (box.x2 - box.x1) * frame.width
+    h = (box.y2 - box.y1) * frame.height
+    if w < 13 or h < 26 or h > frame.height * 0.3:
+        return ()
+    rows = (0.60, 0.78, 0.95, 1.12)
+    if upper:
+        y = box.y1 * frame.height
+        rows = (-0.85, -1.0, -1.15, -1.25)
+    offsets = [
+        3 * (int(y - max(-0.87 * h, min(h * 0.48, w * dy))) * frame.width + int(x + w * dx))
+        for dx in (-0.25, -0.15, 0, 0.15, 0.25)
+        for dy in rows
+    ]
+    # The lower quartile limits contamination by bright background between legs.
+    return tuple(sorted(frame.payload[i + k] for i in offsets)[4] for k in range(3))
+
+
+def _shirt(
+    frame: FrameEnvelope, box: NormalizedBoundingBox, *, center: float = 0.5
+) -> tuple[int, ...]:
+    """Transient median BGR at the torso center, never a crop or face descriptor."""
+    width = (box.x2 - box.x1) * frame.width
+    height = (box.y2 - box.y1) * frame.height
+    if width < 10 or height < 32:
+        return ()
+    rows = (0.28, 0.33, 0.38)
+    offsets = [
+        3
+        * (
+            int(box.y1 * frame.height + height * r) * frame.width
+            + int(box.x1 * frame.width + width * c)
+        )
+        for r in rows
+        for c in ((0.4, 0.5, 0.6) if center == 0.5 else (center - 0.05, center, center + 0.05))
+    ]
+    core = tuple(sorted(frame.payload[i + k] for i in offsets)[4] for k in range(3))
+    if height < 120:
+        return core
+    lower = [i + 3 * frame.width * int(0.16 * height) for i in offsets]
+    bands = core + tuple(sorted(frame.payload[i + k] for i in lower)[4] for k in range(3))
+    if width < 48:
+        return bands
+    # If one side disappears, the next center can fall on either third.
+    for shift in (-int(width / 6), int(width / 6)):
+        bands += tuple(sorted(frame.payload[i + 3 * shift + k] for i in lower)[4] for k in range(3))
+    return bands
+
+
+def _flanks(frame: FrameEnvelope, box: NormalizedBoundingBox) -> tuple[int, ...]:
+    """Transient colour bands on both lower sides, without retaining pixels."""
+    width = (box.x2 - box.x1) * frame.width
+    height = (box.y2 - box.y1) * frame.height
+    if width < 64 or height < 140:
+        return ()
+    samples = []
+    for u in (0.35, 0.20, 0.65, 0.80):
+        x = round(box.x1 * frame.width + u * width)
+        for v in (0.55, 0.65, 0.75):
+            y = round(box.y1 * frame.height + v * height)
+            offsets = [
+                3 * ((y + j) * frame.width + x + i)
+                for i, j in ((0, 0), (-2, 0), (2, 0), (0, -2), (0, 2))
+            ]
+            samples.extend(sorted(frame.payload[o + k] for o in offsets)[2] for k in range(3))
+    return tuple(samples)
+
+
+def _covers_flank(box: NormalizedBoundingBox, other: NormalizedBoundingBox, start: int) -> bool:
+    """Check the whole sample patch, even for neighbours with tiny overall IoU."""
+    # Cover rounding and the two-pixel median radius at the minimum 64x140 size.
+    left, right = (0.16, 0.39) if start == 0 else (0.61, 0.84)
+    w, h = box.x2 - box.x1, box.y2 - box.y1
+    return (
+        other.x1 <= box.x1 + right * w
+        and other.x2 >= box.x1 + left * w
+        and other.y1 <= box.y1 + 0.77 * h
+        and other.y2 >= box.y1 + 0.53 * h
+    )
+
+
+def _torso_difference(
+    old: NormalizedBoundingBox,
+    box: NormalizedBoundingBox,
+    previous: tuple[int, ...],
+    current: tuple[int, ...],
+    iou: float,
+    confidence: float,
+) -> int:
+    """Compare corresponding torso bands only when the crop geometry supports it."""
+    color = max(
+        (abs(a - b) for a, b in zip(previous[:3], current[:3], strict=False)),
+        default=256,
+    )
+    # Legs coming back into view shift the sampled rows. Require
+    # stable upper and side edges before using the lower band.
+    width = old.x2 - old.x1
+    left, right = abs(box.x1 - old.x1), abs(box.x2 - old.x2)
+    extended = (
+        iou >= 0.70
+        and max(left, right) < 0.1 * width
+        and abs(old.y1 - box.y1) < 0.04 * (old.y2 - old.y1)
+        and box.y2 - old.y2 > 0.15 * (old.y2 - old.y1)
+        and confidence >= 0.5
+    )
+    if (iou >= 0.88 or extended) and len(previous) >= 6 and len(current) >= 6:
+        # A raised arm may hide one band on an otherwise stationary torso.
+        lower = max(abs(a - b) for a, b in zip(previous[3:6], current[3:6], strict=True))
+        if lower <= 24:
+            color = min(lower, color)
+    # A side occlusion can move the observed center to the old left/right third.
+    # Compare only the still-visible side, never whichever color is closer.
+    if (
+        len(previous) == 12
+        and len(current) >= 6
+        and iou >= 0.60
+        and 0.60 * width <= box.x2 - box.x1 <= 0.76 * width
+        and min(left, right) < 0.08 * width
+        and max(abs(box.y1 - old.y1), abs(box.y2 - old.y2)) < 0.06 * (old.y2 - old.y1)
+        and confidence >= 0.60
+    ):
+        side = previous[6:9] if left < right else previous[9:12]
+        delta = max(abs(a - b) for a, b in zip(side, current[3:6], strict=True))
+        if delta <= 24:
+            color = min(delta, color)
+    return color
+
+
 @dataclass(slots=True)
 class _MutableTrack:
     track_id: int
     detection: NormalizedDetection
+    shirt: tuple[int, ...] = field(default=(), repr=False)
+    upper: tuple[int, ...] = field(default=(), repr=False)
+    lower: tuple[int, ...] = field(default=(), repr=False)
+    flanks: tuple[int, ...] = field(default=(), repr=False)
+    behind: int | None = None
+    rejoined_at: datetime | None = None
     missed_frames: int = 0
     confirmation_streak: int = 0
     confirmed: bool = False
+    trace: TorsoTrace | None = None
+    history: tuple[tuple[datetime, NormalizedBoundingBox], ...] = ()
     motion: tuple[tuple[datetime, NormalizedBoundingBox], ...] = ()
 
     def predicts(self, captured_at: datetime, box: NormalizedBoundingBox) -> bool:
@@ -87,6 +303,18 @@ class _MutableTrack:
 
 
 @dataclass(frozen=True, slots=True)
+class _ClippedMotion:
+    owner: int
+    at: datetime
+    x: float
+    top: float
+    velocity: float
+    width: float
+    height: float
+    band: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class IoUTrackerState:
     source_key: tuple[str, UUID] | None
     camera_external_id: str | None
@@ -95,6 +323,9 @@ class IoUTrackerState:
     next_track_id: int
     tracks: tuple[_MutableTrack, ...]
     segments: SegmentLifecycleState
+    dormant: tuple[_MutableTrack, ...] = ()
+    clipped: _ClippedMotion | None = None
+    hidden: tuple[_MutableTrack, ...] = ()
 
 
 class IoUPersonTracker:
@@ -109,12 +340,12 @@ class IoUPersonTracker:
         *,
         iou_threshold: float = 0.3,
         max_missed_frames: int = 2,
-        require_motion_after_dropout: bool = False,
         person_class_names: frozenset[str] | set[str] = _DEFAULT_PERSON_CLASS_NAMES,
         max_segment_gap: timedelta | None = None,
         association_iou_margin: float | None = None,
         new_track_confidence: float | None = None,
         new_track_confirmation_frames: int = 1,
+        require_motion_after_dropout: bool = False,
         continuity_policy: FrameContinuityPolicy | None = None,
     ) -> None:
         if not 0.0 <= iou_threshold <= 1.0:
@@ -144,10 +375,10 @@ class IoUPersonTracker:
 
         self._iou_threshold = iou_threshold
         self._max_missed_frames = max_missed_frames
-        self._require_motion_after_dropout = require_motion_after_dropout
         self._association_iou_margin = association_iou_margin
         self._new_track_confidence = new_track_confidence
         self._confirmation_frames = new_track_confirmation_frames
+        self._require_motion_after_dropout = require_motion_after_dropout
         self._person_class_names = normalized_names
         self._source_key: tuple[str, UUID] | None = None
         self._camera_external_id: str | None = None
@@ -155,6 +386,9 @@ class IoUPersonTracker:
         self._view_revision: int | None = None
         self._next_track_id = 1
         self._tracks: dict[int, _MutableTrack] = {}
+        self._clipped: _ClippedMotion | None = None
+        self._dormant: tuple[_MutableTrack, ...] = ()
+        self._hidden: tuple[_MutableTrack, ...] = ()
         self._segments = SegmentLifecycle(
             max_segment_gap=max_segment_gap, continuity_policy=continuity_policy
         )
@@ -167,18 +401,11 @@ class IoUPersonTracker:
             last_sequence=self._last_sequence,
             view_revision=self._view_revision,
             next_track_id=self._next_track_id,
-            tracks=tuple(
-                _MutableTrack(
-                    track_id=track.track_id,
-                    detection=track.detection,
-                    missed_frames=track.missed_frames,
-                    confirmation_streak=track.confirmation_streak,
-                    confirmed=track.confirmed,
-                    motion=track.motion,
-                )
-                for track in self._tracks.values()
-            ),
+            tracks=tuple(replace(track) for track in self._tracks.values()),
             segments=self._segments.checkpoint_state(),
+            dormant=self._dormant,
+            clipped=self._clipped,
+            hidden=self._hidden,
         )
 
     def restore_state(self, state: IoUTrackerState) -> None:
@@ -187,22 +414,31 @@ class IoUPersonTracker:
         self._last_sequence = state.last_sequence
         self._view_revision = state.view_revision
         self._next_track_id = state.next_track_id
-        self._tracks = {
-            track.track_id: _MutableTrack(
-                track_id=track.track_id,
-                detection=track.detection,
-                missed_frames=track.missed_frames,
-                confirmation_streak=track.confirmation_streak,
-                confirmed=track.confirmed,
-                motion=track.motion,
-            )
-            for track in state.tracks
-        }
+        self._tracks = {track.track_id: replace(track) for track in state.tracks}
+        self._dormant = state.dormant
+        self._clipped = state.clipped
+        self._hidden = state.hidden
         self._segments.restore_state(state.segments)
 
-    def update(self, batch: DetectionBatch, *, view_revision: int | None = None) -> TrackedFrame:
+    def update(
+        self,
+        batch: DetectionBatch,
+        *,
+        view_revision: int | None = None,
+        source_frame: FrameEnvelope | None = None,
+    ) -> TrackedFrame:
         """Associate the person detections in ``batch`` with existing tracks."""
 
+        if source_frame is not None and (
+            source_frame.width != batch.frame_width
+            or source_frame.height != batch.frame_height
+            or source_frame.stream_id != batch.stream_id
+            or source_frame.session_id != batch.session_id
+            or source_frame.camera_external_id != batch.camera_external_id
+            or source_frame.captured_at != batch.captured_at
+            or source_frame.sequence_number != batch.sequence_number
+        ):
+            raise ValueError("Visual tracking requires the exact source frame")
         if view_revision is not None and (
             type(view_revision) is not int or not 1 <= view_revision <= 9_007_199_254_740_991
         ):
@@ -218,54 +454,199 @@ class IoUPersonTracker:
                 "Detection batches must be supplied in strictly increasing sequence order"
             )
 
-        boundary = self._segments.discontinuity_reason(batch, view_revision=view_revision)
-        # Overlay history uses numeric IDs. A geometry or detector change
-        # must retire these IDs even for single-frame admission. Ordinary
-        # sampling gaps retain the configured legacy re-association policy.
-        if boundary in ("VIEW_CHANGE", "PROFILE_CHANGE") or (
-            self._confirmation_frames > 1 and boundary is not None
-        ):
+        if self._view_revision != view_revision:
+            # Keep the allocation counter: old IDs must not resurrect in this session.
             self._tracks.clear()
         self._view_revision = view_revision
+        gap = self._segments.discontinuity_reason(batch, view_revision=view_revision)
+        if gap in ("PROFILE_CHANGE", "VIEW_CHANGE") or (gap and self._confirmation_frames > 1):
+            # Downstream temporal gates key numeric IDs, so never reuse one across a gap.
+            self._tracks.clear()
 
         person_detections = tuple(
             detection
             for detection in batch.detections
             if detection.class_name.casefold() in self._person_class_names
         )
+        dormant, self._dormant = self._dormant, ()
+        if gap or source_frame is None:
+            dormant = ()
+            for track in self._tracks.values():
+                track.trace = None
+                track.rejoined_at = None
+                track.shirt = ()
+                track.lower = ()
+                track.upper = ()
+                track.flanks = ()
+        visual_pairs = (
+            source_frame is not None
+            and self._new_track_confidence is None
+            and self._association_iou_margin is None
+            and self._confirmation_frames == 1
+        )
+        if visual_pairs:
+            person_detections = tuple(
+                d
+                for d in person_detections
+                if not any(
+                    _nested_fragment(d, other)
+                    or (not gap and self._duplicate_of_stable_person(d, other))
+                    for other in person_detections
+                )
+            )
+            if (
+                not gap
+                and len(person_detections) >= 3
+                and len(self._tracks) + len(self._hidden) >= 2
+            ):
+                person_detections = self._without_composites(
+                    person_detections, batch.captured_at, source_frame
+                )
+        shirts = [
+            _shirt(source_frame, d.bounding_box) if source_frame and visual_pairs else ()
+            for d in person_detections
+        ]
         # Only bridge a single empty frame in an isolated scene. Never predict
         # boxes on absent frames or extend the retired subject segment.
         isolated = len(self._tracks) == 1 and len(person_detections) <= 1
         strong_motion_sample = bool(person_detections) and person_detections[0].confidence >= max(
             0.5, self._new_track_confidence or 0.0
         )
-        if boundary is not None or not isolated or (person_detections and not strong_motion_sample):
+        if gap is not None or not isolated or (person_detections and not strong_motion_sample):
             for prior in self._tracks.values():
                 prior.motion = ()
         assignments, retired_track_ids = self._associate(person_detections)
         # Keep all candidates during association so a competing box cannot
         # become unique by deletion. Never restore a missing owner by overlap
         # alone when another person could have taken the same position.
+        rejected_returns: set[int] = set()
         if not isolated or self._require_motion_after_dropout:
             for track_id, prior in self._tracks.items():
                 if prior.missed_frames:
-                    assignments.pop(track_id, None)
-                    if not isolated:
+                    if assignments.pop(track_id, None) is not None:
+                        rejected_returns.add(track_id)
+                    if not isolated and not visual_pairs:
                         retired_track_ids.add(track_id)
+        # A hidden number is eligible only for the next verified pair. Even a
+        # unique IoU match must not reclaim it after a failed return.
+        pending = {tid for tid, tr in self._tracks.items() if tr.behind is not None}
+        if (
+            source_frame is not None
+            and visual_pairs
+            and not gap
+            and retired_track_ids
+            and self._iou_threshold == 0.3
+        ):
+            self._clipped_crossing(
+                source_frame, person_detections, shirts, retired_track_ids, assignments
+            )
+        for tid in pending:
+            if self._tracks[tid].behind is not None:
+                assignments.pop(tid, None)
+                retired_track_ids.add(tid)
+        display_only: set[int] = set()
+        if (
+            source_frame is not None
+            and visual_pairs
+            and not gap
+            and self._require_motion_after_dropout
+            and self._iou_threshold == 0.3
+        ):
+            display_only = self._sparse_nested_pairs(
+                source_frame, batch, person_detections, shirts, assignments, retired_track_ids
+            )
+        if visual_pairs and not gap and retired_track_ids:
+            recovered = self._close_groups(
+                batch, person_detections, shirts, retired_track_ids, assignments, display_only
+            )
+            retired_track_ids.difference_update(recovered)
+            assignments.update(recovered)
         if isolated and strong_motion_sample and not assignments and not retired_track_ids:
             sole = next(iter(self._tracks.values()))
             if sole.predicts(batch.captured_at, person_detections[0].bounding_box):
                 assignments[sole.track_id] = 0
+        if (
+            source_frame
+            and visual_pairs
+            and self._require_motion_after_dropout
+            and not gap
+            and retired_track_ids
+        ):
+            self._retain_exposed_side(
+                source_frame, person_detections, assignments, retired_track_ids
+            )
+        # Retire the evidence segment on the first miss. Only the display number
+        # can return, after independent checks on the same foreground neighbour.
+        hidden, self._hidden = self._hidden, ()
+        if (
+            visual_pairs
+            and not gap
+            and self._require_motion_after_dropout
+            and self._iou_threshold == 0.3
+            and self._max_missed_frames == 2
+            and (hidden or len(assignments) < len(self._tracks))
+        ):
+            self._bridge_hidden(
+                batch, person_detections, shirts, assignments, retired_track_ids, hidden
+            )
+        # A merge elsewhere must not erase an independent visual trace.
+        # Check before deletion so ambiguous former owners still veto nearby returns.
+        if retired_track_ids and source_frame and dormant:
+            self._resume_visible(source_frame, dormant, person_detections, assignments)
         for track_id in retired_track_ids:
             del self._tracks[track_id]
+        if not retired_track_ids:
+            if visual_pairs and not gap:
+                self._resume_clipped(batch, person_detections, shirts, assignments)
+            if source_frame and visual_pairs and not gap and self._iou_threshold == 0.3:
+                self._resume_upper_band(source_frame, person_detections, assignments)
+                self._resume_lower_band(source_frame, person_detections, assignments)
+            if not gap and (
+                not any(t.missed_frames for t in self._tracks.values())
+                or (isolated and strong_motion_sample and not self._require_motion_after_dropout)
+            ):
+                self._resume_isolated(batch, person_detections, assignments)
+            if source_frame and dormant:
+                self._resume_visible(source_frame, dormant, person_detections, assignments)
+        if gap or retired_track_ids or not visual_pairs or source_frame is None:
+            self._clipped = None
+        elif self._clipped is not None:
+            self._crossing_return(source_frame, person_detections, assignments)
+        # A rejected overlap gets one chance at independent visual or
+        # motion support. Do not leave a stale rival beside the replacement.
+        for tid in rejected_returns.difference(assignments):
+            self._tracks.pop(tid, None)
+        verified_returns = {t.track_id for t in dormant if t.track_id in assignments}
         matched_detection_indexes = set(assignments.values())
 
         for track_id, track in tuple(self._tracks.items()):
             detection_index = assignments.get(track_id)
             if detection_index is None:
+                if self._clipped and self._clipped.owner == track_id:
+                    # Keep only the motion evidence. A stale box must never win IoU.
+                    del self._tracks[track_id]
+                    continue
                 track.missed_frames += 1
+                if track.trace and source_frame:
+                    trace = track.trace.advance(source_frame)
+                    if trace and any(
+                        trace.near(source_frame, d.bounding_box) for d in person_detections
+                    ):
+                        trace = None
+                    track.trace = trace
+                    # A just-recovered track has no reliable velocity yet. Route
+                    # another dropout through the visual gate, never stale IoU.
+                    # Live visual tracks need continuous silhouette support
+                    # from the first miss. Never fall back to overlap if it breaks.
+                    if self._require_motion_after_dropout or len(track.history) == 1:
+                        if trace:
+                            self._dormant += (track,)
+                        del self._tracks[track_id]
+                        continue
+                    if trace and track.missed_frames == 3:
+                        self._dormant += (track,)
                 if (
-                    not isolated
+                    (not isolated and not visual_pairs)
                     or self._confirmation_frames > 1
                     or track.missed_frames > self._max_missed_frames
                 ):
@@ -275,6 +656,38 @@ class IoUPersonTracker:
             if track.missed_frames:
                 track.motion = ()
             track.detection = person_detections[detection_index]
+            track.shirt = shirts[detection_index]
+            track.flanks = (
+                _flanks(source_frame, track.detection.bounding_box)
+                if source_frame and visual_pairs and self._require_motion_after_dropout
+                else ()
+            )
+            track.upper = (
+                _body_band(source_frame, track.detection.bounding_box, upper=True)
+                if visual_pairs and source_frame
+                else ()
+            )
+            track.lower = (
+                _body_band(source_frame, track.detection.bounding_box)
+                if visual_pairs and source_frame
+                else ()
+            )
+            prior = () if track.missed_frames else track.history[-2:]
+            track.history = (*prior, (batch.captured_at, track.detection.bounding_box))
+            if track_id not in verified_returns:
+                track.trace = None
+            if (
+                source_frame
+                and len(track.history) == 3
+                and self._max_missed_frames == 2
+                and self._confirmation_frames == 1
+            ):
+                trace = TorsoTrace.start(source_frame, track.detection.bounding_box)
+                if trace and not any(
+                    j != detection_index and trace.near(source_frame, d.bounding_box)
+                    for j, d in enumerate(person_detections)
+                ):
+                    track.trace = trace
             track.missed_frames = 0
             if not track.confirmed:
                 strong = (
@@ -300,11 +713,25 @@ class IoUPersonTracker:
             self._tracks[track_id] = _MutableTrack(
                 track_id=track_id,
                 detection=detection,
+                shirt=shirts[detection_index],
                 confirmation_streak=1,
                 confirmed=self._confirmation_frames == 1,
+                history=((batch.captured_at, detection.bounding_box),),
             )
             new_track_ids.add(track_id)
 
+        # Discard both paths if two unseen silhouettes converge, even if
+        # they separate again before the detector produces a new box.
+        if len(self._dormant) > 1:
+            self._dormant = tuple(
+                t
+                for t in self._dormant
+                if t.trace
+                and not any(
+                    other is not t and other.trace and t.trace.conflicts(other.trace)
+                    for other in self._dormant
+                )
+            )
         if len(self._tracks) == len(person_detections) == 1 and strong_motion_sample:
             sole = next(iter(self._tracks.values()))
             if sole.confirmed and not sole.missed_frames:
@@ -326,8 +753,1463 @@ class IoUPersonTracker:
                 batch=batch, persons=current_persons, provisional_persons=provisional_persons
             ),
             view_revision=view_revision,
-            ambiguous_track_ids=retired_track_ids,
+            ambiguous_track_ids=retired_track_ids | display_only,
         )
+
+    def _retain_exposed_side(
+        self,
+        frame: FrameEnvelope,
+        people: tuple[NormalizedDetection, ...],
+        assigned: dict[int, int],
+        retired: set[int],
+    ) -> None:
+        """Only rescue a stationary rear crop beside an independently matched person."""
+        accepted = {}
+        for tid in retired:
+            t = self._tracks[tid]
+            if not t.flanks or len(t.history) != 3 or t.missed_frames or t.behind is not None:
+                continue
+            if not 0 < (frame.captured_at - t.history[-1][0]).total_seconds() <= 0.05:
+                continue
+            old = t.detection.bounding_box
+            if any(bounding_box_iou(old, b) < 0.85 for _, b in t.history):
+                continue
+            # An independently tracked passer above the first torso sample
+            # in both frames cannot contribute pixels to this association.
+            top = old.y1 + 0.28 * (old.y2 - old.y1)
+            above = {
+                k: j
+                for k, j in assigned.items()
+                if self._tracks[k].detection.bounding_box.y2 < top
+                and people[j].bounding_box.y2 < top
+                and bounding_box_iou(old, self._tracks[k].detection.bounding_box) > 0.20
+                and len(self._tracks[k].history) == 3
+                and not self._tracks[k].missed_frames
+                and bounding_box_iou(self._tracks[k].detection.bounding_box, people[j].bounding_box)
+                >= 0.85
+            }
+            rivals = [
+                k
+                for k, r in self._tracks.items()
+                if k != tid
+                and k not in above
+                and bounding_box_iou(old, r.detection.bounding_box) > 0.20
+            ]
+            if len(rivals) != 1 or rivals[0] not in assigned:
+                continue
+            front = people[assigned[rivals[0]]].bounding_box
+            candidates = [
+                j
+                for j, p in enumerate(people)
+                if j != assigned[rivals[0]]
+                and j not in above.values()
+                and bounding_box_iou(old, p.bounding_box) > 0.20
+            ]
+            if len(candidates) != 1 or candidates[0] in assigned.values():
+                continue
+            i = candidates[0]
+            box = people[i].bounding_box
+            if (
+                min(t.detection.confidence, people[i].confidence) < 0.40
+                or bounding_box_iou(old, box) < 0.93
+            ):
+                continue
+            if above and any(
+                max(self._tracks[k].detection.bounding_box.y2, people[j].bounding_box.y2)
+                >= box.y1 + 0.28 * (box.y2 - box.y1)
+                for k, j in above.items()
+            ):
+                continue
+            if any(
+                k != tid
+                and k != rivals[0]
+                and k not in above
+                and bounding_box_iou(box, r.detection.bounding_box) > 0.20
+                for k, r in self._tracks.items()
+            ):
+                continue
+            previous = self._tracks[rivals[0]].detection.bounding_box
+
+            def side(b: NormalizedBoundingBox, cover: NormalizedBoundingBox) -> int | None:
+                width = b.x2 - b.x1
+                if cover.x2 < b.x1 + 0.61 * width:
+                    return 18
+                if cover.x1 > b.x1 + 0.39 * width:
+                    return 0
+                return None
+
+            start = side(box, front)
+            if start is None or side(old, previous) != start:
+                continue
+            if any(
+                k != tid and _covers_flank(old, r.detection.bounding_box, start)
+                for k, r in self._tracks.items()
+            ) or any(
+                j != i and _covers_flank(box, p.bounding_box, start) for j, p in enumerate(people)
+            ):
+                continue
+            now = _flanks(frame, box)
+            if not now:
+                continue
+            # Require a distinct inner/outer edge at every height. Plain
+            # backgrounds and partial matches cannot carry the display ID.
+            if (
+                all(
+                    max(abs(t.flanks[j] - t.flanks[j + 9]) for j in range(row, row + 3)) >= 45
+                    for row in range(start, start + 9, 3)
+                )
+                and max(abs(t.flanks[j] - now[j]) for j in range(start, start + 18)) <= 16
+            ):
+                accepted[tid] = i
+        retired.difference_update(accepted)
+        assigned.update(accepted)
+
+    def _bridge_hidden(
+        self,
+        batch: DetectionBatch,
+        people: tuple[NormalizedDetection, ...],
+        shirts: list[tuple[int, ...]],
+        assigned: dict[int, int],
+        retired: set[int],
+        hidden: tuple[_MutableTrack, ...],
+    ) -> None:
+        """Keep a display number outside IoU matching during a short two-person merge."""
+
+        def delta(a: tuple[int, ...], b: tuple[int, ...]) -> int:
+            return max((abs(x - y) for x, y in zip(a[:3], b[:3], strict=False)), default=256)
+
+        def supported_lower(
+            before: tuple[int, ...],
+            after: tuple[int, ...],
+            neighbour: tuple[int, ...],
+            geometry: tuple[tuple[NormalizedBoundingBox, NormalizedBoundingBox], ...],
+        ) -> bool:
+            # At short range a crossing can obscure the centre stripe. Require
+            # two stable patches when both side patches are available.
+            size = min(len(before), len(after))
+            if size < 6 or len(neighbour) < 6:
+                return False
+            patches = (3, 6, 9) if size == 12 else (3,)
+            matching = [
+                k
+                for k in patches
+                if delta(before[k:], after[k:]) <= 24 and delta(after[k:], neighbour[3:]) >= 60
+            ]
+            if len(matching) >= (2 if size == 12 else 1):
+                return True
+            # A foreground person can cover both the centre and the inner
+            # side. Only the outward patch may then corroborate the upper
+            # band, and both must be more stable than in the two-patch case.
+            if size != 12 or len(matching) != 1 or delta(before, after) > 12:
+                return False
+            side = matching[0]
+            if side == 3 or delta(before[side:], after[side:]) > 12:
+                return False
+            if side == 9:
+                return all(
+                    target.x2 - other.x2 >= 0.2 * (target.x2 - target.x1)
+                    for target, other in geometry
+                )
+            return all(
+                other.x1 - target.x1 >= 0.2 * (target.x2 - target.x1) for target, other in geometry
+            )
+
+        candidates = [
+            t
+            for tid, t in self._tracks.items()
+            if tid not in assigned and not t.missed_frames and t.behind is None
+        ]
+        for rear in (*hidden, *candidates):
+            if len(rear.history) != 3 or not rear.shirt or rear.detection.confidence < 0.25:
+                continue
+            old = rear.detection.bounding_box
+            age = (batch.captured_at - rear.history[-1][0]).total_seconds()
+            # Longer occlusion needs independent torso bands. Never use the
+            # hidden box as a prediction or continue the old evidence segment.
+            intervals = rear.missed_frames + 1
+            extended = rear.missed_frames >= 3 or age > 0.05 * intervals
+            if extended and (len(rear.shirt) < 6 or rear.detection.confidence < 0.5):
+                continue
+            if not 0 < age <= min(0.4, 0.1 * intervals) or any(
+                bounding_box_iou(old, b) < 0.80 for _, b in rear.history
+            ):
+                continue
+            neighbours = [
+                tid
+                for tid, t in self._tracks.items()
+                if tid != rear.track_id and bounding_box_iou(old, t.detection.bounding_box) > 0.20
+            ]
+            if len(neighbours) != 1 or neighbours[0] not in assigned:
+                continue
+            front_id = neighbours[0]
+            front = self._tracks[front_id]
+            i = assigned[front_id]
+            if (
+                rear.behind not in (None, front_id)
+                or front.missed_frames
+                or len(front.history) != 3
+                or not shirts[i]
+                or not front.shirt
+                or bounding_box_iou(front.detection.bounding_box, people[i].bounding_box) < 0.85
+                or bounding_box_iou(old, people[i].bounding_box) < 0.25
+                or delta(front.shirt, shirts[i]) > 24
+                or delta(rear.shirt, shirts[i]) < 60
+                or any(
+                    t is not rear and bounding_box_iou(old, t.detection.bounding_box) > 0.20
+                    for t in hidden
+                )
+            ):
+                continue
+            others = [
+                j
+                for j, d in enumerate(people)
+                if j != i and bounding_box_iou(old, d.bounding_box) > 0.20
+            ]
+            if not others and rear.missed_frames < 3:
+                if not rear.missed_frames:
+                    retired.add(rear.track_id)
+                self._hidden += (
+                    replace(
+                        rear, behind=front_id, missed_frames=rear.missed_frames + 1, trace=None
+                    ),
+                )
+            elif rear.missed_frames and len(others) == 1:
+                j = others[0]
+                box = people[j].bounding_box
+                if (
+                    j in assigned.values()
+                    or people[j].confidence < 0.30
+                    or bounding_box_iou(old, box) < 0.88
+                    or (
+                        extended
+                        and (
+                            people[j].confidence < 0.5
+                            or len(shirts[j]) < 6
+                            or delta(rear.shirt, shirts[j]) > 24
+                            or not supported_lower(
+                                rear.shirt,
+                                shirts[j],
+                                shirts[i],
+                                (
+                                    (old, front.detection.bounding_box),
+                                    (box, people[i].bounding_box),
+                                ),
+                            )
+                        )
+                    )
+                    # A small shift can introduce a third neighbour outside
+                    # the old crop. Check uniqueness in both geometries.
+                    or any(
+                        k not in (i, j) and bounding_box_iou(d.bounding_box, box) > 0.20
+                        for k, d in enumerate(people)
+                    )
+                    or delta(shirts[j], shirts[i]) < 60
+                    or delta(rear.shirt, shirts[j]) > 40
+                    # A matching upper band alone cannot rescue an ID when
+                    # every independent lower patch contradicts the old crop.
+                    or (
+                        len(rear.shirt) == len(shirts[j]) == 12
+                        and all(delta(rear.shirt[k:], shirts[j][k:]) >= 60 for k in (3, 6, 9))
+                    )
+                    or (
+                        delta(rear.shirt, shirts[j]) > 24
+                        and (
+                            len(rear.shirt) != 12
+                            or len(shirts[j]) != 12
+                            or max(abs(rear.shirt[k] - shirts[j][k]) for k in range(6, 12)) > 16
+                        )
+                    )
+                    or any(
+                        tid != front_id and bounding_box_iou(t.detection.bounding_box, box) > 0.20
+                        for tid, t in self._tracks.items()
+                    )
+                ):
+                    continue
+                self._tracks[rear.track_id] = replace(
+                    rear, behind=None, rejoined_at=batch.captured_at
+                )
+                assigned[rear.track_id] = j
+
+    def _without_composites(
+        self, people: tuple[NormalizedDetection, ...], at: datetime, frame: FrameEnvelope | None
+    ) -> tuple[NormalizedDetection, ...]:
+        """Reject a box spanning two independently supported people at video rate."""
+        prior = [t.detection.bounding_box for t in self._tracks.values()]
+        stable = [
+            t.detection.bounding_box
+            for t in self._tracks.values()
+            # A verified return resets velocity and evidence, but is still
+            # a supported crop while the next two video samples arrive.
+            if (
+                len(t.history) == 3
+                or (t.rejoined_at is not None and 0 < (at - t.rejoined_at).total_seconds() <= 0.1)
+            )
+            and not t.missed_frames
+            and t.behind is None
+            and 0 < (at - t.history[-1][0]).total_seconds() <= 0.05
+        ]
+        stable.extend(
+            t.detection.bounding_box
+            for t in self._hidden
+            if 0 < (at - t.history[-1][0]).total_seconds() <= 0.15
+        )
+        if len(stable) < 2:
+            return people
+        supported = [
+            d.bounding_box
+            for d in people
+            if d.confidence >= 0.25
+            and sum(bounding_box_iou(d.bounding_box, b) >= 0.85 for b in stable) == 1
+        ]
+
+        def composite(d: NormalizedDetection) -> bool:
+            box = d.bounding_box
+            w, h = box.x2 - box.x1, box.y2 - box.y1
+            if any(bounding_box_iou(box, b) >= 0.85 for b in prior):
+                return False
+            if d.confidence < 0.30 and sum(bounding_box_iou(box, b) >= 0.50 for b in prior) == 1:
+                for owner in supported:
+                    height = owner.y2 - owner.y1
+                    if (
+                        0.68 * height < h <= 0.80 * height
+                        and abs(box.y1 - owner.y1) < 0.015 * height
+                        and max(abs(box.x1 - owner.x1), abs(box.x2 - owner.x2)) < 0.035 * w
+                        and any(bounding_box_iou(owner, b) >= 0.93 for b in stable)
+                    ):
+                        return True
+            if any(bounding_box_iou(box, b) >= 0.75 for b in prior):
+                return False
+            fronts = [
+                front
+                for front in supported
+                if 0.55 * w <= front.x2 - front.x1 <= 0.72 * w
+                and max(abs(front.y1 - box.y1), abs(front.y2 - box.y2)) <= 0.025 * h
+            ]
+            if len(fronts) != 1:
+                return False
+            front = fronts[0]
+            # A missed rear detection may still have a visible torso in
+            # the exact frame. Do not use it as a synthetic person box.
+            backs = supported if d.confidence < 0.70 else []
+            if frame and self._require_motion_after_dropout and d.confidence < 0.75:
+                for t in self._tracks.values():
+                    b = t.detection.bounding_box
+                    if (
+                        b.y1 >= box.y1 - 0.15 * h
+                        or not t.shirt
+                        or bounding_box_iou(b, front) < 0.25
+                        or b not in stable
+                        or any(bounding_box_iou(b, c) >= 0.75 for c in supported)
+                    ):
+                        continue
+                    sample = _shirt(frame, b)
+                    if sample and max(abs(sample[k] - t.shirt[k]) for k in range(3)) <= 10:
+                        backs = [*backs, b]
+            for back in backs:
+                if not (
+                    back.y1 < box.y1 - 0.15 * h
+                    and abs(back.y2 - box.y2) <= 0.15 * h
+                    and min(front.x2, back.x2) - max(front.x1, back.x1) >= 0.15 * w
+                ):
+                    continue
+                if (abs(front.x1 - box.x1) <= 0.04 * w and abs(back.x2 - box.x2) <= 0.11 * w) or (
+                    abs(front.x2 - box.x2) <= 0.04 * w and abs(back.x1 - box.x1) <= 0.11 * w
+                ):
+                    return True
+            return False
+
+        return tuple(d for d in people if not composite(d))
+
+    def _duplicate_of_stable_person(
+        self, weak: NormalizedDetection, strong: NormalizedDetection
+    ) -> bool:
+        """Suppress alternate widths of one stationary silhouette, never two established tracks."""
+        if weak.confidence > 0.46 or strong.confidence - weak.confidence < 0.09:
+            return False
+        a, b = weak.bounding_box, strong.bounding_box
+        w, h = b.x2 - b.x1, b.y2 - b.y1
+        if w > 0.08 or h > 0.3 or abs(a.y1 - b.y1) > 0.03 * h:
+            return False
+        overlap = min(a.x2, b.x2) - max(a.x1, b.x1)
+        if overlap < 0.8 * min(w, a.x2 - a.x1):
+            return False
+        same_feet = abs(a.y2 - b.y2) <= 0.03 * h and bounding_box_iou(a, b) >= 0.46
+        head_only = (
+            weak.confidence < 0.3
+            and 0.2 * h < a.y2 - a.y1 < 0.32 * h
+            and b.x1 <= a.x1 < a.x2 <= b.x2
+        )
+        # A second crop can truncate the legs while sharing the same head
+        # and both sides. Keep close neighbours unless one owner is stable.
+        short_crop = (
+            weak.confidence < 0.30
+            and strong.confidence >= 0.60
+            and 0.68 * h < a.y2 - a.y1 <= 0.80 * h
+            and max(abs(a.x1 - b.x1), abs(a.x2 - b.x2)) <= 0.10 * w
+        )
+        if not (same_feet or head_only or short_crop):
+            return False
+        owners = [
+            t
+            for t in self._tracks.values()
+            if max(bounding_box_iou(t.detection.bounding_box, r) for r in (a, b)) > 0.2
+        ]
+        if len(owners) != 1 or owners[0].missed_frames or len(owners[0].history) < 3:
+            return False
+        if short_crop and bounding_box_iou(owners[0].detection.bounding_box, b) < 0.90:
+            return False
+        return all(bounding_box_iou(prev, b) > 0.48 for _, prev in owners[0].history)
+
+    def _resume_upper_band(
+        self,
+        frame: FrameEnvelope,
+        people: tuple[NormalizedDetection, ...],
+        assignments: dict[int, int],
+    ) -> None:
+        """A silhouette collapses to the shoulders then expands on the next sample."""
+        free = set(range(len(people))) - set(assignments.values())
+        if not free:
+            return
+        proposals: dict[int, list[int]] = {}
+        for tid, t in self._tracks.items():
+            if tid in assignments or t.missed_frames or not t.upper or len(t.history) < 3:
+                continue
+            (start, first), (_, middle), (at, last) = t.history
+            dt = (at - start).total_seconds()
+            elapsed = (frame.captured_at - at).total_seconds()
+            if not 0 < elapsed <= 0.15 or not elapsed <= dt <= 3 * elapsed:
+                continue
+            w, h = last.x2 - last.x1, last.y2 - last.y1
+            dx = (last.x1 + last.x2 - first.x1 - first.x2) / 2
+            earlier = middle.y2 - middle.y1
+            if abs(dx) < 0.1 * w or abs(dx) > 2 * w or abs(first.y1 - last.y1) > 0.13 * h:
+                continue
+            candidates = [
+                i
+                for i in free
+                if abs(people[i].bounding_box.y1 - last.y1) < 0.09 * h
+                and abs(people[i].bounding_box.x1 + people[i].bounding_box.x2 - last.x1 - last.x2)
+                < 2.3 * w
+            ]
+            if len(candidates) != 1:
+                continue
+            i = candidates[0]
+            b = people[i].bounding_box
+            shift = (b.x1 + b.x2 - last.x1 - last.x2) / 2
+            shrink = (
+                0.35 * h < b.y2 - b.y1 < 0.5 * h
+                and 0.45 * w < b.x2 - b.x1 < 0.8 * w
+                and abs(shift) > 0.18 * w
+            )
+            expand = (
+                2 * h < b.y2 - b.y1 < 3 * h
+                and 1.15 * w < b.x2 - b.x1 < 2 * w
+                and abs(earlier - (b.y2 - b.y1)) < 0.4 * h
+                and abs(shift) < 0.45 * w
+            )
+            if not (people[i].confidence >= 0.3 and dx * shift > 0 and (shrink or expand)):
+                continue
+            if any(
+                other != tid and bounding_box_iou(b, r.detection.bounding_box) > 0.05
+                for other, r in self._tracks.items()
+            ):
+                continue
+            band = _body_band(frame, b, upper=True)
+            if band and max(abs(a - z) for a, z in zip(t.upper, band, strict=True)) <= 45:
+                proposals.setdefault(i, []).append(tid)
+        for index, owners in proposals.items():
+            if len(owners) == 1:
+                assignments[owners[0]] = index
+                track = self._tracks[owners[0]]
+                at, last = track.history[-1]
+                box = people[index].bounding_box
+                if self._max_missed_frames == 2 and box.y2 - box.y1 < (last.y2 - last.y1) / 2:
+                    center = (box.x1 + box.x2) / 2
+                    velocity = (center - (last.x1 + last.x2) / 2) / (
+                        frame.captured_at - at
+                    ).total_seconds()
+                    self._clipped = _ClippedMotion(
+                        track.track_id,
+                        frame.captured_at,
+                        center,
+                        box.y1,
+                        velocity,
+                        last.x2 - last.x1,
+                        last.y2 - last.y1,
+                        track.upper,
+                    )
+
+    def _crossing_return(
+        self,
+        frame: FrameEnvelope,
+        people: tuple[NormalizedDetection, ...],
+        assignments: dict[int, int],
+    ) -> None:
+        """Bridge a short shoulder-only dropout behind already accounted-for neighbours."""
+        motion = self._clipped
+        assert motion is not None
+        age = (frame.captured_at - motion.at).total_seconds()
+        if age == 0:
+            return
+        self._clipped = None
+        if not 0 < age <= 0.75 or motion.owner in assignments:
+            return
+        if set(self._tracks) - {motion.owner} != set(assignments):
+            return
+        predicted = motion.x + age * motion.velocity
+        w, h = motion.width, motion.height
+        if not any(
+            b.x1 - w < predicted < b.x2 + w and abs(b.y1 - motion.top) < 0.25 * h
+            for b in (people[i].bounding_box for i in assignments.values())
+        ):
+            return
+        free = set(range(len(people))) - set(assignments.values())
+        if not free:
+            self._clipped = motion
+            return
+        if len(free) != 1:
+            return
+        index = free.pop()
+        d = people[index]
+        b = d.bounding_box
+        center = (b.x1 + b.x2) / 2
+        if not (
+            d.confidence >= 0.30
+            and (center - motion.x) * motion.velocity > 0
+            and abs(center - predicted) < 0.4 * w
+            and abs(b.y1 - motion.top) < 0.12 * h
+            and 0.5 * w < b.x2 - b.x1 < 1.5 * w
+            and 0.65 * h < b.y2 - b.y1 < 1.25 * h
+            and all(bounding_box_iou(b, people[j].bounding_box) < 0.4 for j in assignments.values())
+        ):
+            return
+        band = _body_band(frame, b, upper=True)
+        if not band or max(abs(a - z) for a, z in zip(motion.band, band, strict=True)) > 40:
+            return
+        self._tracks[motion.owner] = _MutableTrack(motion.owner, d, missed_frames=1)
+        assignments[motion.owner] = index
+        # Refine speed from the observed return while preserving the original deadline.
+        self._clipped = replace(motion, velocity=(center - motion.x) / age)
+
+    def _resume_lower_band(
+        self,
+        frame: FrameEnvelope,
+        people: tuple[NormalizedDetection, ...],
+        assignments: dict[int, int],
+    ) -> None:
+        """Require an isolated lower edge and same motion despite a large top-edge jump."""
+        for tid, t in self._tracks.items():
+            if tid in assignments or t.behind is not None:
+                continue
+            if len(t.history) == 1 and not t.missed_frames:
+                # A single clipped leg at the boundary can grow into a full
+                # silhouette before ordinary IoU clears its threshold.
+                at, a = t.history[0]
+                if not 0 < (frame.captured_at - at).total_seconds() <= 0.15:
+                    continue
+                edge = [
+                    i
+                    for i, d in enumerate(people)
+                    if (
+                        min(a.x2, d.bounding_box.x2) > 0.999 or max(a.x1, d.bounding_box.x1) < 0.001
+                    )
+                ]
+                if len(edge) != 1 or edge[0] in assignments.values():
+                    continue
+                i = edge[0]
+                b = people[i].bounding_box
+                if (
+                    b.x2 - b.x1 < 0.05
+                    and t.detection.confidence >= 0.6
+                    and people[i].confidence >= 0.7
+                    and bounding_box_iou(a, b) >= 0.25
+                    and abs(a.y2 - b.y2) < 0.06 * (b.y2 - b.y1)
+                    and 2 * (a.y2 - a.y1) < b.y2 - b.y1 < 3 * (a.y2 - a.y1)
+                    and not any(
+                        j != tid and bounding_box_iou(b, r.detection.bounding_box) > 0
+                        for j, r in self._tracks.items()
+                    )
+                ):
+                    assignments[tid] = i
+                continue
+            if not t.lower or len(t.history) < 2:
+                continue
+            start, first = t.history[0]
+            at, last = t.history[-1]
+            dt = (at - start).total_seconds()
+            elapsed = (frame.captured_at - at).total_seconds()
+            if not 0 < elapsed <= 0.35 or not 0 < dt <= 0.35:
+                continue
+            w, h = last.x2 - last.x1, last.y2 - last.y1
+            dx = (last.x1 + last.x2 - first.x1 - first.x2) / 2
+            dy = last.y2 - first.y2
+
+            candidates = [
+                i
+                for i, d in enumerate(people)
+                if i not in assignments.values()
+                and abs(d.bounding_box.y2 - last.y2) < 0.24 * h
+                and bounding_box_iou(last, d.bounding_box) > 0.09
+            ]
+            if len(candidates) != 1:
+                continue
+            i = candidates[0]
+            d = people[i]
+            b = d.bounding_box
+            shift = (b.x1 + b.x2 - last.x1 - last.x2) / 2
+            if not (
+                d.confidence >= 0.25
+                and 0.06 * w <= abs(dx) <= 0.65 * w
+                and dx * shift > 0
+                and abs(dx * elapsed / dt - shift) < 0.30 * w
+                and abs(last.y2 + dy * elapsed / dt - b.y2) < 0.10 * h
+                and 0.45 * w < b.x2 - b.x1 < 1.9 * w
+                and (0.5 * h < b.y2 - b.y1 < 0.7 * h or 1.65 * h < b.y2 - b.y1 < 2.7 * h)
+            ):
+                continue
+            if any(
+                other != tid and bounding_box_iou(b, r.detection.bounding_box) > 0.07
+                for other, r in self._tracks.items()
+            ):
+                continue
+            band = _body_band(frame, b)
+            if band and max(abs(a - z) for a, z in zip(t.lower, band, strict=True)) <= 40:
+                assignments[tid] = i
+
+    def _resume_isolated(
+        self,
+        batch: DetectionBatch,
+        people: tuple[NormalizedDetection, ...],
+        assignments: dict[int, int],
+    ) -> None:
+        """Bridge up to one empty sample only for unopposed, overlapping horizontal motion."""
+        if (
+            not people
+            or len(assignments) == len(people)
+            or self._new_track_confidence is not None
+            or self._confirmation_frames != 1
+        ):
+            return
+        for tid, t in self._tracks.items():
+            if tid in assignments or t.missed_frames > 1 or len(t.history) != 3:
+                continue
+            (ta, a), (tb, b), (tc, c) = t.history
+            dt = (tc - tb).total_seconds()
+            gap = (batch.captured_at - tc).total_seconds()
+            if not (
+                0 < dt <= 0.5
+                and 0.5 * dt <= (tb - ta).total_seconds() <= 1.5 * dt
+                and 0.6 * dt <= gap <= min(0.8, 2.5 * dt)
+            ):
+                continue
+            dx1 = (b.x1 + b.x2 - a.x1 - a.x2) / 2
+            dx2 = (c.x1 + c.x2 - b.x1 - b.x2) / 2
+            if dx1 * dx2 <= 0 or not 0.4 * abs(dx1) <= abs(dx2) <= 2.5 * abs(dx1):
+                continue
+            shift = (dx1 + dx2) * gap / (tc - ta).total_seconds()
+            if abs(shift) > c.x2 - c.x1 or not 0 <= c.x1 + shift < c.x2 + shift <= 1:
+                continue
+            projected = c.model_copy(update=dict(x1=c.x1 + shift, x2=c.x2 + shift))
+            candidates = [
+                i
+                for i, d in enumerate(people)
+                if bounding_box_iou(c, d.bounding_box) > 0
+                or bounding_box_iou(projected, d.bounding_box) > 0
+            ]
+            if len(candidates) != 1 or candidates[0] in assignments.values():
+                continue
+            index = candidates[0]
+            current = people[index].bounding_box
+            if bounding_box_iou(c, current) <= 0 or bounding_box_iou(projected, current) < max(
+                0.4, self._iou_threshold
+            ):
+                continue
+            if any(
+                other != tid and bounding_box_iou(track.detection.bounding_box, current) > 0
+                for other, track in self._tracks.items()
+            ):
+                continue
+            assignments[tid] = index
+
+    def _resume_visible(
+        self,
+        frame: FrameEnvelope,
+        dormant: tuple[_MutableTrack, ...],
+        detections: tuple[NormalizedDetection, ...],
+        assignments: dict[int, int],
+    ) -> None:
+        # Dormant owners never compete in ordinary IoU matching. Only small
+        # silhouettes with continuous support can outlive the three-miss window.
+        for track in dormant:
+            previous = track.trace
+            if previous is None:
+                continue
+            distant = previous.distant(frame)
+            elapsed = (frame.captured_at - track.history[-1][0]).total_seconds()
+            if not 0 < elapsed <= (2.5 if distant else 1.5):
+                continue
+            nearby = [i for i, d in enumerate(detections) if previous.near(frame, d.bounding_box)]
+            if not nearby:
+                if track.missed_frames >= (6 if distant else 3):
+                    continue
+                advanced = previous.advance(frame)
+                if advanced and not any(advanced.near(frame, d.bounding_box) for d in detections):
+                    self._dormant += (
+                        replace(track, trace=advanced, missed_frames=track.missed_frames + 1),
+                    )
+                continue
+            if len(nearby) != 1 or nearby[0] in assignments.values():
+                continue
+            index = nearby[0]
+            candidate = detections[index]
+
+            if candidate.confidence < max(self._new_track_confidence or 0.0, 0.3):
+                continue
+            trace = previous.match_return(frame, candidate.bounding_box)
+            if not trace or any(
+                j != index and trace.near(frame, d.bounding_box) for j, d in enumerate(detections)
+            ):
+                continue
+            if any(
+                trace.near(frame, t.detection.bounding_box) for t in self._tracks.values()
+            ) or any(
+                other is not track
+                and other.trace
+                and other.trace.near(frame, candidate.bounding_box)
+                for other in dormant
+            ):
+                continue
+            self._tracks[track.track_id] = replace(track, trace=trace if distant else None)
+            assignments[track.track_id] = index
+
+    def _resume_clipped(
+        self,
+        batch: DetectionBatch,
+        people: tuple[NormalizedDetection, ...],
+        shirts: list[tuple[int, ...]],
+        assignments: dict[int, int],
+    ) -> None:
+        """A partial upper body behind one independently tracked foreground person."""
+        free = set(range(len(people))) - set(assignments.values())
+        if not free:
+            return
+        for tid, track in self._tracks.items():
+            if (
+                tid in assignments
+                or track.missed_frames != 1
+                or len(track.history) != 3
+                or not track.shirt
+            ):
+                continue
+            (start, first), _, (at, last) = track.history
+            elapsed = (batch.captured_at - at).total_seconds()
+            dt = (at - start).total_seconds()
+            if not 0 < elapsed <= 0.35 or not 0.6 * elapsed <= dt <= 1.5 * elapsed:
+                continue
+            w, h = last.x2 - last.x1, last.y2 - last.y1
+            dx = (last.x1 + last.x2 - first.x1 - first.x2) / 2
+            if not 0.10 * w < abs(dx) < 0.8 * w:
+                continue
+            nearby = [i for i in free if bounding_box_iou(last, people[i].bounding_box) > 0]
+            if len(nearby) != 1:
+                continue
+            i = nearby[0]
+            box = people[i].bounding_box
+            shift = (box.x1 + box.x2 - last.x1 - last.x2) / 2
+            if not (
+                people[i].confidence >= 0.5
+                and 0.45 * h <= box.y2 - box.y1 <= 0.80 * h
+                and 0.5 * w <= box.x2 - box.x1 <= 1.15 * w
+                and abs(box.y1 - last.y1) <= 0.06 * h
+                and shift * dx > 0
+                and abs(shift - dx * elapsed / dt) <= 0.5 * w
+                and shirts[i]
+                and max(abs(a - b) for a, b in zip(track.shirt[:3], shirts[i][:3], strict=True))
+                <= 32
+            ):
+                continue
+            rivals = [
+                j
+                for j, d in enumerate(people)
+                if j != i and bounding_box_iou(box, d.bounding_box) > 0
+            ]
+            if len(rivals) != 1:
+                continue
+            foreground = rivals[0]
+            owners = [
+                t
+                for t in self._tracks
+                if t != tid and bounding_box_iou(self._tracks[t].detection.bounding_box, box) > 0
+            ]
+            if len(owners) != 1 or assignments.get(owners[0]) != foreground:
+                continue
+            front = people[foreground].bounding_box
+            if (
+                front.y1 > box.y1 + 0.15 * h
+                and bounding_box_iou(front, self._tracks[owners[0]].detection.bounding_box) >= 0.7
+            ):
+                assignments[tid] = i
+                free.remove(i)
+
+    @staticmethod
+    def _consistent_step(track: _MutableTrack, box: NormalizedBoundingBox, at: datetime) -> bool:
+        if len(track.history) != 3 or track.missed_frames > 1:
+            return False
+        (start, a), (_, b), (end, c) = track.history
+        dt = (end - start).total_seconds()
+        gap = (at - end).total_seconds()
+        if not 0 < dt <= 0.6 or not 0.3 * dt <= gap <= min(0.45, 1.1 * dt):
+            return False
+        x0, x1, x2, x3 = ((p.x1 + p.x2) / 2 for p in (a, b, c, box))
+        if (x1 - x0) * (x2 - x1) <= 0 or (x2 - x1) * (x3 - x2) <= 0:
+            return False
+        width = c.x2 - c.x1
+        return abs(x3 - x2 - (x2 - x0) * gap / dt) < 0.35 * width and abs(x3 - x2) < width
+
+    def _clipped_crossing(
+        self,
+        frame: FrameEnvelope,
+        people: tuple[NormalizedDetection, ...],
+        shirts: list[tuple[int, ...]],
+        retired: set[int],
+        assignments: dict[int, int],
+    ) -> None:
+        """Resolve a converging pair when one upper body disappears for one sample."""
+
+        def center(b: NormalizedBoundingBox) -> float:
+            return (b.x1 + b.x2) / 2
+
+        def delta(a: tuple[int, ...], b: tuple[int, ...]) -> int:
+            return max((abs(x - y) for x, y in zip(a[:3], b[:3], strict=False)), default=256)
+
+        def prefers(
+            sample: tuple[int, ...], expected: tuple[int, ...], rival: tuple[int, ...]
+        ) -> bool:
+            # Require separation both on the worst channel and across all three.
+            if not sample or not expected or not rival:
+                return False
+            advantage = sum(
+                abs(a - b) - abs(c - b)
+                for a, b, c in zip(rival[:3], sample[:3], expected[:3], strict=True)
+            )
+            return delta(expected, sample) + 5 <= delta(rival, sample) and advantage >= 20
+
+        for rear_id in sorted(retired):
+            if rear_id not in retired:
+                continue
+            rear = self._tracks[rear_id]
+            if (
+                len(rear.history) != 3
+                or not rear.shirt
+                or (rear.missed_frames and rear.behind is None)
+            ):
+                continue
+            back = rear.detection.bounding_box
+            bw = back.x2 - back.x1
+            if not 0.05 <= back.y2 - back.y1 <= 0.20 or bw > 0.12:
+                continue
+            old_x = center(rear.history[0][1])
+            drift = center(back) - old_x
+            if not max(0.5 / frame.width, 0.025 * bw) <= abs(drift) <= bw:
+                continue
+            candidates = [
+                j for j, d in enumerate(people) if bounding_box_iou(back, d.bounding_box) > 0.15
+            ]
+            if len(candidates) not in (1, 2) or set(candidates).intersection(assignments.values()):
+                continue
+            owners = {
+                t
+                for t, tr in self._tracks.items()
+                if any(
+                    bounding_box_iou(tr.detection.bounding_box, people[j].bounding_box) > 0.20
+                    for j in candidates
+                )
+            }
+            if len(owners) != 2 or rear_id not in owners or not owners <= retired:
+                continue
+            front_id = (owners - {rear_id}).pop()
+            front = self._tracks[front_id]
+            if (
+                rear.behind not in (None, front_id)
+                or front.missed_frames
+                or len(front.history) != 3
+            ):
+                continue
+            box = front.detection.bounding_box
+            fw, fh = box.x2 - box.x1, box.y2 - box.y1
+            if not (
+                0.4 * fh < back.y2 - back.y1 < 0.7 * fh
+                and 0.55 * fw < bw < 0.9 * fw
+                and abs(back.y1 - box.y1) < 0.16 * fh
+                and drift * (center(box) - center(front.history[0][1])) < 0
+                and drift * (center(box) - center(back)) > 0
+                and delta(rear.shirt, front.shirt) >= 10
+                and 0 < (frame.captured_at - rear.history[-1][0]).total_seconds() <= 0.45
+            ):
+                continue
+            if any(
+                j not in candidates and bounding_box_iou(box, d.bounding_box) >= self._iou_threshold
+                for j, d in enumerate(people)
+            ):
+                continue
+            visible = [
+                j
+                for j in candidates
+                if people[j].confidence >= 0.55
+                and bounding_box_iou(box, people[j].bounding_box)
+                > (
+                    0.50
+                    if self._consistent_step(front, people[j].bounding_box, frame.captured_at)
+                    else 0.60
+                )
+                and abs(people[j].bounding_box.y2 - box.y2) < 0.08 * fh
+                and abs(people[j].bounding_box.x2 - people[j].bounding_box.x1 - fw) < 0.2 * fw
+                and (center(people[j].bounding_box) - center(box)) * drift < 0
+                and delta(front.shirt, shirts[j]) <= 30
+            ]
+            if len(visible) != 1:
+                continue
+            i = visible[0]
+            if len(candidates) == 1:
+                if rear.behind is not None or not prefers(shirts[i], front.shirt, rear.shirt):
+                    continue
+                rear.behind = front_id
+                rear.trace = None
+            else:
+                j = next(k for k in candidates if k != i)
+                new = people[j].bounding_box
+                shift = center(new) - center(back)
+                if not (
+                    people[j].confidence >= 0.30
+                    and shift * drift > 0
+                    and abs(shift) < 0.75 * bw
+                    and abs(new.y1 - back.y1) < 0.06 * fh
+                    and 0.80 * bw <= new.x2 - new.x1 <= 1.2 * bw
+                    and 0.80 * fh <= new.y2 - new.y1 <= 1.2 * fh
+                    and (center(new) - center(people[i].bounding_box)) * drift > 0
+                ):
+                    continue
+                side = _shirt(frame, new, center=0.30 if drift < 0 else 0.70)
+                if delta(rear.shirt, side) > 22 or not prefers(side, rear.shirt, front.shirt):
+                    continue
+                # During the split, the center can still show the person in front.
+                shirts[j] = side
+                rear.behind = None
+                assignments[rear_id] = j
+            assignments[front_id] = i
+            retired.difference_update(owners)
+
+    def _retain_foreground(
+        self,
+        batch: DetectionBatch,
+        people: tuple[NormalizedDetection, ...],
+        shirts: list[tuple[int, ...]],
+        group: set[int],
+        indexes: set[int],
+        edges: dict[int, set[int]],
+        result: dict[int, int],
+    ) -> None:
+        # A weak split on a neighbour must not retire a separately visible
+        # foreground person. Never resolve the remainder by elimination.
+        for tid in group:
+            track = self._tracks[tid]
+            if track.missed_frames or not track.history or not track.shirt:
+                continue
+            age = (batch.captured_at - track.history[-1][0]).total_seconds()
+            # Short histories have no velocity estimate. Only bridge consecutive
+            # high-rate frames with stronger evidence in both directions.
+            recent = len(track.history) < 3
+            if not 0 < age <= (0.05 if recent else 0.15):
+                continue
+            old = track.detection.bounding_box
+            for i in edges[tid]:
+                d = people[i]
+                box = d.bounding_box
+                overlap = bounding_box_iou(old, box)
+                if overlap < (0.85 if recent else 0.80) or not shirts[i]:
+                    continue
+
+                difference = _torso_difference(
+                    old, box, track.shirt, shirts[i], overlap, d.confidence
+                )
+                # A short central occlusion may leave both lateral bands visible.
+                # Require distinct sides so a uniform background cannot confirm a return.
+                sides_match = (
+                    not recent
+                    and age <= 0.05
+                    and overlap >= 0.95
+                    and track.detection.confidence >= 0.35
+                    and d.confidence >= 0.25
+                    and difference <= 48
+                    and len(track.shirt) == len(shirts[i]) == 12
+                    and max(abs(track.shirt[k] - track.shirt[k + 3]) for k in range(6, 9)) >= 48
+                    and max(abs(track.shirt[k] - shirts[i][k]) for k in range(6, 12))
+                    <= (16 if difference <= 12 else 12)
+                )
+                # Permit one brief confidence dip on a stationary, previously
+                # strong owner. A rival crop must still lose the reciprocal checks.
+                if d.confidence < 0.35 and not (
+                    age <= 0.05
+                    and (
+                        sides_match
+                        or (
+                            d.confidence >= 0.28
+                            and track.detection.confidence >= 0.50
+                            and difference <= 12
+                        )
+                    )
+                    and overlap >= 0.92
+                    and not any(
+                        j != i
+                        and bounding_box_iou(people[j].bounding_box, old) >= 0.60
+                        and not (
+                            sides_match
+                            and difference <= 12
+                            and shirts[j]
+                            and max(abs(shirts[j][k] - shirts[i][k]) for k in range(3)) >= 60
+                        )
+                        for j in indexes
+                    )
+                    and not any(
+                        bounding_box_iou(self._tracks[t].detection.bounding_box, box) >= 0.60
+                        for t in group - {tid}
+                    )
+                ):
+                    continue
+
+                # Require a clear winner against both current proposals and
+                # prior owners. Otherwise a weak alternate crop on two successive
+                # frames can veto a strong match even after losing in both directions.
+                confidence = min(d.confidence, track.detection.confidence)
+                bands = (track.shirt, shirts[i])
+                if any(
+                    _competes(people[j], old, shirts[j], age, overlap, confidence, bands)
+                    for j in indexes - {i}
+                ):
+                    continue
+                if any(
+                    _competes(
+                        self._tracks[t].detection,
+                        box,
+                        self._tracks[t].shirt,
+                        age,
+                        overlap,
+                        confidence,
+                        bands,
+                    )
+                    for t in group - {tid}
+                ):
+                    continue
+                if difference <= 24 or sides_match:
+                    result[tid] = i
+                    break
+
+    def _exposed_after_split(
+        self,
+        frame: FrameEnvelope,
+        people: tuple[NormalizedDetection, ...],
+        tid: int,
+        i: int,
+        owners: tuple[tuple[int, int], ...],
+        *,
+        crossing: bool,
+    ) -> bool:
+        """A widening small box can put its centre on background after a crossing."""
+        track = self._tracks[tid]
+        old, box = track.detection.bounding_box, people[i].bounding_box
+        h, w = old.y2 - old.y1, box.x2 - box.x1
+        if (
+            track.missed_frames
+            or len(track.shirt) != 3
+            or min(track.detection.confidence, people[i].confidence) < 0.6
+            or (not crossing and not 1.4 <= w / (old.x2 - old.x1) <= 2)
+            or max(abs(box.y1 - old.y1), abs(box.y2 - old.y2)) > (0.12 if crossing else 0.1) * h
+            or any(
+                k != i and bounding_box_iou(box, p.bounding_box) > (0.2 if crossing else 0.05)
+                for k, p in enumerate(people)
+            )
+        ):
+            return False
+        neighbours = [
+            k
+            for k, t in self._tracks.items()
+            if k != tid
+            and (
+                bounding_box_iou(old, t.detection.bounding_box) > 0
+                or bounding_box_iou(box, t.detection.bounding_box) > 0
+            )
+        ]
+        if len(neighbours) != 1:
+            return False
+        other = neighbours[0]
+        j = dict(owners).get(other)
+        prior = self._tracks[other].detection.bounding_box
+        if (
+            j is None
+            or bounding_box_iou(prior, people[j].bounding_box) < 0.7
+            or prior.y1 > old.y1 - 0.3 * h
+            or bounding_box_iou(old, prior) <= 0
+        ):
+            return False
+        # Both patches must be clear of the other box and agree with the former torso.
+        rightward = box.x1 + box.x2 > old.x1 + old.x2
+        rival = people[j].bounding_box
+        if rival.x2 <= box.x1 + 0.2 * w and rightward:
+            centers = (0.25, 0.35)
+        elif (
+            rival.x1 >= box.x2 - 0.2 * w
+            and not rightward
+            or crossing
+            and rightward
+            and rival.x2 <= box.x1 + 0.55 * w
+        ):
+            centers = (0.65, 0.75)
+        elif crossing and not rightward and rival.x1 >= box.x2 - 0.55 * w:
+            centers = (0.25, 0.35)
+        else:
+            return False
+        for reference in (self._tracks[other].shirt, _shirt(frame, rival)):
+            if (
+                len(reference) != 3
+                or max(abs(x - y) for x, y in zip(track.shirt, reference, strict=True)) < 70
+            ):
+                return False
+        for center in centers:
+            band = _shirt(frame, box, center=center)
+            if (
+                len(band) != 3
+                or max(abs(x - y) for x, y in zip(track.shirt, band, strict=True)) > 32
+            ):
+                return False
+        return True
+
+    @staticmethod
+    def _consistent_exposed_edge(
+        track: _MutableTrack, box: NormalizedBoundingBox, at: datetime
+    ) -> bool:
+        """For a dropped sample, check the trailing edge of a narrowing silhouette."""
+        if len(track.history) != 3 or track.missed_frames:
+            return False
+        (start, a), (middle, b), (end, c) = track.history
+        dt = (end - start).total_seconds()
+        gap = (at - end).total_seconds()
+        if not 0.15 < gap <= 0.25 or not 0.6 * dt <= gap <= 1.2 * dt:
+            return False
+        if not 0.3 * dt <= (middle - start).total_seconds() <= 0.7 * dt:
+            return False
+        width = c.x2 - c.x1
+        if (
+            not width < b.x2 - b.x1 <= a.x2 - a.x1 + 0.05 * width
+            or not 1.2 * width <= box.x2 - box.x1 <= 1.8 * width
+        ):
+            return False
+        # The opposite edge stalled during the approach, so the centre
+        # velocity underestimates travel once the detector widens again.
+        sign = 1 if box.x1 + box.x2 > c.x1 + c.x2 else -1
+        x0, x1, x2, x3 = (v.x1 if sign == 1 else -v.x2 for v in (a, b, c, box))
+        leading = [v.x2 if sign == 1 else -v.x1 for v in (a, b, c)]
+        return (
+            max(leading) - min(leading) < 0.2 * width
+            and x0 < x1 < x2 < x3
+            and abs(x1 - x0 - (x2 - x0) * (middle - start).total_seconds() / dt) < 0.15 * width
+            and 0.25 * width < x3 - x2 < width
+            and abs(x3 - x2 - (x2 - x0) * gap / dt) < 0.2 * width
+        )
+
+    @staticmethod
+    def _crossing_step(track: _MutableTrack, box: NormalizedBoundingBox, at: datetime) -> bool:
+        """Check the visible trailing edge when a crossing spans several capture slots."""
+        if track.missed_frames or len(track.history) != 3:
+            return False
+        (start, a), (middle, b), (end, c) = track.history
+        dt = (end - start).total_seconds()
+        gap = (at - end).total_seconds()
+        if not 0 < dt <= 0.4 or not 0.25 < gap <= 0.4:
+            return False
+        width = c.x2 - c.x1
+        h = c.y2 - c.y1
+        if not 0.65 * width <= box.x2 - box.x1 <= 1.75 * width or any(
+            max(abs(q.y1 - c.y1), abs(q.y2 - c.y2)) > 0.12 * h for q in (a, b, box)
+        ):
+            return False
+        right = box.x1 + box.x2 > c.x1 + c.x2
+        x0, x1, x2, x3 = (q.x1 if right else -q.x2 for q in (a, b, c, box))
+        return (
+            x0 < x1 < x2 < x3
+            and 0.2 * width < x2 - x0
+            and abs(x1 - x0 - (x2 - x0) * (middle - start).total_seconds() / dt) < 0.15 * width
+            and abs(x3 - x2 - (x2 - x0) * gap / dt) < 0.35 * width
+            and x3 - x2 <= 1.6 * width
+        )
+
+    def _sparse_nested_pairs(
+        self,
+        frame: FrameEnvelope,
+        batch: DetectionBatch,
+        people: tuple[NormalizedDetection, ...],
+        shirts: list[tuple[int, ...]],
+        assigned: dict[int, int],
+        retired: set[int],
+    ) -> set[int]:
+        """Recover a moving lower box when the taller composite already has an owner."""
+        display_only: set[int] = set()
+        free = set(range(len(people))).difference(assigned.values())
+        if not free or not assigned:
+            return display_only
+        owners = tuple(assigned.items())
+        for tid in sorted(self._tracks.keys() - assigned.keys() - retired):
+            t = self._tracks[tid]
+            if not t.history:
+                continue
+            elapsed = (batch.captured_at - t.history[-1][0]).total_seconds()
+            if not 0.15 < elapsed <= 0.4:
+                continue
+            if elapsed > 0.25:
+                candidates = [
+                    i
+                    for i in free
+                    if self._crossing_step(t, people[i].bounding_box, batch.captured_at)
+                ]
+            else:
+                candidates = [
+                    i
+                    for i in free
+                    if 0.2
+                    <= bounding_box_iou(t.detection.bounding_box, people[i].bounding_box)
+                    < self._iou_threshold
+                    and (
+                        self._consistent_step(t, people[i].bounding_box, batch.captured_at)
+                        or self._consistent_exposed_edge(
+                            t, people[i].bounding_box, batch.captured_at
+                        )
+                    )
+                ]
+            if len(candidates) != 1:
+                continue
+            i = candidates[0]
+            # A free detection can still have two plausible incoming paths.
+            # Never break this tie by iteration order.
+            if elapsed > 0.25 and any(
+                k != tid
+                and k not in assigned
+                and self._crossing_step(other, people[i].bounding_box, batch.captured_at)
+                for k, other in self._tracks.items()
+            ):
+                continue
+            nested = [
+                (k, j)
+                for k, j in owners
+                if bounding_box_iou(people[i].bounding_box, people[j].bounding_box) > 0.55
+            ]
+            if (
+                not nested
+                and (
+                    elapsed > 0.25
+                    or self._consistent_step(t, people[i].bounding_box, batch.captured_at)
+                )
+                and self._exposed_after_split(
+                    frame, people, tid, i, owners, crossing=elapsed > 0.25
+                )
+            ):
+                assigned[tid] = i
+                display_only.add(tid)
+                free.remove(i)
+                continue
+            if len(nested) != 1:
+                continue
+            owner, j = nested[0]
+            if owner in display_only or self._lower_owner(
+                batch, people, shirts, {tid, owner}, {i, j}, sparse=True
+            ) != (tid, i):
+                continue
+            assigned[tid] = i
+            display_only.update((tid, owner))
+            free.remove(i)
+        return display_only
+
+    def _lower_owner(
+        self,
+        batch: DetectionBatch,
+        people: tuple[NormalizedDetection, ...],
+        shirts: list[tuple[int, ...]],
+        group: set[int],
+        indexes: set[int],
+        *,
+        sparse: bool = False,
+    ) -> tuple[int, int] | None:
+        """Protect only the visible lower person when two small proposals nest."""
+        tid, other = sorted(group, key=lambda k: -self._tracks[k].detection.bounding_box.y1)
+        i, j = sorted(indexes, key=lambda k: -people[k].bounding_box.y1)
+        t, rival = self._tracks[tid], self._tracks[other]
+        old, prior = t.detection.bounding_box, rival.detection.bounding_box
+        box, alternate = people[i].bounding_box, people[j].bounding_box
+        h = old.y2 - old.y1
+        if (
+            len(t.history) != 3
+            or t.missed_frames
+            or rival.missed_frames
+            or not 0
+            < (gap := (batch.captured_at - t.history[-1][0]).total_seconds())
+            <= (0.4 if sparse else 0.25)
+            or (
+                gap > 0.15
+                and not self._consistent_step(t, box, batch.captured_at)
+                and not (
+                    sparse
+                    and (
+                        self._consistent_exposed_edge(t, box, batch.captured_at)
+                        or self._crossing_step(t, box, batch.captured_at)
+                    )
+                )
+            )
+            or min(t.detection.confidence, people[i].confidence) < 0.50
+            or bounding_box_iou(old, box) < (0.2 if sparse else 0.40)
+            or max(abs(old.y1 - box.y1), abs(old.y2 - box.y2)) > 0.10 * h
+            or min(old.y1 - prior.y1, box.y1 - alternate.y1) < 0.30 * h
+            or not (
+                (abs(old.y2 - prior.y2) < 0.05 * h and bounding_box_iou(old, prior) > 0.55)
+                or (
+                    abs(box.y2 - alternate.y2) < 0.05 * h
+                    and bounding_box_iou(box, alternate) > 0.55
+                )
+            )
+            or any(len(band) != 3 for band in (t.shirt, rival.shirt, shirts[i], shirts[j]))
+            or any(
+                k not in indexes and bounding_box_iou(d.bounding_box, box) > 0.20
+                for k, d in enumerate(people)
+            )
+            or any(
+                k not in group and bounding_box_iou(r.detection.bounding_box, old) > 0.20
+                for k, r in self._tracks.items()
+            )
+        ):
+            return None
+
+        def delta(a: tuple[int, ...], b: tuple[int, ...]) -> int:
+            return max(abs(x - y) for x, y in zip(a, b, strict=True))
+
+        if delta(t.shirt, shirts[i]) > 40 or any(
+            delta(a, b) < 70 for a in (t.shirt, shirts[i]) for b in (rival.shirt, shirts[j])
+        ):
+            return None
+        return tid, i
+
+    def _close_groups(
+        self,
+        batch: DetectionBatch,
+        people: tuple[NormalizedDetection, ...],
+        shirts: list[tuple[int, ...]],
+        retired: set[int],
+        assigned: dict[int, int],
+        display_only: set[int],
+    ) -> dict[int, int]:
+        """Require a complete set of reciprocal winners. Splits and merges retire the group."""
+        edges = {}
+        owners: dict[int, set[int]] = {}
+        blocked = set(assigned.values())
+        for tid, track in self._tracks.items():
+            if tid in assigned or track.behind is not None:
+                continue
+            old = track.detection.bounding_box
+            edges[tid] = set()
+            for idx, d in enumerate(people):
+                if idx in blocked:
+                    continue
+                overlap = bounding_box_iou(old, d.bounding_box)
+                if overlap > 0 and (
+                    overlap >= self._iou_threshold
+                    or (
+                        self._iou_threshold <= 0.3
+                        and self._consistent_step(track, d.bounding_box, batch.captured_at)
+                    )
+                ):
+                    edges[tid].add(idx)
+                    owners.setdefault(idx, set()).add(tid)
+        result = {}
+        for group, indexes in self._components(edges, owners):
+            if not group.intersection(retired):
+                continue
+            self._retain_foreground(batch, people, shirts, group, indexes, edges, result)
+            if (
+                self._require_motion_after_dropout
+                and len(group) == len(indexes) == 2
+                and not group.intersection(result)
+            ):
+                lower = self._lower_owner(batch, people, shirts, group, indexes)
+                if lower is not None and lower[1] not in result.values():
+                    display_only.add(lower[0])
+                    result[lower[0]] = lower[1]
+                    continue
+            if len(group) < 2 or len(group) != len(indexes):
+                continue
+            scores = {}
+            for t in group:
+                track = self._tracks[t]
+                old = track.detection.bounding_box
+                if (
+                    not track.shirt
+                    or not 0 < (batch.captured_at - track.history[-1][0]).total_seconds() <= 0.45
+                ):
+                    break
+                for i in edges[t]:
+                    d = people[i]
+                    box = d.bounding_box
+                    iou = bounding_box_iou(old, box)
+                    color = _torso_difference(old, box, track.shirt, shirts[i], iou, d.confidence)
+                    top = abs(old.y1 - box.y1) / min(old.y2 - old.y1, box.y2 - box.y1)
+                    moving = self._consistent_step(track, box, batch.captured_at)
+                    clipped = max(old.y2 - old.y1, box.y2 - box.y1) >= 1.4 * min(
+                        old.y2 - old.y1, box.y2 - box.y1
+                    )
+                    compatible = (
+                        iou >= 0.50
+                        or (track.missed_frames and color <= 30 and iou >= self._iou_threshold)
+                        or (iou >= 0.36 and top <= 0.06 and color <= 32 and clipped)
+                        or (moving and color <= 42 and (iou >= self._iou_threshold or top <= 0.10))
+                    )
+                    partial = (
+                        clipped
+                        and box.y2 < old.y2
+                        and top <= 0.05
+                        and color <= 20
+                        and (
+                            iou >= 0.48
+                            or (
+                                iou >= 0.40
+                                and color <= 14
+                                and abs(box.x1 - old.x1) + abs(box.x2 - old.x2)
+                                < 0.25 * (old.x2 - old.x1)
+                            )
+                        )
+                        and d.confidence >= 0.28
+                    )
+                    if (
+                        color <= 54
+                        and top <= 0.2
+                        and (d.confidence >= 0.3 or partial)
+                        and compatible
+                    ):
+                        # With feet hidden, area IoU penalizes the correct shorter
+                        # box. Require horizontal agreement and a stable upper edge.
+                        if clipped and top <= 0.05 and color <= 20 and box.y2 < old.y2:
+                            horizontal = (min(box.x2, old.x2) - max(box.x1, old.x1)) / (
+                                max(box.x2, old.x2) - min(box.x1, old.x1)
+                            )
+                            if horizontal >= 0.8:
+                                iou = (iou + horizontal) / 2
+                        scores[t, i] = iou - 0.5 * top - color / 255 + (0.2 if moving else 0)
+                    else:
+                        scores[t, i] = -1.0
+            if len(scores) != sum(len(edges[t]) for t in group):
+                continue
+            matches = self._separated_components(scores, 0.18)
+            if (
+                all(t not in result or result[t] == i for t, i in matches.items())
+                and len(matches) == len(group)
+                and all(scores[t, i] > 0.15 for t, i in matches.items())
+            ):
+                result.update(matches)
+        return result
 
     def _associate(
         self, detections: tuple[NormalizedDetection, ...]
@@ -395,6 +2277,26 @@ class IoUPersonTracker:
         retired_track_ids = set(track_counts) - assignments.keys()
         return assignments, retired_track_ids
 
+    @staticmethod
+    def _components(
+        by_track: Mapping[int, Collection[int]], by_detection: Mapping[int, Collection[int]]
+    ) -> Iterator[tuple[set[int], set[int]]]:
+        remaining = set(by_track)
+        while remaining:
+            pending = {min(remaining)}
+            tracks: set[int] = set()
+            indexes: set[int] = set()
+            while pending:
+                track = pending.pop()
+                if track in tracks:
+                    continue
+                tracks.add(track)
+                for index in by_track[track]:
+                    indexes.add(index)
+                    pending.update(set(by_detection[index]) - tracks)
+            remaining.difference_update(tracks)
+            yield tracks, indexes
+
     def _separated_components(
         self, scores: dict[tuple[int, int], float], margin: float
     ) -> dict[int, int]:
@@ -413,21 +2315,8 @@ class IoUPersonTracker:
 
         best_track = {track: separated_best(values) for track, values in by_track.items()}
         best_detection = {index: separated_best(values) for index, values in by_detection.items()}
-        remaining = set(by_track)
         accepted: dict[int, int] = {}
-        while remaining:
-            pending = {min(remaining)}
-            tracks: set[int] = set()
-            indexes: set[int] = set()
-            while pending:
-                track = pending.pop()
-                if track in tracks:
-                    continue
-                tracks.add(track)
-                for index in by_track[track]:
-                    indexes.add(index)
-                    pending.update(set(by_detection[index]) - tracks)
-            remaining.difference_update(tracks)
+        for tracks, indexes in self._components(by_track, by_detection):
             matches = {
                 track: index
                 for track in tracks
@@ -439,6 +2328,9 @@ class IoUPersonTracker:
         return accepted
 
     def _reset_for_source(self, source_key: tuple[str, UUID]) -> None:
+        self._dormant = ()
+        self._hidden = ()
+        self._clipped = None
         self._source_key = source_key
         self._last_sequence = None
         self._next_track_id = 1

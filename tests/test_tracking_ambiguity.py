@@ -102,3 +102,29 @@ def test_merged_person_cannot_inherit_previous_persons_missing_confirmation():
     assert len(confirmed) == 1
     assert confirmed[0].track_id == 3
     assert confirmed[0].first_seen_at == batch(3).captured_at
+
+
+def test_one_gap_resumes_only_unique_consistent_motion_and_preserves_rollback():
+    from datetime import timedelta
+
+    def sample(n, *xs):
+        return batch(n, *(detection("person", (x, 0.4, x + 0.04, 0.53)) for x in xs)).model_copy(
+            update={"captured_at": batch(1).captured_at + timedelta(milliseconds=n * 320)}
+        )
+
+    tracker = IoUPersonTracker()
+    for i in range(3):
+        assert ids(tracker.update(sample(i + 1, 0.3 + 0.015 * i))) == [1]
+    assert ids(tracker.update(sample(4))) == []
+    saved = tracker.checkpoint_state()
+    assert ids(tracker.update(sample(5, 0.36))) == [1]
+    tracker.restore_state(saved)
+    assert ids(tracker.update(sample(5, 0.36, 0.365))) == [2, 3]
+    tracker.restore_state(saved)
+    assert ids(tracker.update(sample(5, 0.30))) == [2]
+    tracker.restore_state(saved)
+    assert ids(tracker.update(sample(5, 0.38))) == [2]
+    tracker.restore_state(saved)
+    assert ids(
+        tracker.update(sample(5, 0.36).model_copy(update={"captured_at": batch(10).captured_at}))
+    ) == [2]

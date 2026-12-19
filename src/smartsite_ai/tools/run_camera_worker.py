@@ -225,7 +225,7 @@ async def run_worker(args: argparse.Namespace, *, settings: Settings | None = No
                 poller.enable_generation_ack(frame_source)
             stream = StreamWorker(config=source_config, source=frame_source)
             pipeline = Mf05Mf06Pipeline(
-                tracker=IoUPersonTracker(max_missed_frames=1, require_motion_after_dropout=True),
+                tracker=IoUPersonTracker(require_motion_after_dropout=True),
                 ppe=PpePipeline(),
                 zones=RestrictedZonePipeline(),
                 ppe_region_id=str(args.ppe_region_id),

@@ -164,7 +164,10 @@ def _shirt(
 
 _FLANK_COLUMNS = (0.35, 0.20, 0.65, 0.80)
 _FLANK_ROWS = ((0.55, 0.65, 0.75), (0.27, 0.37, 0.47))
-_FLANK_STRIPS = tuple((u, rows) for rows in _FLANK_ROWS for u in _FLANK_COLUMNS)
+# Extra points between the existing columns can see a narrow section of torso.
+# Preserve the first four columns in each band for the paired flank checks.
+_POINT_COLUMNS = (*_FLANK_COLUMNS, 0.275, 0.725, 0.425, 0.575)
+_FLANK_STRIPS = tuple((u, rows) for rows in _FLANK_ROWS for u in _POINT_COLUMNS)
 
 
 def _flanks(frame: FrameEnvelope, box: NormalizedBoundingBox) -> tuple[int, ...]:
@@ -1326,7 +1329,8 @@ class IoUPersonTracker:
             columns = tuple(
                 i * 9
                 for i, (column, _) in enumerate(_FLANK_STRIPS)
-                if all((column < 0.5) == (anchor.x1 > old.x1) for anchor in anchors)
+                if column in _FLANK_COLUMNS
+                and all((column < 0.5) == (anchor.x1 > old.x1) for anchor in anchors)
             )
             columns_with_rows = tuple(
                 (side, 0b111)

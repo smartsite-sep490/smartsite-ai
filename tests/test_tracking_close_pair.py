@@ -32,6 +32,7 @@ def observe(
     lower_center=None,
     right_patch=None,
     visible_bodies=None,
+    narrow_band=None,
 ):
     b = batch(
         k,
@@ -76,6 +77,11 @@ def observe(
             for y in range(228, 305):
                 start = (y * 640 + x - 4) * 3
                 pixels[start : start + 27] = shade * 9
+    if narrow_band:
+        for y, shade in ((167, BLUE), (194, BLUE), (241, narrow_band), (268, narrow_band)):
+            for row in range(y - 3, y + 4):
+                start = (row * 640 + 296) * 3
+                pixels[start : start + 21] = shade * 7
     if shoulder_rows:
         for y, color in zip((167, 194, 220), shoulder_rows, strict=True):
             for row in range(y - 4, y + 5):
@@ -1318,3 +1324,32 @@ def test_one_weak_obstruction_cannot_enable_a_stationary_reassociation():
     for k in (3, 4):
         assert owner not in observe(tracker, k, [other], period=33, **patches)
     assert owner not in observe(tracker, 5, [rear, other], period=33, **patches)
+
+
+def test_thin_exposed_band_needs_distinct_points_at_both_heights():
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    front = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    distant = ((0.75, 0.2, 0.91, 0.7), RED)
+    for misses in (2, 3):
+        for fault in ("absent", "flat", "different", "continuous"):
+            tracker = IoUPersonTracker(require_motion_after_dropout=True)
+            for k in range(3):
+                seen = observe(tracker, k, [front, rear, distant], period=33, narrow_band=RED)
+            owner = next(i for i, x in seen.items() if x == 0.38)
+            for k in range(3, 3 + misses):
+                band = RED
+                if k == 4:
+                    if fault == "absent":
+                        band = None
+                    if fault == "flat":
+                        band = BLUE
+                seen = observe(tracker, k, [distant], period=33, narrow_band=band)
+                assert owner not in seen
+            result = observe(
+                tracker,
+                3 + misses,
+                [distant, rear],
+                period=33,
+                narrow_band=BLUE if fault == "different" else RED,
+            )
+            assert (result.get(owner) == 0.38) == (fault == "continuous"), (misses, fault)

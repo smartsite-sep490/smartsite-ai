@@ -211,14 +211,17 @@ def _flanks(frame: FrameEnvelope, box: NormalizedBoundingBox) -> tuple[int, ...]
     """Transient colour bands on both sides of the torso, without retaining pixels."""
     width = (box.x2 - box.x1) * frame.width
     height = (box.y2 - box.y1) * frame.height
-    if width < 64 or height < 140:
+    if width < 40 or height < 120:
         return ()
     samples = []
     pixels = frame.payload
-    # Median of the centre and its four neighbours two pixels away.
+    # At 40px width adjacent columns are only about three pixels apart.
+    # Shrink the sampling radius to limit overlap. The lower shirt
+    # reference also needs a silhouette at least 120px high.
     # Compute the BGR byte strides once instead of building an offset list
     # and generator per channel for each person on every frame.
-    vertical = 6 * frame.width
+    stride = 3 if width < 64 or height < 140 else 6
+    vertical = stride * frame.width
     for u, rows in _FLANK_STRIPS:
         x = round(box.x1 * frame.width + u * width)
         for v in rows:
@@ -229,8 +232,8 @@ def _flanks(frame: FrameEnvelope, box: NormalizedBoundingBox) -> tuple[int, ...]
                     sorted(
                         (
                             pixels[i],
-                            pixels[i - 6],
-                            pixels[i + 6],
+                            pixels[i - stride],
+                            pixels[i + stride],
                             pixels[i - vertical],
                             pixels[i + vertical],
                         )

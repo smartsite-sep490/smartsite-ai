@@ -746,6 +746,12 @@ outside the sampled area need not block it. Only colour summaries are
 kept for this check. Smaller silhouettes also compare the row colours
 at return so reversed stripes cannot pass on average colour alone.
 
+Two-sided torso checks require a box at least 40 pixels wide and 120
+pixels high. Use a one-pixel median radius below 64 pixels in width or
+140 in height to limit mixing between columns. Larger boxes keep their
+two-pixel radius. The confidence and visual continuity requirements stay
+the same.
+
 For slight overlap (at most 0.20 IoU), a stable, independently assigned
 neighbour can support a display-only return after two or three missed
 detections in at most 200 ms. The same neighbour must stay in contact

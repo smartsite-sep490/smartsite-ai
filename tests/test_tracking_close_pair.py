@@ -1498,3 +1498,30 @@ def test_grazing_neighbour_needs_continuous_support(gap, case):
         if missing:
             assert original not in result
     assert (result.get(original) == A[0]) == (case == "same")
+
+
+@pytest.mark.parametrize("gap", [2, 3])
+@pytest.mark.parametrize("fault", [None, "hidden", "swapped", "too_small"])
+def test_small_rear_torso_requires_continuous_contrast(gap, fault):
+    t = IoUPersonTracker(require_motion_after_dropout=True)
+    width = 36 if fault == "too_small" else 46
+    rear = (((256 - width / 2) / 640, 0.30, (256 + width / 2) / 640, 0.56), BLUE)
+    front = ((0.40, 0.30, 0.47, 0.56), BLUE)
+    for k in range(gap + 4):
+        missing = 3 <= k < gap + 3
+        scene = [front] if missing else [front, rear]
+        blank = fault == "hidden" and k == 4
+        swapped = fault == "swapped" and k == gap + 3
+        result = observe(
+            t,
+            k,
+            scene,
+            period=33,
+            visible_bodies=[front] if blank else [front, rear],
+            stripe=None if blank or swapped else (250, RED),
+        )
+        if k == 2:
+            owner = next(tid for tid, x in result.items() if x == rear[0][0])
+        if missing:
+            assert owner not in result
+    assert (result.get(owner) == rear[0][0]) == (fault is None)

@@ -216,3 +216,82 @@ def test_unrelated_merge_does_not_erase_a_distant_visual_return(merge_at):
         )
         left = [p.track_id for p in result.persons if p.bounding_box.x1 < 0.5]
         assert left == ([] if 3 <= k < 6 else [1])
+
+
+@pytest.mark.parametrize("gap", [2, 3])
+@pytest.mark.parametrize(
+    "case", ["visible", "covered", "rival", "replacement", "slow", "neighbour", "flat", "occluded"]
+)
+def test_medium_person_requires_continuous_visual_support(gap, case):
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    for k in range(4 + gap):
+        x = 240 + 2 * k
+        target = detection("person", ((x - 40) / 640, 0.25, (x + 40) / 640, 0.75))
+        missing = 3 <= k < 3 + gap
+        boxes = [] if missing else [target]
+        if case == "neighbour" or (case == "rival" and k == 3 + gap):
+            boxes.append(detection("person", (0.49, 0.25, 0.60, 0.75)))
+        if case == "occluded" and k == 3:
+            boxes.append(detection("person", (0.406, 0.25, 0.55, 0.75)))
+        stamp = batch(0).captured_at + timedelta(milliseconds=k * (100 if case == "slow" else 33))
+        b = batch(k, *boxes).model_copy(update={"captured_at": stamp})
+        _, frame = make_sample(k)
+        pixels = bytearray(b"\xb0" * 640 * 480 * 3)
+        if not (k == 4 and case == "covered"):
+            for row in range(120, 360):
+                start = (row * 640 + x - 34) * 3
+                colour = 40 if row < 200 else 90
+                if case == "flat":
+                    colour = 64
+                if case == "replacement" and k == 3 + gap:
+                    colour = 130 - colour
+                pixels[start : start + 68 * 3] = bytes([colour]) * (68 * 3)
+        result = tracker.update(
+            b,
+            source_frame=frame.model_copy(update={"payload": bytes(pixels), "captured_at": stamp}),
+        )
+        if missing:
+            assert all(p.track_id != 1 for p in result.persons)
+        if k == 2:
+            first = result.subject_segments[0].segment_id
+    assert result.persons
+    owners = [p.track_id for p in result.persons if p.bounding_box == target.bounding_box]
+    assert len(owners) == 1
+    assert (owners == [1]) == (case in ("visible", "neighbour"))
+    if case == "neighbour":
+        assert any(p.track_id == 2 and p.bounding_box.x1 == 0.49 for p in result.persons)
+    assert all(seg.segment_id != first for seg in result.subject_segments)
+
+
+def test_same_mean_shirt_colour_cannot_hide_reversed_stripes():
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    for k in range(6):
+        b, frame = make_sample(k, missing=3 <= k < 5)
+        pixels = bytearray(frame.payload)
+        x = 240 + min(k, 5) * 4
+        for y in range(120, 170):
+            start = (y * 640 + x - 7) * 3
+            shade = 25 if (y < 152) != (k == 5) else 95
+            pixels[start : start + 42] = bytes([shade]) * 42
+        result = tracker.update(b, source_frame=frame.model_copy(update={"payload": bytes(pixels)}))
+    assert result.persons[0].track_id != 1
+
+
+@pytest.mark.parametrize("edges", [(0.401, 0.505), (0.28, 0.37)])
+def test_weak_sidelobe_cannot_inherit_a_strong_person(edges):
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    for k in range(4):
+        box = (0.30, 0.2, 0.50, 0.70) if k < 3 else (edges[0], 0.2, edges[1], 0.70)
+        b, frame = make_sample(k)
+        stamp = batch(0).captured_at + timedelta(milliseconds=k * 33)
+        b = b.model_copy(
+            update={
+                "detections": (detection("person", box, 0.9 if k < 3 else 0.31),),
+                "captured_at": stamp,
+            }
+        )
+        result = tracker.update(b, source_frame=frame.model_copy(update={"captured_at": stamp}))
+        if k == 2:
+            first = result.subject_segments[0].segment_id
+    assert result.persons[0].track_id != 1
+    assert result.subject_segments[0].segment_id != first

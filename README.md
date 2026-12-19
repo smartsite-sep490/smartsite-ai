@@ -735,6 +735,24 @@ absence. Each return begins a new evidence segment. A numeric ID carries
 neither identity nor permission. Multi-frame admission still retires a
 track immediately on a miss.
 
+For source-backed tracking, a person taller than a quarter of the frame
+and up to 60% of its height can recover the display number after at most
+three misses within 200 ms. This requires a strong detection at each end,
+three observations before the gap, and contrast across four torso rows
+that stay consistent throughout. Compare both the original position and
+the returning crop. A new rival beside the return or an obstruction over
+the sampled area invalidates the link. A separately tracked neighbour
+outside the sampled area need not block it. Only colour summaries are
+kept for this check. Smaller silhouettes also compare the row colours
+at return so reversed stripes cannot pass on average colour alone.
+
+When a nearby detection splits on the next sample within 50 ms, an
+otherwise retired number can survive only as a display cue if overlap
+is strong and unambiguous in both directions and both torso bands
+agree. This recovery also starts a new evidence segment. A weak side
+fragment that excludes the centre of an established strong detection
+cannot inherit the former number or evidence on the default worker path.
+
 An unrelated merge cannot erase a continuously visible small silhouette.
 The visual return is checked while ambiguous prior owners can still veto it.
 For consecutive high-rate frames, a close rival can be distinguished using

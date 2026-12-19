@@ -78,6 +78,19 @@ def _competes(
     )
 
 
+def _weak_side_fragment(previous: NormalizedDetection, current: NormalizedDetection) -> bool:
+    """A narrow side proposal can overlap by IoU while excluding the old centre."""
+    if previous.confidence < 0.5 or current.confidence >= 0.4:
+        return False
+    old, new = previous.bounding_box, current.bounding_box
+    centre = (old.x1 + old.x2) / 2
+    return (
+        not new.x1 <= centre <= new.x2
+        and new.x2 - new.x1 <= 0.55 * (old.x2 - old.x1)
+        and new.y2 - new.y1 >= 0.8 * (old.y2 - old.y1)
+    )
+
+
 def _nested_fragment(part: NormalizedDetection, whole: NormalizedDetection) -> bool:
     """Two weak proposals sharing the same crown and silhouette at different crop heights."""
     if part.confidence > 0.46 or part.confidence > whole.confidence + 0.08:
@@ -780,6 +793,16 @@ class IoUPersonTracker:
         if source_frame and visual_pairs and self._require_motion_after_dropout:
             for tid, index in tuple(assignments.items()):
                 candidate = self._tracks[tid]
+                # A weak side fragment beside a vanished detection is still
+                # displayed, but cannot inherit its number or PPE evidence.
+                if (
+                    self._iou_threshold == 0.3
+                    and len(candidate.history) == 3
+                    and _weak_side_fragment(candidate.detection, person_detections[index])
+                ):
+                    del assignments[tid]
+                    del self._tracks[tid]
+                    continue
                 if (
                     candidate.missed_frames >= 2
                     and candidate.flanks
@@ -884,7 +907,15 @@ class IoUPersonTracker:
                 and self._max_missed_frames == 2
                 and self._confirmation_frames == 1
             ):
-                trace = TorsoTrace.start(source_frame, track.detection.bounding_box)
+                trace = TorsoTrace.start(
+                    source_frame,
+                    track.detection.bounding_box,
+                    allow_medium=(
+                        visual_pairs
+                        and self._require_motion_after_dropout
+                        and track.detection.confidence >= 0.5
+                    ),
+                )
                 if trace and not any(
                     j != detection_index and trace.near(source_frame, d.bounding_box)
                     for j, d in enumerate(person_detections)
@@ -2000,6 +2031,10 @@ class IoUPersonTracker:
                 continue
             distant = previous.distant(frame)
             elapsed = (frame.captured_at - track.history[-1][0]).total_seconds()
+            # Restrict larger subjects to brief video-rate dropouts. The old
+            # torso location and the returning crop must agree independently.
+            if previous.medium and elapsed > 0.20:
+                continue
             if not 0 < elapsed <= (2.5 if distant else 1.5):
                 continue
             nearby = [i for i, d in enumerate(detections) if previous.near(frame, d.bounding_box)]
@@ -2017,8 +2052,23 @@ class IoUPersonTracker:
             index = nearby[0]
             candidate = detections[index]
 
-            if candidate.confidence < max(self._new_track_confidence or 0.0, 0.3):
+            if candidate.confidence < max(
+                self._new_track_confidence or 0.0, 0.5 if previous.medium else 0.3
+            ):
                 continue
+            if previous.medium:
+                # A person beside the trace is safe only if independently
+                # accounted for. A new rival in the return frame vetoes reuse.
+                established = {
+                    assigned_index
+                    for tid, assigned_index in assignments.items()
+                    if not self._tracks[tid].missed_frames and len(self._tracks[tid].history) == 3
+                }
+                if any(
+                    j != index and j not in established and previous.borders(frame, d.bounding_box)
+                    for j, d in enumerate(detections)
+                ):
+                    continue
             trace = previous.match_return(frame, candidate.bounding_box)
             if not trace or any(
                 j != index and trace.near(frame, d.bounding_box) for j, d in enumerate(detections)

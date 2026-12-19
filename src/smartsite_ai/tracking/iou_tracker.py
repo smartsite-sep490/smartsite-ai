@@ -329,6 +329,7 @@ class _Exposed:
     anchors: tuple[NormalizedBoundingBox, ...]
     strips: tuple[tuple[int, int], ...]
     points: tuple[int, ...]
+    missing_anchor: NormalizedBoundingBox | None = None
 
 
 # Byte offsets in _flanks. A sample can support the track only where it was
@@ -375,7 +376,14 @@ def _persistent_points(
         return ()
     for channel in range(3):
         values = sorted(reference[i + channel] for i in stable)
-        if values[-2] - values[1] >= 40:
+        if values[-2] - values[1] < 40:
+            continue
+        # Samples can all drift toward the same background colour while
+        # individually staying within tolerance. Preserve the separation
+        # of the original low and high groups at each intermediate frame.
+        low = max(sampled[i + channel] for i in stable if reference[i + channel] <= values[1])
+        high = min(sampled[i + channel] for i in stable if reference[i + channel] >= values[-2])
+        if high - low >= 16:
             return stable
     return ()
 
@@ -1337,10 +1345,34 @@ class IoUPersonTracker:
                 rear.exposed.anchors,
                 rear.exposed.points,
             )
-        # Require a unique current box for every original obstruction. Never
-        # interpret a merged obstruction or an extra neighbour as the return.
         close = [i for i, d in enumerate(people) if bounding_box_iou(old, d.bounding_box) > 0.2]
-        if len(close) not in (len(anchors), len(anchors) + 1):
+        missing = rear.exposed.missing_anchor if rear.exposed else None
+        if not rear.missed_frames and len(close) == len(anchors) - 1:
+            # A detector can drop the neighbour on the same sample. Only
+            # start this path at the first miss. A merged box cannot stand
+            # for two anchors, and losing a second anchor ends the proof.
+            absent = [
+                t.detection
+                for t in neighbours
+                if not any(
+                    bounding_box_iou(t.detection.bounding_box, people[i].bounding_box) >= 0.8
+                    for i in close
+                )
+            ]
+            if len(absent) != 1 or absent[0].confidence < 0.25:
+                return False
+            missing = absent[0].bounding_box
+            if bounding_box_iou(old, missing) > 0.65:
+                return False
+            anchors = tuple(a for a in anchors if a is not missing)
+        if missing is not None:
+            if not people:
+                return False
+            # One textured stripe alone could be static background. Require
+            # the same visible points on both bands throughout the gap.
+            columns_with_rows = ()
+        # Require one unique current box for each remaining obstruction.
+        if not len(anchors) <= len(close) <= len(anchors) + 1 + int(missing is not None):
             return False
         fronts: list[int] = []
         for anchor in anchors:
@@ -1355,7 +1387,24 @@ class IoUPersonTracker:
             ):
                 return False
             fronts.append(matches[0])
+        # Keep the missing neighbour's original geometry fixed. If it comes
+        # back it masks pixels again, but must never become the rear owner.
+        next_anchors = tuple(people[i].bounding_box for i in fronts)
+        if missing is not None:
+            returning = [
+                i for i in close if bounding_box_iou(missing, people[i].bounding_box) >= 0.8
+            ]
+            if len(returning) > 1 or any(
+                i in fronts
+                or people[i].confidence < 0.4
+                or bounding_box_iou(old, people[i].bounding_box) > 0.65
+                for i in returning
+            ):
+                return False
+            fronts.extend(returning)
         close = [i for i in close if i not in fronts]
+        if len(close) > 1:
+            return False
         sampled = _flanks(frame, old)
 
         # Intersect support through time. A different pair on the next
@@ -1395,7 +1444,10 @@ class IoUPersonTracker:
                 replace(
                     rear,
                     exposed=_Exposed(
-                        tuple(people[i].bounding_box for i in fronts), tuple(supported), points
+                        next_anchors,
+                        tuple(supported),
+                        points,
+                        missing,
                     ),
                     behind=behind,
                     lower_required=lower_required,
@@ -1412,6 +1464,7 @@ class IoUPersonTracker:
             or j in assigned.values()
             or people[j].confidence < 0.5
             or overlap < 0.8
+            or (missing is not None and bounding_box_iou(box, missing) > 0.65)
             # The old crop can miss a new neighbour at the returning position.
             # Only the original, uniquely matched obstructions are exempt.
             or any(

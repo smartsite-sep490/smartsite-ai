@@ -771,6 +771,17 @@ During a gap both the foreground match and the exposed strip can stay
 eligible. When one loses support the other can still be used only if it was
 continuously supported from the first miss. Do not combine partial histories.
 Only the display number can return. Full occlusion provides no strip evidence.
+
+When one obstruction is also lost on the first missed sample, the strip
+check cannot continue. For a two- or three-sample gap a separate check
+can preserve a display number if the same exposed points in both torso
+bands remain visible and retain their contrast, including at the returning
+box. Only one missing obstruction is tolerated. It must have confidence
+of at least 0.25 and have overlapped the old target by at most 0.65 IoU.
+Its original geometry is kept solely to reject ambiguity. A detection
+matching both obstructions, a second loss, an empty scene, a new rival
+or a change of view blocks this recovery. The detector must still supply
+the returning box. No box or PPE evidence is emitted for the absent person.
 When a weak box spans two people and the front detection is missing, stable
 front geometry and matching image samples can veto that combined box only
 with independent current support for the rear person. This creates no detection.

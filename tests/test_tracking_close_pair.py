@@ -1195,3 +1195,126 @@ def test_new_neighbour_of_shifted_return_blocks_exposed_points_recovery():
                 result = observe(tracker, 3 + misses, scene, period=33, **patches)
                 assert target not in result
                 assert sorted(result.values()) == [rival_x, 0.34, shift_x]
+
+
+def test_missing_obstruction_requires_continuous_two_band_evidence_and_unique_return():
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    left = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    high = ((0.35, 0.10, 0.46, 0.52), RED)
+    distant = ((0.75, 0.2, 0.91, 0.7), RED)
+    patches = {"stripe_rows": (RED,) * 3, "shoulder_rows": (BLUE,) * 3}
+    for remaining in ([], [high]):
+        for misses in (2, 3):
+            for fault in (
+                None,
+                "front_returns",
+                "replaced",
+                "lost",
+                "rival",
+                "revision",
+                "flat",
+                "empty",
+            ):
+                tracker = IoUPersonTracker(require_motion_after_dropout=True)
+                for k in range(3):
+                    seen = observe(
+                        tracker, k, [left, *remaining, rear, distant], period=33, **patches
+                    )
+                owner = next(i for i, x in seen.items() if x == 0.38)
+                for k in range(3, 3 + misses):
+                    visible = [*remaining, distant]
+                    samples = patches
+                    if fault == "front_returns" and k >= 4:
+                        visible.append(left)
+                    if k == 4:
+                        if fault == "lost":
+                            samples = {}
+                        if fault == "flat":
+                            samples = dict(patches, shoulder_rows=(RED,) * 3)
+                        if fault == "empty":
+                            visible = []
+                    assert owner not in observe(tracker, k, visible, period=33, **samples)
+                state = tracker.checkpoint_state()
+                scene = [rear, *remaining, distant]
+                if fault == "front_returns":
+                    scene.append(left)
+                if fault == "rival":
+                    scene.append(((0.41, 0.2, 0.53, 0.75), BLUE))
+                for order in (scene, scene[::-1]):
+                    tracker.restore_state(state)
+                    result = observe(
+                        tracker,
+                        3 + misses,
+                        order,
+                        period=33,
+                        revision=2 if fault == "revision" else 1,
+                        stripe=(282, RED) if fault == "replaced" else None,
+                        **patches,
+                    )
+                    assert (result.get(owner) == 0.38) == (fault in (None, "front_returns")), (
+                        remaining,
+                        misses,
+                        fault,
+                    )
+                    if fault is None:
+                        segments = tracker.checkpoint_state().segments.previous.subject_segments
+                        segment = next(s for s in segments if s.track_id == owner)
+                        assert segment.previous_sequence_number is None
+
+
+def test_return_cannot_use_one_merged_detection_as_both_obstructions():
+    left = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    second = ((0.325, 0.30, 0.425, 0.80), RED)
+    merged = ((0.3325, 0.30, 0.4325, 0.80), BLUE)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    distant = ((0.75, 0.20, 0.91, 0.70), RED)
+    patches = {"stripe_rows": (RED,) * 3, "shoulder_rows": (BLUE,) * 3}
+    for misses in (2, 3):
+        tracker = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(3):
+            seen = observe(tracker, k, [second, left, rear, distant], period=33, **patches)
+        owner = next(i for i, x in seen.items() if x == 0.38)
+        assert owner not in observe(tracker, 3, [left, distant], period=33, **patches)
+        for k in range(4, 3 + misses):
+            assert owner not in observe(tracker, k, [merged, distant], period=33, **patches)
+        state = tracker.checkpoint_state()
+        for scene in ([merged, distant, rear], [rear, distant, merged]):
+            tracker.restore_state(state)
+            result = observe(tracker, 3 + misses, scene, period=33, **patches)
+            assert 0.38 in result.values()
+            assert owner not in result
+
+
+def test_an_intermediate_flat_patch_cannot_support_two_initially_distinct_bands():
+    left = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    distant = ((0.75, 0.20, 0.91, 0.70), RED)
+    patches = {"stripe_rows": (bytes([100] * 3),) * 3, "shoulder_rows": (bytes([148] * 3),) * 3}
+    flat = (bytes([124] * 3),) * 3
+    for interrupted in (False, True):
+        tracker = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(3):
+            seen = observe(tracker, k, [left, rear, distant], period=33, **patches)
+        owner = next(i for i, x in seen.items() if x == 0.38)
+        for k in (3, 4):
+            samples = (
+                dict(stripe_rows=flat, shoulder_rows=flat) if interrupted and k == 4 else patches
+            )
+            assert owner not in observe(tracker, k, [distant], period=33, **samples)
+        result = observe(tracker, 5, [rear, distant], period=33, **patches)
+        assert (result.get(owner) == 0.38) == (not interrupted)
+
+
+def test_one_weak_obstruction_cannot_enable_a_stationary_reassociation():
+    left = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    other = ((0.75, 0.20, 0.91, 0.70), RED)
+    patches = {"stripe_rows": (RED,) * 3, "shoulder_rows": (BLUE,) * 3}
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    for k in range(2):
+        seen = observe(tracker, k, [rear, other], period=33, **patches)
+    owner = next(i for i, x in seen.items() if x == 0.38)
+    assert owner in observe(tracker, 2, [left, rear, other], confidence=0.10, period=33, **patches)
+    for k in (3, 4):
+        assert owner not in observe(tracker, k, [other], period=33, **patches)
+    assert owner not in observe(tracker, 5, [rear, other], period=33, **patches)

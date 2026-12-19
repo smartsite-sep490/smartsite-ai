@@ -349,6 +349,36 @@ def test_shifted_torso_rejects_rivals_changed_colours_and_slow_samples():
         assert 1 not in observe(tracker, 1, group, period=period)
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_established_torso_beside_entering_rival_needs_clear_lead_and_distinct_bands(reverse):
+    for case in ("distinct", "same", "one_band", "tie", "weak", "recent", "slow"):
+        tracker = IoUPersonTracker(require_motion_after_dropout=True)
+        old = ((0.20, 0.30, 0.40, 0.70), RED)
+        moved = ((0.22, 0.30, 0.42, 0.70), RED)
+        left = 0.22 if case == "tie" else 0.264
+        rival = ((left, 0.30, left + 0.20, 0.70), RED if case == "same" else BLUE)
+        period = 100 if case == "slow" else 33
+        n = 1 if case == "recent" else 2
+        for step in range(n):
+            observe(
+                tracker, step, [old], period=period, confidence=0.42 if case == "weak" else 0.95
+            )
+        before = tracker.checkpoint_state().segments.previous
+        group = [rival, moved] if reverse else [moved, rival]
+        bodies = [moved, rival]
+        if case == "one_band":
+            bodies.append(((left, 0.46, left + 0.20, 0.70), RED))
+        result = observe(tracker, n, group, period=period, visible_bodies=bodies)
+        if case == "distinct":
+            assert result.get(1) == moved[0][0]
+        else:
+            assert 1 not in result, case
+        after = tracker.checkpoint_state().segments.previous
+        assert {s.segment_id for s in before.subject_segments}.isdisjoint(
+            s.segment_id for s in after.subject_segments
+        )
+
+
 def test_consistent_crops_survive_an_unrelated_split_at_video_rate():
     a = ((0.2, 0.3, 0.4, 0.7), RED)
     b = ((0.24, 0.3, 0.44, 0.7), BLUE)

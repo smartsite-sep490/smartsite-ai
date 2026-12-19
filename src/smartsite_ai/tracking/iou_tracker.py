@@ -78,6 +78,16 @@ def _competes(
     )
 
 
+def _distinct_bands(
+    rival: tuple[int, ...], prior: tuple[int, ...], current: tuple[int, ...]
+) -> bool:
+    return len(rival) >= 6 and all(
+        max(abs(band[h] - rival[h]) for h in range(k, k + 3)) >= 45
+        for band in (prior, current)
+        for k in (0, 3)
+    )
+
+
 def _weak_side_fragment(previous: NormalizedDetection, current: NormalizedDetection) -> bool:
     """A narrow side proposal can overlap by IoU while excluding the old centre."""
     if previous.confidence < 0.5 or current.confidence >= 0.4:
@@ -2745,12 +2755,30 @@ class IoUPersonTracker:
                 # Check every competitor in both directions, including assigned owners.
                 # A prior assignment must never turn a tie into a unique match.
                 limit = min(0.50, overlap - 0.25)
-                if any(
-                    j != idx and bounding_box_iou(old, other.bounding_box) >= limit
+
+                rivals = (
+                    (bounding_box_iou(old, other.bounding_box), shirts[j])
                     for j, other in enumerate(people)
-                ) or any(
-                    key != tid and bounding_box_iou(box, other.detection.bounding_box) >= limit
+                    if j != idx
+                )
+                owners = (
+                    (bounding_box_iou(box, other.detection.bounding_box), other.shirt)
                     for key, other in self._tracks.items()
+                    if key != tid
+                )
+                # A close rival needs clear separation in both colour bands
+                # from both frames, in addition to a strong geometric lead.
+                if any(
+                    iou >= limit
+                    and (
+                        len(track.history) < 2
+                        or min(scores) < 0.5
+                        or overlap < 0.80
+                        or iou >= min(0.65, overlap - 0.20)
+                        or not _distinct_bands(rival, track.shirt, shirts[idx])
+                    )
+                    for competitors in (rivals, owners)
+                    for iou, rival in competitors
                 ):
                     continue
                 kept[tid] = idx

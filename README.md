@@ -749,7 +749,11 @@ at return so reversed stripes cannot pass on average colour alone.
 When a nearby detection splits on the next sample within 50 ms, an
 otherwise retired number can survive only as a display cue if overlap
 is strong and unambiguous in both directions and both torso bands
-agree. This recovery also starts a new evidence segment. A weak side
+agree. With at least two observations a nearby rival can be excluded
+only if both bands clearly separate it from the prior and current crops.
+This exception requires two strong detections, at least 0.80 IoU, a lead
+above 0.20, and rival overlap below 0.65. Check new detections and existing
+owners, even if already assigned. This recovery starts a new evidence segment. A weak side
 fragment that excludes the centre of an established strong detection
 cannot inherit the former number or evidence on the default worker path.
 

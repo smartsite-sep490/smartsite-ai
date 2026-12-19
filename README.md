@@ -760,7 +760,8 @@ heuristic does not establish who returned after a full occlusion.
 
 When shirts look similar or the foreground track changes number, a separate
 check requires one of two strips on the exposed side to retain stable contrast
-at three heights through every missed frame. Alternating strips do not count.
+at the same two or three heights through every missed frame. Each check
+can only remove sample positions. Alternating strips or pairs do not count.
 One or two established foreground obstructions must each have a unique
 current match on every sample. Two obstructions must leave the same side
 visible. Merged boxes or an extra obstruction invalidate the match.

@@ -990,3 +990,30 @@ def test_matching_shirt_does_not_override_a_changed_side_after_two_misses():
             t, 5, [rear, front], period=33, flank=(RED, RED) if replacement else (BLUE, BLUE)
         )
         assert (result.get(target) == 0.38) == (not replacement)
+
+
+def test_partial_stripe_needs_same_two_distinct_rows_throughout():
+    front = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    original = (BLUE, RED, BLUE)
+    neutral = bytes((80, 80, 80))
+    for fault in (None, "alternate", "flat", "return"):
+        t = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(3):
+            initial = observe(t, k, [front, rear], period=33, stripe_rows=original)
+        target = next(i for i, x in initial.items() if x == 0.38)
+        for k in range(3, 6):
+            rows = (neutral, RED, BLUE)
+            if fault == "alternate" and k == 4:
+                rows = (BLUE, RED, neutral)
+            if fault == "flat":
+                rows = (BLUE, neutral, BLUE)
+            assert target not in observe(t, k, [front], period=33, stripe_rows=rows)
+        result = observe(
+            t,
+            6,
+            [rear, front],
+            period=33,
+            stripe_rows=original if fault != "return" else (BLUE, BLUE, RED),
+        )
+        assert (result.get(target) == 0.38) == (fault is None)

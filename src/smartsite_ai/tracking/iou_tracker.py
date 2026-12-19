@@ -281,7 +281,7 @@ class _MutableTrack:
     upper: tuple[int, ...] = field(default=(), repr=False)
     lower: tuple[int, ...] = field(default=(), repr=False)
     flanks: tuple[int, ...] = field(default=(), repr=False)
-    exposed: tuple[tuple[int, ...], tuple[NormalizedBoundingBox, ...]] | None = None
+    exposed: tuple[tuple[tuple[int, int], ...], tuple[NormalizedBoundingBox, ...]] | None = None
     behind: int | None = None
     lower_required: bool = False
     rejoined_at: datetime | None = None
@@ -1179,8 +1179,8 @@ class IoUPersonTracker:
                 for side in (9, 0, 27, 18)
                 if all(side in ((9, 0) if anchor.x1 > old.x1 else (27, 18)) for anchor in anchors)
             )
-            columns = tuple(
-                side
+            columns_with_rows = tuple(
+                (side, 0b111)
                 for side in columns
                 if not any(
                     t is not rear and _covers_stripe(old, t.detection.bounding_box, side)
@@ -1188,7 +1188,7 @@ class IoUPersonTracker:
                 )
             )
         else:
-            columns, anchors = rear.exposed
+            columns_with_rows, anchors = rear.exposed
         # Require a unique current box for every original obstruction. Never
         # interpret a merged obstruction or an extra neighbour as the return.
         close = [i for i, d in enumerate(people) if bounding_box_iou(old, d.bounding_box) > 0.2]
@@ -1210,21 +1210,31 @@ class IoUPersonTracker:
         close = [i for i in close if i not in fronts]
         sampled = _flanks(frame, old)
 
-        def supported(side: int) -> bool:
-            if any(
+        # Intersect support through time. A different pair on the next
+        # frame cannot replace a row lost during this dropout.
+        supported = []
+        for side, mask in columns_with_rows:
+            if not sampled or any(
                 _covers_stripe(old, d.bounding_box, side)
                 for j, d in enumerate(people)
                 if j not in close
             ):
-                return False
-            before = rear.flanks[side : side + 9]
-            now = sampled[side : side + 9]
-            if not now or max(abs(a - b) for a, b in zip(before, now, strict=True)) > 24:
-                return False
-            return max(max(before[k::3]) - min(before[k::3]) for k in range(3)) >= 32
-
-        columns = tuple(side for side in columns if supported(side))
-        if not columns:
+                continue
+            rows = [
+                r
+                for r in range(3)
+                if mask & (1 << r)
+                and all(
+                    abs(rear.flanks[i] - sampled[i]) <= 24
+                    for i in range(side + 3 * r, side + 3 * r + 3)
+                )
+            ]
+            if len(rows) < 2:
+                continue
+            colours = [rear.flanks[side + r * 3 : side + r * 3 + 3] for r in rows]
+            if max(max(channel) - min(channel) for channel in zip(*colours, strict=True)) >= 32:
+                supported.append((side, sum(1 << r for r in rows)))
+        if not supported:
             return False
         if not close:
             if rear.missed_frames >= 3:
@@ -1234,7 +1244,7 @@ class IoUPersonTracker:
             self._hidden += (
                 replace(
                     rear,
-                    exposed=(columns, tuple(people[i].bounding_box for i in fronts)),
+                    exposed=(tuple(supported), tuple(people[i].bounding_box for i in fronts)),
                     missed_frames=rear.missed_frames + 1,
                     trace=None,
                 ),
@@ -1257,7 +1267,7 @@ class IoUPersonTracker:
                     k != j and _covers_stripe(box, d.bounding_box, side)
                     for k, d in enumerate(people)
                 )
-                for side in columns
+                for side, _ in supported
             )
         ):
             return False

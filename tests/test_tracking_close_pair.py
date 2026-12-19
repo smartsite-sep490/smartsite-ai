@@ -25,6 +25,7 @@ def observe(
     stripe=None,
     sides=None,
     flank=None,
+    stripe_rows=None,
 ):
     b = batch(
         k,
@@ -57,6 +58,11 @@ def observe(
             for y in range(228, 305):
                 start = (y * 640 + x - 4) * 3
                 pixels[start : start + 27] = shade * 9
+    if stripe_rows:
+        for y, color in zip((241, 268, 294), stripe_rows, strict=True):
+            for row in range(y - 4, y + 5):
+                start = (row * 640 + 301) * 3
+                pixels[start : start + 27] = color * 9
     frame = FrameEnvelope(
         stream_id=b.stream_id,
         session_id=b.session_id,
@@ -763,3 +769,70 @@ def test_three_misses_allow_only_a_supported_outer_patch_on_exposed_side():
             observe(t, k, [front], period=33)
         result = observe(t, 6, [front, back], stripe=(stripe_x, RED), period=33)
         assert (result.get(2) == 0.34) == keep
+
+
+def test_dropout_with_similar_shirts_requires_unbroken_exposed_texture():
+    front = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    pattern = (BLUE, RED, BLUE)
+    for misses in (2, 3):
+        for fault in (None, "flat", "lower", "replacement", "covered", "interrupted", "revision"):
+            t = IoUPersonTracker(require_motion_after_dropout=True)
+            rows = (BLUE,) * 3 if fault == "flat" else pattern
+            for k in range(3):
+                initial = observe(t, k, [front, rear], period=33, stripe_rows=rows)
+            target = next(i for i, left in initial.items() if left == 0.38)
+            for k in range(3, 3 + misses):
+                people = [front]
+                if fault == "covered" and k == 4:
+                    people.append(((0.47, 0.44, 0.59, 0.91), RED))
+                visible = observe(
+                    t,
+                    k,
+                    people,
+                    period=33,
+                    stripe_rows=None if fault == "interrupted" and k == 4 else rows,
+                )
+                assert target not in visible
+            saved = t.checkpoint_state()
+            for order in ([front, rear], [rear, front]):
+                t.restore_state(saved)
+                result = observe(
+                    t,
+                    3 + misses,
+                    order,
+                    period=33,
+                    revision=2 if fault == "revision" else 1,
+                    stripe=(282, RED) if fault == "lower" else None,
+                    stripe_rows=(RED, BLUE, RED) if fault == "replacement" else rows,
+                )
+                assert (result.get(target) == 0.38) == (fault is None), fault
+                if fault is None:
+                    segments = t.checkpoint_state().segments.previous.subject_segments
+                    assert (
+                        next(s for s in segments if s.track_id == target).previous_sequence_number
+                        is None
+                    )
+
+
+def test_slightly_shifted_return_needs_two_matching_torso_bands_beside_exposed_stripe():
+    front = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    pattern = (BLUE, RED, BLUE)
+    for changed in (False, True):
+        t = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(3):
+            initial = observe(t, k, [front, rear], period=33, stripe_rows=pattern)
+        target = next(i for i, left in initial.items() if left == 0.38)
+        for k in range(3, 6):
+            observe(t, k, [front], period=33, stripe_rows=pattern)
+        shifted = ((0.39, 0.21, 0.51, 0.76), BLUE)
+        result = observe(
+            t,
+            6,
+            [front, shifted],
+            period=33,
+            stripe_rows=pattern,
+            stripe=(282, RED) if changed else None,
+        )
+        assert (result.get(target) == 0.39) == (not changed)

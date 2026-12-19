@@ -747,7 +747,8 @@ For live motion-gated tracking at the default overlap and miss settings, a
 stable pair can also bridge up to three missing proposals over at most 400 ms.
 For three misses or slower sampling, both torso bands must agree with
 the returning subject. Ambiguous matches expire without a prediction.
-The same foreground neighbour must remain independently matched. A single
+For the contrasting-shirt path, the same foreground neighbour must remain
+independently matched. A single
 return must agree with the prior crop and be visually distinct from that
 neighbour. A third neighbour overlapping the new crop can veto the return
 even if it barely overlaps the old crop. For large crops, a match in the upper torso cannot restore a
@@ -756,6 +757,13 @@ The first miss ends the evidence segment. During the gap the
 hidden number cannot compete for visible detections or generate a box.
 A view change, ambiguous return or timeout discards it. This short display
 heuristic does not establish who returned after a full occlusion.
+
+When shirts look similar or the foreground track changes number, a separate
+check requires an exposed outer strip with stable contrast at three heights
+through every missed frame. Exactly one foreground obstruction must remain
+spatially consistent. Any other box covering the strip interrupts this check.
+A returning box must uniquely match the old geometry and both torso bands.
+Only the display number can return. Full occlusion provides no strip evidence.
 
 During live visual tracking, a near-stationary rear box can survive a brief
 central obstruction when its exposed side stays distinctive at three heights.

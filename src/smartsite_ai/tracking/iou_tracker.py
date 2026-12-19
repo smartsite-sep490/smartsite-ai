@@ -181,6 +181,18 @@ def _flanks(frame: FrameEnvelope, box: NormalizedBoundingBox) -> tuple[int, ...]
     return tuple(samples)
 
 
+def _covers_stripe(box: NormalizedBoundingBox, other: NormalizedBoundingBox, side: int) -> bool:
+    # Include median radius and pixel rounding at the minimum 64 x 140 crop.
+    w, h = box.x2 - box.x1, box.y2 - box.y1
+    x = box.x1 + (0.2 if side == 9 else 0.8) * w
+    return (
+        other.x1 <= x + 0.04 * w
+        and other.x2 >= x - 0.04 * w
+        and other.y1 <= box.y1 + 0.77 * h
+        and other.y2 >= box.y1 + 0.53 * h
+    )
+
+
 def _covers_flank(box: NormalizedBoundingBox, other: NormalizedBoundingBox, start: int) -> bool:
     """Check the whole sample patch, even for neighbours with tiny overall IoU."""
     # Cover rounding and the two-pixel median radius at the minimum 64x140 size.
@@ -249,6 +261,7 @@ class _MutableTrack:
     upper: tuple[int, ...] = field(default=(), repr=False)
     lower: tuple[int, ...] = field(default=(), repr=False)
     flanks: tuple[int, ...] = field(default=(), repr=False)
+    exposed: tuple[int, NormalizedBoundingBox] | None = None
     behind: int | None = None
     rejoined_at: datetime | None = None
     missed_frames: int = 0
@@ -580,6 +593,7 @@ class IoUPersonTracker:
         hidden, self._hidden = self._hidden, ()
         if (
             visual_pairs
+            and source_frame is not None
             and not gap
             and self._require_motion_after_dropout
             and self._iou_threshold == 0.3
@@ -587,7 +601,13 @@ class IoUPersonTracker:
             and (hidden or len(assignments) < len(self._tracks))
         ):
             self._bridge_hidden(
-                batch, person_detections, shirts, assignments, retired_track_ids, hidden
+                batch,
+                person_detections,
+                shirts,
+                assignments,
+                retired_track_ids,
+                hidden,
+                source_frame,
             )
         # A merge elsewhere must not erase an independent visual trace.
         # Check before deletion so ambiguous former owners still veto nearby returns.
@@ -872,6 +892,7 @@ class IoUPersonTracker:
         assigned: dict[int, int],
         retired: set[int],
         hidden: tuple[_MutableTrack, ...],
+        frame: FrameEnvelope,
     ) -> None:
         """Keep a display number outside IoU matching during a short two-person merge."""
 
@@ -939,6 +960,17 @@ class IoUPersonTracker:
                 for tid, t in self._tracks.items()
                 if tid != rear.track_id and bounding_box_iou(old, t.detection.bounding_box) > 0.20
             ]
+            if rear.exposed is not None:
+                self._bridge_exposed(frame, rear, people, assigned, retired, hidden, None)
+                continue
+            if len(neighbours) == 1 and not rear.missed_frames:
+                neighbour = self._tracks[neighbours[0]]
+                if (
+                    neighbours[0] not in assigned or delta(rear.shirt, neighbour.shirt) < 60
+                ) and self._bridge_exposed(
+                    frame, rear, people, assigned, retired, hidden, neighbour
+                ):
+                    continue
             if len(neighbours) != 1 or neighbours[0] not in assigned:
                 continue
             front_id = neighbours[0]
@@ -1029,6 +1061,115 @@ class IoUPersonTracker:
                     rear, behind=None, rejoined_at=batch.captured_at
                 )
                 assigned[rear.track_id] = j
+
+    def _bridge_exposed(
+        self,
+        frame: FrameEnvelope,
+        rear: _MutableTrack,
+        people: tuple[NormalizedDetection, ...],
+        assigned: dict[int, int],
+        retired: set[int],
+        hidden: tuple[_MutableTrack, ...],
+        neighbour: _MutableTrack | None,
+    ) -> bool:
+        """Verify one continuously visible outer stripe independently of a neighbour ID."""
+        old = rear.detection.bounding_box
+        if (
+            not rear.flanks
+            or rear.detection.confidence < 0.5
+            or any(
+                t is not rear and bounding_box_iou(old, t.detection.bounding_box) > 0.2
+                for t in hidden
+            )
+        ):
+            return False
+        if rear.exposed is None:
+            if neighbour is None or neighbour.missed_frames:
+                return False
+            anchor = neighbour.detection.bounding_box
+            side = 9 if anchor.x1 > old.x1 else 27
+            if any(
+                t is not rear and _covers_stripe(old, t.detection.bounding_box, side)
+                for t in self._tracks.values()
+            ):
+                return False
+        else:
+            side, anchor = rear.exposed
+        # The neighbour's number may change, but there must still be a single
+        # distinct foreground box. Do not resolve a pile-up by iteration order.
+        close = [i for i, d in enumerate(people) if bounding_box_iou(old, d.bounding_box) > 0.2]
+        fronts = [i for i in close if bounding_box_iou(anchor, people[i].bounding_box) >= 0.8]
+        if len(fronts) != 1 or len(close) > 2:
+            return False
+        front = people[fronts[0]]
+        # A weaker obstruction can still exclude occupied pixels, but only
+        # with tighter agreement to the preceding frame. Never use it to
+        # confirm the returning person's detection.
+        if (
+            front.confidence < 0.25
+            or (front.confidence < 0.4 and bounding_box_iou(anchor, front.bounding_box) < 0.85)
+            or bounding_box_iou(old, front.bounding_box) > 0.65
+        ):
+            return False
+        close.remove(fronts[0])
+        if any(
+            _covers_stripe(old, d.bounding_box, side)
+            for j, d in enumerate(people)
+            if j not in close
+        ):
+            return False
+        before = rear.flanks[side : side + 9]
+        now = _flanks(frame, old)[side : side + 9]
+        if not now or max(abs(a - b) for a, b in zip(before, now, strict=True)) > 24:
+            return False
+        # A uniform wall or an untextured sleeve is not a continuity signal.
+        if max(max(before[k::3]) - min(before[k::3]) for k in range(3)) < 32:
+            return False
+        if not close:
+            if rear.missed_frames >= 3:
+                return False
+            if not rear.missed_frames:
+                retired.add(rear.track_id)
+            self._hidden += (
+                replace(
+                    rear,
+                    exposed=(side, front.bounding_box),
+                    missed_frames=rear.missed_frames + 1,
+                    trace=None,
+                ),
+            )
+            return True
+        j = close[0]
+        box = people[j].bounding_box
+        overlap = bounding_box_iou(old, box)
+        if (
+            rear.missed_frames < 1
+            or j in assigned.values()
+            or people[j].confidence < 0.5
+            or overlap < 0.8
+            or any(
+                bounding_box_iou(box, t.detection.bounding_box) > 0.65
+                for t in self._tracks.values()
+            )
+            or any(
+                k != j and _covers_stripe(box, d.bounding_box, side) for k, d in enumerate(people)
+            )
+        ):
+            return False
+        current = _shirt(frame, box)
+        # At the edge of the geometry gate a stationary background patch
+        # can outlast a moving person. Require both bands on the actual
+        # returning detection, not just pixels in the old rectangle.
+        shifted = overlap < 0.88
+        tolerance = 12 if shifted else 24
+        if (
+            min(len(current), len(rear.shirt)) < 6
+            or max(abs(a - b) for a, b in zip(current[:6], rear.shirt[:6], strict=True)) > tolerance
+        ):
+            return False
+        self._tracks[rear.track_id] = replace(rear, exposed=None, rejoined_at=frame.captured_at)
+        assigned[rear.track_id] = j
+        return True
 
     def _without_composites(
         self, people: tuple[NormalizedDetection, ...], at: datetime, frame: FrameEnvelope | None

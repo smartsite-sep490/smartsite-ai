@@ -26,6 +26,9 @@ def observe(
     sides=None,
     flank=None,
     stripe_rows=None,
+    inner_rows=None,
+    right_patch=None,
+    visible_bodies=None,
 ):
     b = batch(
         k,
@@ -38,7 +41,7 @@ def observe(
         update={"captured_at": batch(0).captured_at + timedelta(milliseconds=period * k)}
     )
     pixels = bytearray(640 * 480 * 3)
-    for (x, y, r, z), color in people:
+    for (x, y, r, z), color in people if visible_bodies is None else visible_bodies:
         center = round(320 * (x + r))
         for row in range(round(y * 480), round(z * 480)):
             start = (row * 640 + center - 17) * 3
@@ -48,6 +51,10 @@ def observe(
         for row in range(194, 280):
             start = (row * 640 + center - 17) * 3
             pixels[start : start + 105] = tint * 35
+    if right_patch:
+        for y in range(194, 280):
+            start = (y * 640 + 263) * 3
+            pixels[start : start + 60] = right_patch * 20
     if sides:
         for x, shade in zip((235, 277), sides, strict=True):
             for y in range(195, 284):
@@ -58,10 +65,12 @@ def observe(
             for y in range(228, 305):
                 start = (y * 640 + x - 4) * 3
                 pixels[start : start + 27] = shade * 9
-    if stripe_rows:
-        for y, color in zip((241, 268, 294), stripe_rows, strict=True):
+    for x, rows in ((305, stripe_rows), (293, inner_rows)):
+        if rows is None:
+            continue
+        for y, color in zip((241, 268, 294), rows, strict=True):
             for row in range(y - 4, y + 5):
-                start = (row * 640 + 301) * 3
+                start = (row * 640 + x - 4) * 3
                 pixels[start : start + 27] = color * 9
     frame = FrameEnvelope(
         stream_id=b.stream_id,
@@ -533,6 +542,19 @@ def test_hidden_return_matching_only_upper_band_cannot_inherit_rear_id():
         assert result == {1: 0.30, 3: 0.34}
 
 
+def test_hidden_return_rejects_mixed_moderate_and_strong_lower_disagreement():
+    front = ((0.30, 0.30, 0.40, 0.80), RED)
+    back = ((0.34, 0.18, 0.46, 0.75), BLUE)
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    for k in range(3):
+        assert observe(tracker, k, [front, back], period=33) == {1: 0.30, 2: 0.34}
+    for k in (3, 4):
+        assert observe(tracker, k, [front], period=33) == {1: 0.30}
+    changed = bytes((185, 34, 34))
+    result = observe(tracker, 5, [back, front], period=33, stripe=(256, changed), right_patch=RED)
+    assert result == {1: 0.30, 3: 0.34}
+
+
 def test_hidden_return_must_have_one_neighbour_in_current_geometry_too():
     front = ((0.30, 0.30, 0.40, 0.80), RED)
     back = ((0.34, 0.18, 0.46, 0.75), BLUE)
@@ -836,3 +858,71 @@ def test_slightly_shifted_return_needs_two_matching_torso_bands_beside_exposed_s
             stripe=(282, RED) if changed else None,
         )
         assert (result.get(target) == 0.39) == (not changed)
+
+
+def test_inner_stripe_must_remain_visible_on_every_frame_of_a_dropout():
+    front = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    pattern = (BLUE, RED, BLUE)
+    for fault in (None, "swap", "blocked"):
+        t = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(3):
+            initial = observe(t, k, [front, rear], period=33, inner_rows=pattern)
+        target = next(i for i, left in initial.items() if left == 0.38)
+        for k in range(3, 6):
+            visible = [front]
+            if fault == "blocked" and k == 4:
+                visible.append(((0.455, 0.46, 0.58, 0.95), RED))
+            swap = fault == "swap" and k == 4
+            assert target not in observe(
+                t,
+                k,
+                visible,
+                period=33,
+                inner_rows=None if swap else pattern,
+                stripe_rows=pattern if swap else None,
+            )
+        result = observe(t, 6, [front, rear], period=33, inner_rows=pattern)
+        assert (result.get(target) == 0.38) == (fault is None)
+
+
+def test_missing_front_is_not_replaced_by_a_weak_box_covering_both_people():
+    front = ((0.30, 0.30, 0.40, 0.80), RED)
+    back = ((0.35, 0.18, 0.46, 0.75), BLUE)
+    wide = ((0.30, 0.30, 0.46, 0.80), RED)
+    for others in ([], [((0.76, 0.1, 0.9, 0.8), BLUE)]):
+        for confidence in (0.45, 0.95):
+            t = IoUPersonTracker(require_motion_after_dropout=True)
+            for k in range(4):
+                before = observe(t, k, [front, back], period=33)
+            result = observe(
+                t,
+                4,
+                [wide, back, *others],
+                period=33,
+                confidence=confidence,
+                visible_bodies=[front, back, *others],
+            )
+            if confidence < 0.5:
+                assert sorted(result.values()) == [0.35] + [0.76] * len(others)
+            else:
+                assert len(result) == 2 + len(others)
+            assert len(before) == 2
+
+
+def test_close_group_after_two_misses_needs_stronger_colour_support():
+    for colour in (BLUE, bytes((185, 34, 34))):
+        t = IoUPersonTracker(require_motion_after_dropout=True)
+        front = ((0.23, 0.27, 0.295, 0.63), BLUE)
+        rear = ((0.264, 0.28, 0.339, 0.674), BLUE)
+        for k in range(4):
+            assert observe(t, k, [front, rear], period=33) == {1: 0.23, 2: 0.264}
+        for k in (4, 5):
+            assert observe(t, k, [front], period=33) == {1: 0.23}
+        result = observe(
+            t,
+            6,
+            [((0.239, 0.27, 0.301, 0.64), BLUE), ((0.269, 0.285, 0.345, 0.674), colour)],
+            period=33,
+        )
+        assert (result.get(2) == 0.269) == (colour == BLUE)

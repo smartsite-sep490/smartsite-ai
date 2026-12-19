@@ -759,11 +759,18 @@ A view change, ambiguous return or timeout discards it. This short display
 heuristic does not establish who returned after a full occlusion.
 
 When shirts look similar or the foreground track changes number, a separate
-check requires an exposed outer strip with stable contrast at three heights
-through every missed frame. Exactly one foreground obstruction must remain
-spatially consistent. Any other box covering the strip interrupts this check.
+check requires one of two strips on the exposed side to retain stable contrast
+at three heights through every missed frame. Alternating strips do not count.
+Exactly one foreground obstruction must remain spatially consistent.
+Any other box covering the strip interrupts this check.
 A returning box must uniquely match the old geometry and both torso bands.
 Only the display number can return. Full occlusion provides no strip evidence.
+When a weak box spans two people and the front detection is missing, stable
+front geometry and matching image samples can veto that combined box only
+with independent current support for the rear person. This creates no detection.
+For two or more missed frames, reciprocal group matching also requires closer
+torso colour agreement than uninterrupted motion. This can fragment an ID when
+illumination changes. It is not evidence of worker identity.
 
 During live visual tracking, a near-stationary rear box can survive a brief
 central obstruction when its exposed side stays distinctive at three heights.

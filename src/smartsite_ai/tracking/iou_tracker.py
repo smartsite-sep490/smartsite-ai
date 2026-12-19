@@ -370,6 +370,7 @@ class _Exposed:
     strips: tuple[tuple[int, int], ...]
     points: tuple[int, ...]
     missing_anchor: NormalizedBoundingBox | None = None
+    edge_owner: int | None = None
 
 
 # Byte offsets in _flanks. A sample can support the track only where it was
@@ -1218,6 +1219,22 @@ class IoUPersonTracker:
             ):
                 self._bridge_exposed(frame, rear, people, assigned, retired, hidden, ())
                 continue
+            if not neighbours and not rear.missed_frames and rear.trace is None:
+                # Light overlap can block an isolated trace without qualifying
+                # as an obstruction. Bind to a stable, separately tracked peer.
+                peers = [
+                    tid
+                    for tid, t in self._tracks.items()
+                    if tid in assigned
+                    and len(t.history) == 3
+                    and not t.missed_frames
+                    and bounding_box_iou(old, t.detection.bounding_box) > 0
+                ]
+                if len(peers) == 1:
+                    self._bridge_exposed(
+                        frame, rear, people, assigned, retired, hidden, (), edge_owner=peers[0]
+                    )
+                continue
             if len(neighbours) == 2 and not rear.missed_frames:
                 self._bridge_exposed(
                     frame,
@@ -1384,6 +1401,7 @@ class IoUPersonTracker:
         hidden: tuple[_MutableTrack, ...],
         neighbours: tuple[_MutableTrack, ...],
         *,
+        edge_owner: int | None = None,
         behind: int | None = None,
         lower_required: bool = False,
     ) -> bool:
@@ -1399,7 +1417,7 @@ class IoUPersonTracker:
         ):
             return False
         if rear.exposed is None:
-            if not neighbours or any(t.missed_frames for t in neighbours):
+            if (not neighbours and edge_owner is None) or any(t.missed_frames for t in neighbours):
                 return False
             points = _visible_points(
                 old,
@@ -1412,7 +1430,8 @@ class IoUPersonTracker:
             columns = tuple(
                 i * 9
                 for i, (column, _) in enumerate(_FLANK_STRIPS)
-                if column in _FLANK_COLUMNS
+                if anchors
+                and column in _FLANK_COLUMNS
                 and all((column < 0.5) == (anchor.x1 > old.x1) for anchor in anchors)
             )
             columns_with_rows = tuple(
@@ -1427,6 +1446,7 @@ class IoUPersonTracker:
                 # A recently acquired obstruction cannot support a single stripe.
                 columns_with_rows = ()
         else:
+            edge_owner = rear.exposed.edge_owner
             columns_with_rows, anchors, points = (
                 rear.exposed.strips,
                 rear.exposed.anchors,
@@ -1471,6 +1491,17 @@ class IoUPersonTracker:
                     rear.prior_points,
                 )
 
+        if edge_owner is not None:
+            # Never replace a vanished peer with a different bystander. Without
+            # a central obstruction, one stripe is not sufficient evidence.
+            peer = assigned.get(edge_owner)
+            if (
+                peer is None
+                or not 0 < bounding_box_iou(old, people[peer].bounding_box) <= 0.2
+                or (frame.captured_at - rear.history[-1][0]).total_seconds() > 0.20
+            ):
+                return False
+            columns_with_rows = ()
         if missing is not None:
             if not people:
                 return False
@@ -1539,6 +1570,8 @@ class IoUPersonTracker:
                 supported.append((side, sum(1 << r for r in rows)))
         obstacles = tuple(d.bounding_box for j, d in enumerate(people) if j not in close)
         points = _persistent_points(rear.flanks, sampled, _visible_points(old, obstacles, points))
+        if edge_owner is not None and len(points) < 12:
+            return False
         if not supported and not points:
             return False
         if not close:
@@ -1554,6 +1587,7 @@ class IoUPersonTracker:
                         tuple(supported),
                         points,
                         missing,
+                        edge_owner,
                     ),
                     behind=behind,
                     lower_required=lower_required,
@@ -1569,7 +1603,7 @@ class IoUPersonTracker:
             rear.missed_frames < 1
             or j in assigned.values()
             or people[j].confidence < 0.5
-            or overlap < 0.8
+            or overlap < (0.85 if edge_owner is not None else 0.8)
             or (missing is not None and bounding_box_iou(box, missing) > 0.65)
             # The old crop can miss a new neighbour at the returning position.
             # Only the original, uniquely matched obstructions are exempt.
@@ -1587,14 +1621,31 @@ class IoUPersonTracker:
             not any(_covers_stripe(box, other, side) for other in obstacles)
             for side, _ in supported
         )
-        if not stripe_matches and not (
-            rear.missed_frames >= 2
-            and points
-            and _persistent_points(
+        if not stripe_matches:
+            if rear.missed_frames < 2 or not points:
+                return False
+            returning_points = _persistent_points(
                 rear.flanks, _flanks(frame, box), _visible_points(box, obstacles, points)
             )
-        ):
-            return False
+            if not returning_points:
+                return False
+            half = len(rear.flanks) // 2
+            # A different person in the same position may share a small
+            # subset of the old colours. Require broad support at both
+            # positions against the last missing frame, before filtering.
+            if (
+                edge_owner is not None
+                and rear.exposed
+                and (
+                    len(returning_points) < 12
+                    or any(
+                        4 * sum((i < half) == lower for i in returning_points)
+                        < 3 * sum((i < half) == lower for i in rear.exposed.points)
+                        for lower in (True, False)
+                    )
+                )
+            ):
+                return False
         current = _shirt(frame, box)
         # At the edge of the geometry gate a stationary background patch
         # can outlast a moving person. Require both bands on the actual

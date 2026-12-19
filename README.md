@@ -746,6 +746,16 @@ outside the sampled area need not block it. Only colour summaries are
 kept for this check. Smaller silhouettes also compare the row colours
 at return so reversed stripes cannot pass on average colour alone.
 
+For slight overlap (at most 0.20 IoU), a stable, independently assigned
+neighbour can support a display-only return after two or three missed
+detections in at most 200 ms. The same neighbour must stay in contact
+with the old box. Require three prior observations, at least 0.85 IoU on
+return, and at least 12 continuously supported points across the upper
+and lower body. At least three quarters of the last missing sample's
+support in **each** band must agree at both the old and returning positions.
+A lost peer, new competing box or contradictory band blocks this route.
+This test cannot recover a person whose body is entirely hidden.
+
 When a nearby detection splits on the next sample within 50 ms, an
 otherwise retired number can survive only as a display cue if overlap
 is strong and unambiguous in both directions and both torso bands

@@ -1462,3 +1462,39 @@ def test_transient_weak_overlap_needs_independent_texture_before_and_through_dro
                 samples = {} if fault == "replacement" else textured
                 actual = observe(tracker, 3 + misses, scene, period=33, **samples)
                 assert (actual.get(tid) == 0.38) == (fault == "clean"), (misses, fault)
+
+
+@pytest.mark.parametrize("gap", [2, 3])
+@pytest.mark.parametrize(
+    "case",
+    ["same", "replaced", "obscured", "lost_neighbour", "partial", "late", "rival", "new_view"],
+)
+def test_grazing_neighbour_needs_continuous_support(gap, case):
+    t = IoUPersonTracker(require_motion_after_dropout=True)
+    # IoU 1/7. The upper torso is plain, but the waist remains distinct.
+    neighbour = ((0.45, 0.30, 0.65, 0.80), BLUE)
+    owner = (A, RED)
+    for k in range(gap + 4):
+        returning = k == gap + 3
+        missing = 3 <= k < gap + 3
+        person = (A, BLUE) if returning and case == "replaced" else owner
+        others = [] if case == "lost_neighbour" and k == 4 else [neighbour]
+        if case == "rival" and returning:
+            others.append(((0.22, 0.30, 0.42, 0.80), BLUE))
+        scene = others if missing else [*others, person]
+        blocked = case == "obscured" and k == 4
+        result = observe(
+            t,
+            k,
+            list(reversed(scene)) if k % 2 else scene,
+            visible_bodies=others if blocked else [*others, person],
+            period=100 if case == "late" else 33,
+            revision=2 if case == "new_view" and returning else 1,
+            sides=None if blocked else (BLUE, BLUE),
+            stripe=None if blocked else (221, RED if returning and case == "partial" else BLUE),
+        )
+        if k == 2:
+            original = next(tid for tid, x in result.items() if x == A[0])
+        if missing:
+            assert original not in result
+    assert (result.get(original) == A[0]) == (case == "same")

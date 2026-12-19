@@ -324,6 +324,29 @@ def test_repeated_equal_crops_do_not_resolve_by_order():
     assert not {1, 2}.intersection(observe(t, 1, [same, same], period=33, confidence=0.3))
 
 
+def test_shifted_torso_beside_a_split_keeps_only_the_display_number():
+    before = ((0.20, 0.30, 0.40, 0.70), RED)
+    moved = ((0.234, 0.30, 0.434, 0.70), RED)
+    other = ((0.30, 0.30, 0.50, 0.70), BLUE)
+    for group in ([moved, other], [other, moved]):
+        tracker = IoUPersonTracker(require_motion_after_dropout=True)
+        observe(tracker, 0, [before], period=33)
+        previous = tracker.checkpoint_state().segments.previous
+        prior = {item.segment_id for item in previous.subject_segments}
+        assert prior
+        assert observe(tracker, 1, group, period=33).get(1) == moved[0][0]
+        current = tracker.checkpoint_state().segments.previous
+        assert prior.isdisjoint(item.segment_id for item in current.subject_segments)
+
+
+def test_shifted_torso_rejects_rivals_changed_colours_and_slow_samples():
+    for left, colour, period in [(0.26, RED, 33), (0.30, BLUE, 33), (0.30, RED, 100)]:
+        tracker = IoUPersonTracker(require_motion_after_dropout=True)
+        observe(tracker, 0, [((0.20, 0.30, 0.40, 0.70), RED)], period=period)
+        group = [((0.234, 0.30, 0.434, 0.70), colour), ((left, 0.30, left + 0.20, 0.70), BLUE)]
+        assert 1 not in observe(tracker, 1, group, period=period)
+
+
 def test_consistent_crops_survive_an_unrelated_split_at_video_rate():
     a = ((0.2, 0.3, 0.4, 0.7), RED)
     b = ((0.24, 0.3, 0.44, 0.7), BLUE)

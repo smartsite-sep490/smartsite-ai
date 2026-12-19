@@ -2648,6 +2648,53 @@ class IoUPersonTracker:
             return None
         return tid, i
 
+    def _keep_shifted_numbers(
+        self,
+        batch: DetectionBatch,
+        people: tuple[NormalizedDetection, ...],
+        shirts: list[tuple[int, ...]],
+        pending: set[int],
+        occupied: set[int],
+    ) -> dict[int, int]:
+        """Preserve display numbers only on adjacent frames with two stable torso bands."""
+        kept: dict[int, int] = {}
+        for tid in pending:
+            track = self._tracks[tid]
+            if (
+                track.behind is not None
+                or track.missed_frames
+                or not track.history
+                or len(track.shirt) < 6
+                or not 0 < (batch.captured_at - track.history[-1][0]).total_seconds() <= 0.05
+            ):
+                continue
+            old = track.detection.bounding_box
+            for idx, detection in enumerate(people):
+                if idx in occupied or len(shirts[idx]) < 6:
+                    continue
+                box = detection.bounding_box
+                overlap = bounding_box_iou(old, box)
+                scores = (track.detection.confidence, detection.confidence)
+                # Leave weak crops to the stricter flank check in _retain_foreground.
+                if overlap < 0.65 or min(scores) < 0.35 or max(scores) < 0.45:
+                    continue
+                if any(abs(track.shirt[k] - shirts[idx][k]) > 18 for k in range(6)):
+                    continue
+                # Check every competitor in both directions, including assigned owners.
+                # A prior assignment must never turn a tie into a unique match.
+                limit = min(0.50, overlap - 0.25)
+                if any(
+                    j != idx and bounding_box_iou(old, other.bounding_box) >= limit
+                    for j, other in enumerate(people)
+                ) or any(
+                    key != tid and bounding_box_iou(box, other.detection.bounding_box) >= limit
+                    for key, other in self._tracks.items()
+                ):
+                    continue
+                kept[tid] = idx
+                break
+        return kept
+
     def _close_groups(
         self,
         batch: DetectionBatch,
@@ -2766,6 +2813,12 @@ class IoUPersonTracker:
                 and all(scores[t, i] > 0.15 for t, i in matches.items())
             ):
                 result.update(matches)
+        if self._require_motion_after_dropout and self._iou_threshold == 0.3:
+            shifted = self._keep_shifted_numbers(
+                batch, people, shirts, retired.difference(result), blocked.union(result.values())
+            )
+            display_only.update(shifted)
+            result.update(shifted)
         return result
 
     def _associate(

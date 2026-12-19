@@ -21,6 +21,11 @@ accuracy or real-camera acceptance. Scale agreement can still repeat class error
 
 ## Terminal camera diagnostics
 
+A pending tracked frame cannot outlive the worker generation. At confirmation
+expiry, the private runtime outcome distinguishes `WorkerGenerationExpiredError`
+(renew through the Backend) from `TimeoutError` (confirmation timeout while
+the credential is current). Neither outcome alone proves RTSP connectivity loss.
+
 Terminal source failures retain measured processed/enqueued work counts and an
 optional fixed `sourceErrorReason` in the private runtime outcome. The reason
 distinguishes EOF, read, connection, timeout and identity/sequence errors without

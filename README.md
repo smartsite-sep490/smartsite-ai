@@ -761,13 +761,19 @@ heuristic does not establish who returned after a full occlusion.
 When shirts look similar or the foreground track changes number, a separate
 check requires one of two strips on the exposed side to retain stable contrast
 at three heights through every missed frame. Alternating strips do not count.
-Exactly one foreground obstruction must remain spatially consistent.
+One or two established foreground obstructions must each have a unique
+current match on every sample. Two obstructions must leave the same side
+visible. Merged boxes or an extra obstruction invalidate the match.
 Any other box covering the strip interrupts this check.
 A returning box must uniquely match the old geometry and both torso bands.
 Only the display number can return. Full occlusion provides no strip evidence.
 When a weak box spans two people and the front detection is missing, stable
 front geometry and matching image samples can veto that combined box only
 with independent current support for the rear person. This creates no detection.
+When shoulder colours converge, the same foreground track can still support a
+return if two distinct lower patches remain consistent and distinguish the
+people. After two or more misses, strongly contradictory samples in both
+columns of either flank veto an otherwise plausible match.
 For two or more missed frames, reciprocal group matching also requires closer
 torso colour agreement than uninterrupted motion. This can fragment an ID when
 illumination changes. It is not evidence of worker identity.

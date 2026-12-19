@@ -926,3 +926,67 @@ def test_close_group_after_two_misses_needs_stronger_colour_support():
             period=33,
         )
         assert (result.get(2) == 0.269) == (colour == BLUE)
+
+
+def test_two_stable_obstructions_need_a_continuous_exposed_stripe():
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    left = ((0.34, 0.30, 0.44, 0.80), BLUE)
+    high = ((0.35, 0.10, 0.46, 0.52), RED)
+    pattern = (BLUE, RED, BLUE)
+    for misses in (2, 3):
+        for fault in (None, "vanish", "interrupted", "replacement", "new"):
+            t = IoUPersonTracker(require_motion_after_dropout=True)
+            for k in range(3):
+                initial = observe(t, k, [left, high, rear], period=33, stripe_rows=pattern)
+            target = next(i for i, x in initial.items() if x == 0.38)
+            for k in range(3, 3 + misses):
+                scene = [left] if k == 4 and fault == "vanish" else [high, left]
+                rows = None if k == 4 and fault == "interrupted" else pattern
+                assert target not in observe(t, k, scene, period=33, stripe_rows=rows)
+            saved = t.checkpoint_state()
+            for order in ([left, high, rear], [rear, high, left]):
+                t.restore_state(saved)
+                if fault == "new":
+                    order.append(((0.41, 0.20, 0.51, 0.78), RED))
+                result = observe(
+                    t,
+                    3 + misses,
+                    order,
+                    period=33,
+                    stripe_rows=pattern,
+                    stripe=(282, RED) if fault == "replacement" else None,
+                )
+                assert (result.get(target) == 0.38) == (fault is None)
+
+
+def test_similar_shoulders_require_two_distinct_lower_patches_through_return():
+    front = ((0.30, 0.30, 0.40, 0.80), BLUE)
+    rear = ((0.34, 0.18, 0.46, 0.75), BLUE)
+    for misses in (2, 3):
+        for replacement in (False, True):
+            t = IoUPersonTracker(require_motion_after_dropout=True)
+            for k in range(3):
+                before = observe(t, k, [front, rear], period=33, stripe=(256, RED))
+            target = next(i for i, x in before.items() if x == 0.34)
+            for k in range(3, 3 + misses):
+                assert target not in observe(t, k, [front], period=33)
+            result = observe(
+                t, 3 + misses, [rear, front], period=33, stripe=None if replacement else (256, RED)
+            )
+            assert (result.get(target) == 0.34) == (not replacement)
+
+
+def test_matching_shirt_does_not_override_a_changed_side_after_two_misses():
+    front = ((0.34, 0.30, 0.44, 0.80), RED)
+    rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
+    for replacement in (False, True):
+        t = IoUPersonTracker(require_motion_after_dropout=True)
+        for k in range(3):
+            initial = observe(t, k, [front, rear], period=33, flank=(BLUE, BLUE))
+        target = next(i for i, x in initial.items() if x == 0.38)
+        for k in (3, 4):
+            assert target not in observe(t, k, [front], period=33)
+        result = observe(
+            t, 5, [rear, front], period=33, flank=(RED, RED) if replacement else (BLUE, BLUE)
+        )
+        assert (result.get(target) == 0.38) == (not replacement)

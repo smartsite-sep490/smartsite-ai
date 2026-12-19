@@ -189,7 +189,9 @@ _FLANK_COLUMNS = (0.35, 0.20, 0.65, 0.80)
 # Keep the paired columns first in each half. Stagger the intermediate
 # columns vertically as well so a visible stripe between rows can survive.
 # Only individual points use the extra samples, never the paired stripe test.
-_INTERMEDIATE_COLUMNS = (0.275, 0.725, 0.425, 0.575)
+# Include the outer torso where the last unobstructed patch may sit.
+# These columns cannot by themselves qualify as a textured stripe.
+_POINT_COLUMNS = (0.275, 0.725, 0.425, 0.575, 0.15, 0.85)
 _FLANK_STRIPS = tuple(
     (u, rows)
     for primary, staggered in (
@@ -198,8 +200,8 @@ _FLANK_STRIPS = tuple(
     )
     for columns, rows in (
         (_FLANK_COLUMNS, primary),
-        (_INTERMEDIATE_COLUMNS, primary),
-        (_INTERMEDIATE_COLUMNS, staggered),
+        (_POINT_COLUMNS, primary),
+        (_POINT_COLUMNS, staggered),
     )
     for u in columns
 )
@@ -407,11 +409,13 @@ def _persistent_points(
         and min(reference[i : i + 3]) < 240
         and all(abs(reference[j] - sampled[j]) <= 24 for j in range(i, i + 3))
     )
-    # At least two samples in each band, and distributed colour evidence.
     half = len(reference) // 2
-    lower = sum(i < half for i in stable)
-    if min(lower, len(stable) - lower) < 2:
-        return ()
+    # Nearby columns on one row can both sample the same thin sliver
+    # just outside a new obstruction. Require vertical support in each band.
+    for lower_band in (True, False):
+        rows = {_FLANK_POINTS[i // 3][1] for i in stable if (i < half) == lower_band}
+        if len(rows) < 2:
+            return ()
     for channel in range(3):
         values = sorted(reference[i + channel] for i in stable)
         if values[-2] - values[1] < 40:

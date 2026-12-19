@@ -34,6 +34,7 @@ def observe(
     right_patch=None,
     visible_bodies=None,
     narrow_band=None,
+    band_x=299,
     band_shift=0,
 ):
     b = batch(
@@ -82,7 +83,7 @@ def observe(
     if narrow_band:
         for y, shade in ((167, BLUE), (194, BLUE), (241, narrow_band), (268, narrow_band)):
             for row in range(y + band_shift - 3, y + band_shift + 4):
-                start = (row * 640 + 296) * 3
+                start = (row * 640 + band_x - 3) * 3
                 pixels[start : start + 21] = shade * 7
     if shoulder_rows:
         for y, color in zip((167, 194, 220), shoulder_rows, strict=True):
@@ -1382,7 +1383,8 @@ def test_one_weak_obstruction_cannot_enable_a_stationary_reassociation():
 
 
 @pytest.mark.parametrize("band_shift", [0, 13])
-def test_thin_exposed_band_needs_distinct_points_at_both_heights(band_shift):
+@pytest.mark.parametrize("band_x", [299, 309])
+def test_thin_exposed_band_needs_distinct_points_at_both_heights(band_shift, band_x):
     rear = ((0.38, 0.20, 0.50, 0.75), BLUE)
     front = ((0.34, 0.30, 0.44, 0.80), BLUE)
     distant = ((0.75, 0.2, 0.91, 0.7), RED)
@@ -1396,6 +1398,7 @@ def test_thin_exposed_band_needs_distinct_points_at_both_heights(band_shift):
                     [front, rear, distant],
                     period=33,
                     band_shift=band_shift,
+                    band_x=band_x,
                     narrow_band=RED,
                 )
             owner = next(i for i, x in seen.items() if x == 0.38)
@@ -1407,7 +1410,13 @@ def test_thin_exposed_band_needs_distinct_points_at_both_heights(band_shift):
                     if fault == "flat":
                         band = BLUE
                 seen = observe(
-                    tracker, k, [distant], period=33, band_shift=band_shift, narrow_band=band
+                    tracker,
+                    k,
+                    [distant],
+                    period=33,
+                    band_shift=band_shift,
+                    band_x=band_x,
+                    narrow_band=band,
                 )
                 assert owner not in seen
             result = observe(
@@ -1416,6 +1425,7 @@ def test_thin_exposed_band_needs_distinct_points_at_both_heights(band_shift):
                 [distant, rear],
                 period=33,
                 band_shift=band_shift,
+                band_x=band_x,
                 narrow_band=BLUE if fault == "different" else RED,
             )
             assert (result.get(owner) == 0.38) == (fault == "continuous"), (misses, fault)

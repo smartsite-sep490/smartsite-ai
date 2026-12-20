@@ -1603,3 +1603,27 @@ def test_unequal_group_preserves_only_clear_high_rate_owner(reverse):
         assert old_segments.isdisjoint(
             s.segment_id for s in tracker.checkpoint_state().segments.previous.subject_segments
         )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_shorter_crop_resamples_old_torso_rows_only_when_anchored(reverse):
+    for replaced in (False, True):
+        t = IoUPersonTracker(require_motion_after_dropout=True)
+        pair = [(A, RED), ((0.36, 0.30, 0.56, 0.80), BLUE)]
+        # A short stripe falls inside the shorter crop's lower sample but
+        # outside the old one's. The underlying two bands must still match.
+        stripe = ((0.30, 0.47, 0.50, 0.51), BLUE)
+        for k in range(2):
+            before = observe(t, k, pair[::-1] if reverse else pair, period=33)
+        owner = next(tid for tid, x in before.items() if x == A[0])
+        body = (A, BLUE if replaced else RED)
+        result = observe(
+            t,
+            2,
+            [((0.30, 0.30, 0.50, 0.71), RED)],
+            period=33,
+            confidence=0.45,
+            visible_bodies=[body, stripe],
+        )
+        assert (owner in result) == (not replaced)
+        assert len(result) == 1

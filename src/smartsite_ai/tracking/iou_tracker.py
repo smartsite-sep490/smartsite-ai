@@ -756,7 +756,13 @@ class IoUPersonTracker:
             )
         if visual_pairs and not gap and retired_track_ids:
             recovered = self._close_groups(
-                batch, person_detections, shirts, retired_track_ids, assignments, display_only
+                batch,
+                person_detections,
+                shirts,
+                retired_track_ids,
+                assignments,
+                display_only,
+                source_frame,
             )
             retired_track_ids.difference_update(recovered)
             assignments.update(recovered)
@@ -2817,6 +2823,7 @@ class IoUPersonTracker:
         shirts: list[tuple[int, ...]],
         pending: set[int],
         occupied: set[int],
+        frame: FrameEnvelope,
     ) -> dict[int, int]:
         """Preserve display numbers only on adjacent frames with two stable torso bands."""
         kept: dict[int, int] = {}
@@ -2840,9 +2847,27 @@ class IoUPersonTracker:
                 # For two weak samples require a tighter fit than for one weak
                 # sample beside a strong one. Never continue the evidence segment.
                 weak = min(scores) < 0.35 or max(scores) < 0.45
-                if overlap < 0.65 or (
-                    weak
-                    and overlap < (0.70 if min(scores) >= 0.30 and max(scores) >= 0.50 else 0.80)
+                if overlap < 0.65:
+                    continue
+                sample = shirts[idx]
+                # A shortened box moves both sampling rows up even if the
+                # torso stays put. Sample at the previous height only while
+                # both previous bands are still inside this detection.
+                h, w = old.y2 - old.y1, old.x2 - old.x1
+                anchored = (
+                    len(track.history) >= 2
+                    and overlap >= 0.75
+                    and detection.confidence >= 0.4
+                    and 0.75 * h <= box.y2 - box.y1 <= 0.90 * h
+                    and abs(box.y1 - old.y1) <= 0.04 * h
+                    and max(abs(box.x1 - old.x1), abs(box.x2 - old.x2)) <= 0.1 * w
+                )
+                if anchored:
+                    sample = _shirt(frame, old)
+                    if len(sample) < 6:
+                        continue
+                elif weak and overlap < (
+                    0.70 if min(scores) >= 0.30 and max(scores) >= 0.50 else 0.80
                 ):
                     continue
                 # For a stationary crop with distinct flanks, the middle can
@@ -2858,8 +2883,8 @@ class IoUPersonTracker:
                     )
                 ):
                     continue
-                tolerance = 16 if weak else 18
-                if any(abs(track.shirt[k] - shirts[idx][k]) > tolerance for k in range(6)):
+                tolerance = 16 if weak and not anchored else 18
+                if any(abs(track.shirt[k] - sample[k]) > tolerance for k in range(6)):
                     continue
                 # Check every competitor in both directions, including assigned owners.
                 # A prior assignment must never turn a tie into a unique match.
@@ -2879,9 +2904,9 @@ class IoUPersonTracker:
                 # from both frames, in addition to a strong geometric lead.
                 if any(
                     (
-                        weak
+                        (weak or anchored)
                         and iou >= self._iou_threshold
-                        and not _distinct_bands(rival, track.shirt, shirts[idx])
+                        and not _distinct_bands(rival, track.shirt, sample)
                     )
                     or iou >= limit
                     and (
@@ -2889,7 +2914,7 @@ class IoUPersonTracker:
                         or min(scores) < 0.5
                         or overlap < 0.80
                         or iou >= min(0.65, overlap - 0.20)
-                        or not _distinct_bands(rival, track.shirt, shirts[idx])
+                        or not _distinct_bands(rival, track.shirt, sample)
                     )
                     for competitors in (rivals, owners)
                     for iou, rival in competitors
@@ -2907,6 +2932,7 @@ class IoUPersonTracker:
         retired: set[int],
         assigned: dict[int, int],
         display_only: set[int],
+        frame: FrameEnvelope | None,
     ) -> dict[int, int]:
         """Require a complete set of reciprocal winners. Splits and merges retire the group."""
         edges = {}
@@ -3017,9 +3043,14 @@ class IoUPersonTracker:
                 and all(scores[t, i] > 0.15 for t, i in matches.items())
             ):
                 result.update(matches)
-        if self._require_motion_after_dropout and self._iou_threshold == 0.3:
+        if frame and self._require_motion_after_dropout and self._iou_threshold == 0.3:
             shifted = self._keep_shifted_numbers(
-                batch, people, shirts, retired.difference(result), blocked.union(result.values())
+                batch,
+                people,
+                shirts,
+                retired.difference(result),
+                blocked.union(result.values()),
+                frame,
             )
             display_only.update(shifted)
             result.update(shifted)

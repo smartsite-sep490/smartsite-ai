@@ -106,11 +106,12 @@ class SupplementalPpeDetector:
         if len(core.detections) + len(noncore) > 1024:
             raise ValueError("Too many merged detections before duplicate suppression")
         provenance = {
-            "composition": "legacy5-with-unified15-noncore-v2",
+            "composition": "legacy5-with-unified15-noncore-v3",
             "confidenceWeightedFusion": {
                 "classes": [5, 6, 9, 10],
                 "iou": 0.5,
                 "centerFraction": 0.125,
+                "requirePairwiseMatch": True,
             },
             "core": [core.model_artifact_id, core.model_version, core.model_sha256],
             "supplement": [

@@ -17,7 +17,7 @@ def same_small_object(a: NormalizedBoundingBox, b: NormalizedBoundingBox) -> boo
 def deduplicate_small_ppe(
     rows: tuple[NormalizedDetection, ...],
 ) -> tuple[NormalizedDetection, ...]:
-    # Compare against fixed anchors to avoid chaining across adjacent hands.
+    # Even the strongest box can straddle two hands. Require pairwise agreement.
     kept: dict[int, list[int]] = {}
     groups: dict[int, list[NormalizedDetection]] = {}
     result = list(rows)
@@ -28,13 +28,16 @@ def deduplicate_small_ppe(
             continue
         anchors = kept.setdefault(d.class_id, [])
         for anchor in anchors:
-            if same_small_object(d.bounding_box, rows[anchor].bounding_box):
-                groups.setdefault(anchor, [rows[anchor]]).append(d)
+            if all(same_small_object(d.bounding_box, m.bounding_box) for m in groups[anchor]):
+                groups[anchor].append(d)
                 remove.add(index)
                 break
         else:
             anchors.append(index)
+            groups[index] = [d]
     for anchor, members in groups.items():
+        if len(members) == 1:
+            continue
         weight = sum(m.confidence for m in members)
         if weight:
             coords = {

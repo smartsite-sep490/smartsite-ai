@@ -1790,9 +1790,9 @@ the v6 treatment of adjacent, independently matched pairs with less than
 observation retains its veto. Rolling back to v5 restores the old veto on
 all contact between recovered boxes. Reconcile artifact digests before use.
 
-`legacy5-with-unified15-noncore-v2` fuses duplicate detections within each
-glove, bare hand, goggles and no-goggles class before tracking. Fixed anchors
-require IoU ≥ 0.5 and center offsets ≤ 1/8 of the smaller size on both axes.
+`legacy5-with-unified15-noncore-v3` fuses duplicate detections within each
+glove, bare hand, goggles and no-goggles class before tracking. Every pair in a group
+must have IoU ≥ 0.5 and center offsets ≤ 1/8 of the smaller size on both axes.
 Coordinates use confidence weights. The top score stays unchanged. Core
 helmet and vest detections bypass fusion. Check the 1,024-row cap first.
 Reconcile both composed artifact digests with the release manifest and

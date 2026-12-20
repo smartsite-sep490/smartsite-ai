@@ -296,3 +296,25 @@ def test_outer_person_anchored_supplemental_preview_preserves_taxonomy_and_coexi
     assert composite.detections[0].class_name == "person"
     assert payload["detections"][0]["ppeStatus"]["HARD_HAT"] == "MISSING"
     assert payload["detections"][0]["confirmedMissingItems"] == ["HARD_HAT"]
+
+
+@pytest.mark.parametrize("class_id", [5, 6, 9, 10])
+def test_strong_middle_detection_cannot_bridge_distinct_small_objects(class_id):
+    item = objects()[class_id]
+    extra = tuple(
+        item.model_copy(
+            update={
+                "confidence": score,
+                "bounding_box": item.bounding_box.model_copy(update={"x1": x, "x2": x + 0.10}),
+            }
+        )
+        for x, score in ((0.20, 0.85), (0.21, 0.95), (0.22, 0.80))
+    )
+    detector = SupplementalPpeDetector(
+        core=FakeDetector(objects()[:5]), supplement=FakeDetector(extra, sha="b" * 64)
+    )
+    result = asyncio.run(detector.detect(frame()))
+    kept = [d for d in result.detections if d.class_id == class_id]
+    assert sorted(d.confidence for d in kept) == [0.80, 0.95]
+    assert min(d.bounding_box.x1 for d in kept) == pytest.approx((0.20 * 0.85 + 0.21 * 0.95) / 1.80)
+    assert max(d.bounding_box.x1 for d in kept) == 0.22

@@ -1751,6 +1751,11 @@ def test_large_visible_torso_needs_unique_continuous_texture(missed, fault):
         "late",
         "absent",
         "discontinuity",
+        "matching_peer",
+        "narrow_return",
+        "fragment",
+        "gradual_light",
+        "abrupt_light",
         "peer_lost",
         "similar",
         "weak",
@@ -1764,6 +1769,9 @@ def test_exposed_strips_only_bridge_consistent_crowded_tracks(missed, fault):
         x = 180 + k * 4
         target = (x / 640, 0.25, (x + 140) / 640, 0.875)
         front = ((x + 78) / 640, 0.16, (x + 220) / 640, 0.93)
+        if last and fault in ("narrow_return", "fragment"):
+            visible_width = 60 if fault == "narrow_return" else 45
+            target = (x / 640, 0.25, (x + visible_width) / 640, 0.875)
         boxes = [front]
         if k < 3 or last:
             boxes.append(target)
@@ -1799,8 +1807,19 @@ def test_exposed_strips_only_bridge_consistent_crowded_tracks(missed, fault):
             if k == 3 and fault == "absent":
                 value = 0
             i = (row * 640 + x) * 3
-            pixels[i : i + 78 * 3] = bytes([value, 40, 255 - value]) * 78
+            shift = 0
+            if fault == "gradual_light":
+                shift = 22 if last else min(16, max(0, k - 2) * 8)
+            if fault == "abrupt_light" and last:
+                shift = 22
+            pixels[i : i + 78 * 3] = bytes([value + shift, 40 + shift, 255 - value + shift]) * 78
             pixels[i + 78 * 3 : i + 220 * 3] = BLUE * 142
+        if last and fault == "matching_peer":
+            for row in range(77, 446):
+                source = 120 + round((row - 77) * 300 / 369)
+                value = 30 + (source // 24 * 53) % 181
+                i = (row * 640 + x + 78) * 3
+                pixels[i : i + 142 * 3] = bytes([value, 40, 255 - value]) * 142
         frame = FrameEnvelope(
             stream_id=b.stream_id,
             session_id=b.session_id,
@@ -1826,8 +1845,65 @@ def test_exposed_strips_only_bridge_consistent_crowded_tracks(missed, fault):
         if k > 2 and not last:
             assert original not in ids.values()
         if last:
-            assert (ids.get(target[0]) == original) == (fault is None)
-            if fault is None:
+            assert (ids.get(target[0]) == original) == (
+                fault in (None, "gradual_light", "narrow_return")
+            )
+            if fault in (None, "gradual_light", "narrow_return"):
                 assert ids[front[0]] == peer
                 returned = {s.segment_id for s in result.subject_segments if s.track_id == original}
                 assert len(returned) == 1 and segments.isdisjoint(returned)
+
+
+@pytest.mark.parametrize("missed", [2, 3])
+@pytest.mark.parametrize("fault", [None, "substitute", "ambiguous", "lost_texture", "one_returns"])
+def test_simultaneous_crowd_dropout_requires_independent_support(missed, fault):
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    for k in range(missed + 4):
+        last = k == missed + 3
+        x = 180 + 3 * k
+        boxes = [((x + offset) / 640, 0.25, (x + offset + 140) / 640, 0.875) for offset in (0, 80)]
+        people = boxes if k < 3 or last else []
+        if last and fault == "one_returns":
+            people = boxes[:1]
+        if last and fault == "ambiguous":
+            people = boxes + [((x - 14) / 640, 0.25, (x + 126) / 640, 0.875)]
+        b = batch(k, *(detection("person", box, 0.89) for box in reversed(people)))
+        b = b.model_copy(
+            update={"captured_at": batch(0).captured_at + timedelta(milliseconds=33 * k)}
+        )
+        pixels = bytearray(640 * 480 * 3)
+        for row in range(120, 420):
+            v = 30 + (row // 24 * 53) % 181
+            w = 25 + (row // 18 * 41) % 181
+            if fault == "substitute" and last:
+                w = 255 - w
+            start = (row * 640 + x) * 3
+            pixels[start : start + 660] = (
+                bytes([v, 40, 255 - v]) * 95 + bytes([40, 255 - w, w]) * 125
+            )
+            if fault == "lost_texture" and k == 3:
+                pixels[start + 3 * 95 : start + 660] = bytes(125 * 3)
+        frame = FrameEnvelope(
+            stream_id=b.stream_id,
+            session_id=b.session_id,
+            camera_external_id=b.camera_external_id,
+            captured_at=b.captured_at,
+            width=640,
+            height=480,
+            sequence_number=k,
+            payload=bytes(pixels),
+        )
+        result = tracker.update(b, source_frame=frame, view_revision=1)
+        ids = [
+            p.track_id for p in sorted(result.persons, key=lambda p: p.detection.bounding_box.x1)
+        ]
+        if k == 2:
+            original = ids
+            assert len(original) == 2
+        elif k > 2 and not last:
+            assert ids == []
+        if last:
+            if fault is None:
+                assert ids == original
+            else:
+                assert set(original).isdisjoint(ids)

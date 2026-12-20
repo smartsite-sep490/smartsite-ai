@@ -38,6 +38,7 @@ class StripTrace:
     sequence: int
     size: tuple[int, int]
     points: tuple[Point, ...] = field(repr=False)
+    recent: tuple[Point, ...] = field(default=(), repr=False)
     dx: int = 0
     dy: int = 0
     missed: int = 0
@@ -84,6 +85,8 @@ class StripTrace:
             return None
         left, top, end, base = self.box
         w, h = end - left, base - top
+        if target and _similar_peer(frame, target, others):
+            return None
         sx = max(1, round(w * 0.035))
         sy = max(1, round(h * 0.012))
         # Only boxes intersecting the search envelope can hide a point.
@@ -132,16 +135,76 @@ class StripTrace:
                 score = total / count + abs(a) + abs(j)
                 if (best is None or score < best[0]) and _distinctive(matches):
                     best = score, dx, dy
+        if best is None and target and self.recent:
+            return self._confirm_return(frame, others, target, sx, sy)
         if best is None:
             return None
+        if target:
+            # The caller only needs confirmation. Do not seed from the return.
+            return self
+        recent = []
+        for x, y, *_ in self.points:
+            u, v = x + best[1], y + best[2]
+            if 0 <= u < frame.width and 0 <= v < frame.height and not _blocked(u, v, others):
+                i = 3 * (v * frame.width + u)
+                recent.append((x, y, data[i], data[i + 1], data[i + 2]))
         return replace(
             self,
             at=frame.captured_at,
             sequence=frame.sequence_number,
+            recent=tuple(recent),
             dx=best[1],
             dy=best[2],
             missed=self.missed + 1,
         )
+
+    def _confirm_return(
+        self, frame: FrameEnvelope, others: list[Rect], target: Rect, sx: int, sy: int
+    ) -> "StripTrace | None":
+        # Illumination and perspective can drift over several frames. A weak
+        # direct match needs both close agreement with the preceding observation
+        # and high spatial correlation with the immutable, pre-gap template.
+        original = {(x, y): (a, b, c) for x, y, a, b, c in self.points}
+        data = frame.payload
+        for a in (0, -1, 1, -2, 2, -3, 3):
+            dx = self.dx + a * sx
+            for j in (0, -1, 1, -2, 2):
+                dy = self.dy + j * sy
+                pairs = []
+                for x, y, p, q, r in self.recent:
+                    u, v = x + dx, y + dy
+                    if not (target[0] < u < target[2] and target[1] < v < target[3]) or _blocked(
+                        u, v, others
+                    ):
+                        continue
+                    i = 3 * (v * frame.width + u)
+                    pairs.append((*original[x, y], p, q, r, data[i], data[i + 1], data[i + 2]))
+                if len(pairs) < 18:
+                    continue
+                previous = sum(
+                    min(180, sum(abs(v[i] - v[i + 3]) for i in range(3, 6))) for v in pairs
+                ) / len(pairs)
+                if previous > 44:
+                    continue
+                first = sum(
+                    min(180, sum(abs(v[i] - v[i + 6]) for i in range(3))) for v in pairs
+                ) / len(pairs)
+                if first > 70:
+                    continue
+                xx = yy = xy = 0.0
+                count = len(pairs)
+                for c in range(3):
+                    xmean = sum(v[c] for v in pairs) / count
+                    ymean = sum(v[c + 6] for v in pairs) / count
+                    for v in pairs:
+                        x = v[c] - xmean
+                        y = v[c + 6] - ymean
+                        xx += x * x
+                        yy += y * y
+                        xy += x * y
+                if min(xx, yy) > count * 3 * 20**2 and xy >= 0.95 * (xx * yy) ** 0.5:
+                    return self
+        return None
 
 
 def _distinctive(matches: list[tuple[int, int, int, int, int, int]]) -> bool:
@@ -156,3 +219,86 @@ def _distinctive(matches: list[tuple[int, int, int, int, int, int]]) -> bool:
         if sum(high) / len(high) - sum(low) / len(low) >= 30:
             return True
     return False
+
+
+def _similar_peer(frame: FrameEnvelope, target: Rect, others: list[Rect]) -> bool:
+    # A visible patch shared by two uniforms is not evidence for reusing a number.
+    left, top, right, bottom = target
+    w, h = right - left, bottom - top
+    data = frame.payload
+    for x, y, r, b in others:
+        if x > right + w or r < left - w or y >= bottom or b <= top or r - x < 10 or b - y < 40:
+            continue
+        count = error = 0
+        for j in range(3, 14):
+            u = left + round(w * j / 16)
+            peer_u = x + round((r - x) * j / 16)
+            for k in range(7, 25):
+                v = top + round(h * k / 32)
+                if _blocked(u, v, others):
+                    continue
+                peer_v = y + round((b - y) * k / 32)
+                if left <= peer_u <= right and top <= peer_v <= bottom:
+                    continue
+                i = 3 * (v * frame.width + u)
+                q = 3 * (peer_v * frame.width + peer_u)
+                count += 1
+                error += (
+                    abs(data[i] - data[q])
+                    + abs(data[i + 1] - data[q + 1])
+                    + abs(data[i + 2] - data[q + 2])
+                )
+        if count >= 16 and error < count * 54:
+            return True
+    return False
+
+
+def resolve_returns(
+    boxes: list[Rect],
+    active: dict[int, StripTrace],
+    joint: set[int],
+    candidates: dict[int, list[int]],
+    choices: dict[int, list[int]],
+) -> dict[int, int]:
+    """Require a unique match in both directions and a stable neighbouring track.
+
+    Joint returns depend on one another. Remove unsupported matches together
+    until stable so detection order cannot change the decision.
+    """
+    owners = {i: ids[0] for i, ids in choices.items() if len(ids) == 1}
+    matched = {
+        tid: i
+        for i, tid in owners.items()
+        if sum(tid in choices.get(k, ()) for k in candidates[tid]) == 1
+    }
+
+    def ordered(tid: int, peer: int) -> bool:
+        old = active[tid].box
+        other = active[peer].box
+        new = boxes[matched[tid]]
+        neighbour = boxes[matched[peer]]
+        before = old[0] + old[2] - other[0] - other[2]
+        after = new[0] + new[2] - neighbour[0] - neighbour[2]
+        return before * after > 0
+
+    while True:
+        rejected = set()
+        for tid in joint.intersection(matched):
+            # A candidate left unaccounted for could be a new person.
+            if any(owners.get(i) not in matched for i in candidates[tid]):
+                rejected.add(tid)
+                continue
+            trace = active[tid]
+            neighbours = [
+                peer
+                for peer in trace.peers
+                if peer in matched
+                and active[peer].missed == trace.missed
+                and tid in active[peer].peers
+            ]
+            if not neighbours or not all(ordered(tid, peer) for peer in neighbours):
+                rejected.add(tid)
+        if not rejected:
+            return {i: tid for tid, i in matched.items()}
+        for tid in rejected:
+            del matched[tid]

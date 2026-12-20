@@ -17,7 +17,7 @@ from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.tracking.continuity import FrameContinuityPolicy
 from smartsite_ai.tracking.models import TrackedFrame, TrackedPerson
 from smartsite_ai.tracking.segment_lifecycle import SegmentLifecycle, SegmentLifecycleState
-from smartsite_ai.tracking.strip_trace import StripTrace, pixels
+from smartsite_ai.tracking.strip_trace import StripTrace, pixels, resolve_returns
 from smartsite_ai.tracking.torso_trace import TorsoTrace
 
 _DEFAULT_PERSON_CLASS_NAMES: Final[frozenset[str]] = frozenset({"person"})
@@ -1115,9 +1115,28 @@ class IoUPersonTracker:
         occupied = set(assigned.values())
         keep = []
         choices: dict[int, list[int]] = {}
-        # Losing all reference neighbours invalidates the local ordering.
+        active = {z.owner: z for z in self._strips if z.owner not in assigned}
+        joint = {
+            tid
+            for tid, z in active.items()
+            if z.peers.isdisjoint(assigned)
+            and any(
+                peer in active and active[peer].missed == z.missed and tid in active[peer].peers
+                for peer in z.peers
+            )
+        }
+        alternatives: dict[int, list[int]] = {}
+        # Never let an older pair association override a failed joint trace.
+        for tid in joint:
+            if tid in self._tracks and self._tracks[tid].missed_frames:
+                del self._tracks[tid]
+        if joint:
+            self._dormant = tuple(t for t in self._dormant if t.track_id not in joint)
+
         for trace in self._strips:
-            if trace.owner in assigned or trace.peers.isdisjoint(assigned):
+            if trace.owner in assigned or (
+                trace.owner not in joint and trace.peers.isdisjoint(assigned)
+            ):
                 continue
             left, top, end, base = trace.box
             nearby = [
@@ -1131,17 +1150,23 @@ class IoUPersonTracker:
                 advanced = trace.follow(frame, boxes, None)
                 if advanced:
                     keep.append(advanced)
-            elif len(nearby) == 1 and trace.missed in (2, 3):
-                i = nearby[0]
-                x, y, right, bottom = boxes[i]
-                if (
-                    people[i].confidence < 0.5
-                    or not 0.48 * (end - left) <= right - x <= 1.55 * (end - left)
-                    or not 0.8 * (base - top) <= bottom - y <= 1.2 * (base - top)
-                ):
-                    continue
-                if trace.follow(frame, boxes[:i] + boxes[i + 1 :], boxes[i]):
-                    choices.setdefault(i, []).append(trace.owner)
+            elif trace.missed in (2, 3) and (
+                len(nearby) == 1 or (trace.owner in joint and len(nearby) == 2)
+            ):
+                alternatives[trace.owner] = nearby
+                for i in nearby:
+                    x, y, right, bottom = boxes[i]
+                    if (
+                        people[i].confidence < 0.5
+                        or not 0.4 * (end - left) <= right - x <= 1.55 * (end - left)
+                        or not 0.8 * (base - top) <= bottom - y <= 1.2 * (base - top)
+                    ):
+                        continue
+                    if trace.follow(frame, boxes[:i] + boxes[i + 1 :], boxes[i]):
+                        choices.setdefault(i, []).append(trace.owner)
+        # Require unambiguous independent matches for both neighbours.
+        advanced_ids = {t.owner for t in keep}
+        keep = [t for t in keep if t.owner not in joint or not t.peers.isdisjoint(advanced_ids)]
         for tid, i in assigned.items():
             track = self._tracks[tid]
             box = people[i].bounding_box
@@ -1158,7 +1183,7 @@ class IoUPersonTracker:
             if seed:
                 keep.append(seed)
         self._strips = tuple(keep)
-        return {i: ids[0] for i, ids in choices.items() if len(ids) == 1}
+        return resolve_returns(boxes, active, joint, alternatives, choices)
 
     def _retain_exposed_side(
         self,

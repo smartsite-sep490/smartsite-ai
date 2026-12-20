@@ -393,6 +393,11 @@ capture time, sequence, observations and confirmed Zone occupancy. They do not b
 frame. Configuration/session/freshness are checked before/after encoding and again on API reads.
 When no current analyzed frame is available, the route returns503, including during warmup. Raw preview remains independent.
 
+Snapshot and tracked overlay person detections always include both `HARD_HAT` and
+`SAFETY_VEST` in `ppeStatus`. An item outside the active policy is serialized as
+`UNKNOWN` after evaluating that policy. This preserves the Backend preview contract
+without adding requirements or generating missing-item alerts.
+
 Expanded v2 policies resolve each person's bottom-center location using the same geometry helper
 and canonical Camera/Region PPE resolver. Required PPE with no observation remains UNKNOWN;
 COMPLIANT requires a nonempty required set with every item observed PRESENT. DISABLED does not

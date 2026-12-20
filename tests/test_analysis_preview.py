@@ -29,11 +29,23 @@ async def wait_payload(observer):
     raise AssertionError("Analysis preview unavailable")
 
 
-def test_expanded_required_ppe_unobserved_gloves_cannot_become_compliant():
+@pytest.mark.parametrize(
+    "required, expected, alert",
+    [
+        (["HARD_HAT"], {"HARD_HAT": "PRESENT", "SAFETY_VEST": "UNKNOWN"}, "COMPLIANT"),
+        (["SAFETY_VEST"], {"HARD_HAT": "UNKNOWN", "SAFETY_VEST": "PRESENT"}, "COMPLIANT"),
+        (
+            ["HARD_HAT", "SAFETY_VEST", "GLOVES"],
+            {"HARD_HAT": "PRESENT", "SAFETY_VEST": "PRESENT", "GLOVES": "UNKNOWN"},
+            "UNKNOWN",
+        ),
+    ],
+)
+def test_snapshot_keeps_core_keys_but_only_assesses_required_items(required, expected, alert):
     value = content()
     value["cameraPpePolicy"] = {
         "mode": "EXPLICIT",
-        "requiredPpe": ["HARD_HAT", "SAFETY_VEST", "GLOVES"],
+        "requiredPpe": required,
     }
     value["regions"] = []
     configuration = CameraPolicyConfigurationBundle.from_wire_bytes(packet(value))
@@ -70,8 +82,10 @@ def test_expanded_required_ppe_unobserved_gloves_cannot_become_compliant():
         ],
     )
     payload = encode_analysis_frame(AnalysisFrame(frame, event, configuration, "ppe", frozenset()))
-    assert payload["detections"][0]["alertState"] == "UNKNOWN"
-    assert payload["detections"][0]["ppeStatus"]["GLOVES"] == "UNKNOWN"
+    person = payload["detections"][0]
+    assert person["alertState"] == alert
+    assert person["ppeStatus"] == expected
+    assert person["confirmedMissingItems"] == []
 
 
 @pytest.mark.anyio

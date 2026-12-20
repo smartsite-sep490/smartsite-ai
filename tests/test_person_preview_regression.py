@@ -248,7 +248,7 @@ def test_two_frame_person_outside_all_polygons_retains_preview_and_overlay_metad
         assert zone_det["regionId"] is None
 
     assert meta2["detections"][0]["ppeStatus"] == {"HARD_HAT": "UNKNOWN", "SAFETY_VEST": "UNKNOWN"}
-    assert full2["detections"][0]["ppeStatus"] == {}
+    assert full2["detections"][0]["ppeStatus"] == meta2["detections"][0]["ppeStatus"]
     assert full2["imageDataUrl"].startswith("data:image/jpeg;base64,")
 
 

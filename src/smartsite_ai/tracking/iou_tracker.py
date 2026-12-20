@@ -17,6 +17,7 @@ from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.tracking.continuity import FrameContinuityPolicy
 from smartsite_ai.tracking.models import TrackedFrame, TrackedPerson
 from smartsite_ai.tracking.segment_lifecycle import SegmentLifecycle, SegmentLifecycleState
+from smartsite_ai.tracking.strip_trace import StripTrace, pixels
 from smartsite_ai.tracking.torso_trace import TorsoTrace
 
 _DEFAULT_PERSON_CLASS_NAMES: Final[frozenset[str]] = frozenset({"person"})
@@ -523,6 +524,7 @@ class IoUTrackerState:
     dormant: tuple[_MutableTrack, ...] = ()
     clipped: _ClippedMotion | None = None
     hidden: tuple[_MutableTrack, ...] = ()
+    strips: tuple[StripTrace, ...] = ()
 
 
 class IoUPersonTracker:
@@ -586,6 +588,7 @@ class IoUPersonTracker:
         self._clipped: _ClippedMotion | None = None
         self._dormant: tuple[_MutableTrack, ...] = ()
         self._hidden: tuple[_MutableTrack, ...] = ()
+        self._strips: tuple[StripTrace, ...] = ()
         self._segments = SegmentLifecycle(
             max_segment_gap=max_segment_gap, continuity_policy=continuity_policy
         )
@@ -603,6 +606,7 @@ class IoUPersonTracker:
             dormant=self._dormant,
             clipped=self._clipped,
             hidden=self._hidden,
+            strips=self._strips,
         )
 
     def restore_state(self, state: IoUTrackerState) -> None:
@@ -615,6 +619,7 @@ class IoUPersonTracker:
         self._dormant = state.dormant
         self._clipped = state.clipped
         self._hidden = state.hidden
+        self._strips = state.strips
         self._segments.restore_state(state.segments)
 
     def update(
@@ -1009,6 +1014,18 @@ class IoUPersonTracker:
                 )
                 track.confirmed = track.confirmation_streak >= self._confirmation_frames
 
+        recovered = {}
+        if (
+            source_frame
+            and visual_pairs
+            and not gap
+            and self._require_motion_after_dropout
+            and self._max_missed_frames == 2
+            and self._iou_threshold == 0.3
+        ):
+            recovered = self._recover_strips(source_frame, person_detections, assignments)
+        else:
+            self._strips = ()
         new_track_ids: set[int] = set()
         for detection_index, detection in enumerate(person_detections):
             if detection_index in matched_detection_indexes:
@@ -1018,8 +1035,14 @@ class IoUPersonTracker:
                 and detection.confidence < self._new_track_confidence
             ):
                 continue
-            track_id = self._next_track_id
-            self._next_track_id += 1
+            if detection_index in recovered:
+                track_id = recovered[detection_index]
+                display_only.add(track_id)
+                self._dormant = tuple(t for t in self._dormant if t.track_id != track_id)
+                self._hidden = tuple(t for t in self._hidden if t.track_id != track_id)
+            else:
+                track_id = self._next_track_id
+                self._next_track_id += 1
             self._tracks[track_id] = _MutableTrack(
                 track_id=track_id,
                 detection=detection,
@@ -1080,6 +1103,62 @@ class IoUPersonTracker:
             view_revision=view_revision,
             ambiguous_track_ids=retired_track_ids | display_only,
         )
+
+    def _recover_strips(
+        self,
+        frame: FrameEnvelope,
+        people: tuple[NormalizedDetection, ...],
+        assigned: dict[int, int],
+    ) -> dict[int, int]:
+        """Resolve only unclaimed boxes. A return always starts fresh evidence."""
+        boxes = [pixels(frame, p.bounding_box) for p in people]
+        occupied = set(assigned.values())
+        keep = []
+        choices: dict[int, list[int]] = {}
+        # Losing all reference neighbours invalidates the local ordering.
+        for trace in self._strips:
+            if trace.owner in assigned or trace.peers.isdisjoint(assigned):
+                continue
+            left, top, end, base = trace.box
+            nearby = [
+                i
+                for i, (x, y, right, bottom) in enumerate(boxes)
+                if i not in occupied
+                and abs(x + right - left - end - 2 * trace.dx) < (end - left)
+                and abs(y - top - trace.dy) < (base - top) * 0.2
+            ]
+            if not nearby and trace.missed < 3:
+                advanced = trace.follow(frame, boxes, None)
+                if advanced:
+                    keep.append(advanced)
+            elif len(nearby) == 1 and trace.missed in (2, 3):
+                i = nearby[0]
+                x, y, right, bottom = boxes[i]
+                if (
+                    people[i].confidence < 0.5
+                    or not 0.48 * (end - left) <= right - x <= 1.55 * (end - left)
+                    or not 0.8 * (base - top) <= bottom - y <= 1.2 * (base - top)
+                ):
+                    continue
+                if trace.follow(frame, boxes[:i] + boxes[i + 1 :], boxes[i]):
+                    choices.setdefault(i, []).append(trace.owner)
+        for tid, i in assigned.items():
+            track = self._tracks[tid]
+            box = people[i].bounding_box
+            if len(track.history) < 2 or people[i].confidence < 0.5:
+                continue
+            peers = frozenset(
+                peer
+                for peer, j in assigned.items()
+                if i != j and bounding_box_iou(box, people[j].bounding_box) > 0.15
+            )
+            if not peers:
+                continue
+            seed = StripTrace.start(frame, tid, boxes[i], boxes[:i] + boxes[i + 1 :], peers)
+            if seed:
+                keep.append(seed)
+        self._strips = tuple(keep)
+        return {i: ids[0] for i, ids in choices.items() if len(ids) == 1}
 
     def _retain_exposed_side(
         self,
@@ -3225,6 +3304,7 @@ class IoUPersonTracker:
         self._dormant = ()
         self._hidden = ()
         self._clipped = None
+        self._strips = ()
         self._source_key = source_key
         self._last_sequence = None
         self._next_track_id = 1

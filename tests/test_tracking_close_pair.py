@@ -1736,3 +1736,98 @@ def test_large_visible_torso_needs_unique_continuous_texture(missed, fault):
                 fault in (None, "diagonal")
             )
             assert segments.isdisjoint(s.segment_id for s in result.subject_segments)
+
+
+@pytest.mark.parametrize("missed", [2, 3])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "donor",
+        "covered",
+        "flat",
+        "rival",
+        "view",
+        "late",
+        "absent",
+        "discontinuity",
+        "peer_lost",
+        "similar",
+        "weak",
+        "hidden",
+    ],
+)
+def test_exposed_strips_only_bridge_consistent_crowded_tracks(missed, fault):
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    for k in range(missed + 4):
+        last = k == missed + 3
+        x = 180 + k * 4
+        target = (x / 640, 0.25, (x + 140) / 640, 0.875)
+        front = ((x + 78) / 640, 0.16, (x + 220) / 640, 0.93)
+        boxes = [front]
+        if k < 3 or last:
+            boxes.append(target)
+        if fault == "rival" and last:
+            boxes.append(((x - 45) / 640, 0.25, (x + 95) / 640, 0.875))
+        if fault == "peer_lost" and k == 3:
+            boxes = []
+        if fault == "hidden" and k == 3:
+            boxes = [((x + 4) / 640, 0.16, (x + 220) / 640, 0.93)]
+        sequence = k + int(fault == "discontinuity" and k >= 3)
+        b = batch(
+            sequence,
+            *(
+                detection(
+                    "person", box, 0.4 if fault == "weak" and last and box == target else 0.86
+                )
+                for box in boxes
+            ),
+        )
+        b = b.model_copy(
+            update={
+                "captured_at": batch(0).captured_at
+                + timedelta(milliseconds=k * (100 if fault == "late" else 33))
+            }
+        )
+        pixels = bytearray(640 * 480 * 3)
+        for row in range(120, 420):
+            value = 40 if fault == "flat" else 30 + (row // 24 * 53) % 181
+            if (last and fault == "donor") or (k == 3 and fault == "covered"):
+                value = 255 - value
+            if fault == "similar" and last:
+                value = 30 + ((540 - row) // 24 * 53) % 181
+            if k == 3 and fault == "absent":
+                value = 0
+            i = (row * 640 + x) * 3
+            pixels[i : i + 78 * 3] = bytes([value, 40, 255 - value]) * 78
+            pixels[i + 78 * 3 : i + 220 * 3] = BLUE * 142
+        frame = FrameEnvelope(
+            stream_id=b.stream_id,
+            session_id=b.session_id,
+            camera_external_id=b.camera_external_id,
+            captured_at=b.captured_at,
+            width=640,
+            height=480,
+            sequence_number=sequence,
+            payload=bytes(pixels),
+        )
+        if k == 4:
+            state = tracker.checkpoint_state()
+            tracker = IoUPersonTracker(require_motion_after_dropout=True)
+            tracker.restore_state(state)
+        result = tracker.update(
+            b, source_frame=frame, view_revision=2 if last and fault == "view" else 1
+        )
+        ids = {p.detection.bounding_box.x1: p.track_id for p in result.persons}
+        if k == 2:
+            original = ids[target[0]]
+            peer = ids[front[0]]
+            segments = {s.segment_id for s in result.subject_segments}
+        if k > 2 and not last:
+            assert original not in ids.values()
+        if last:
+            assert (ids.get(target[0]) == original) == (fault is None)
+            if fault is None:
+                assert ids[front[0]] == peer
+                returned = {s.segment_id for s in result.subject_segments if s.track_id == original}
+                assert len(returned) == 1 and segments.isdisjoint(returned)

@@ -1686,12 +1686,15 @@ def test_narrow_visible_torso_needs_continuous_unique_motion(missed, fault):
 
 
 @pytest.mark.parametrize("missed", [2, 3])
-@pytest.mark.parametrize("fault", [None, "replace", "blank", "rival", "weak", "stripe"])
+@pytest.mark.parametrize("fault", [None, "replace", "blank", "rival", "weak", "stripe", "diagonal"])
 def test_large_visible_torso_needs_unique_continuous_texture(missed, fault):
     tracker = IoUPersonTracker(require_motion_after_dropout=True)
-    rect = (280 / 640, 0.25, 360 / 640, 320 / 480)
     for k in range(missed + 4):
         last = k == missed + 3
+        step = max(0, k - 2) if fault == "diagonal" else 0
+        x, y = 320 + 6 * step, 120 + 2 * step
+        half_width = 33.9 if last and fault == "diagonal" else 40
+        rect = ((x - half_width) / 640, y / 480, (x + half_width) / 640, (y + 200) / 480)
         boxes = [rect] if k < 3 or last else []
         if fault == "rival" and last:
             boxes.append((300 / 640, 0.25, 380 / 640, 320 / 480))
@@ -1710,7 +1713,7 @@ def test_large_visible_torso_needs_unique_continuous_texture(missed, fault):
                         value = 60 if row % 20 == 10 else 190
                     if fault == "replace" and last:
                         value = 255 - value
-                    offset = (row * 640 + 320 + dx) * 3
+                    offset = ((row + 2 * step) * 640 + x + dx) * 3
                     pixels[offset : offset + 3] = bytes([value]) * 3
         frame = FrameEnvelope(
             stream_id=b.stream_id,
@@ -1729,5 +1732,7 @@ def test_large_visible_torso_needs_unique_continuous_texture(missed, fault):
         if k >= 3 and not last:
             assert not result.persons
         if last:
-            assert (original in {p.track_id for p in result.persons}) == (fault is None)
+            assert (original in {p.track_id for p in result.persons}) == (
+                fault in (None, "diagonal")
+            )
             assert segments.isdisjoint(s.segment_id for s in result.subject_segments)

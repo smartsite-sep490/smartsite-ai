@@ -120,22 +120,28 @@ class TorsoTrace:
             return None
         # Compare to the initial visible sample throughout. Never update the
         # template from the background during a detector gap.
-        radius = min(12, round(self.w / 5))
+        large = self.h > 0.25 * frame.height
+        radius = min(20, round(self.w * 0.10)) if large else min(12, round(self.w / 5))
+        vertical = min(4, 2 * (self.h // 180)) if large else 0
         scores = []
-        for dx in range(-radius, radius + 1):
-            x = self.x + dx
-            if not self.w <= x < frame.width - self.w:
+        for dy in range(-vertical, vertical + 1, 2):
+            y = self.y + dy
+            if y < 0 or y + round(0.65 * self.h) >= frame.height:
                 continue
-            signature = _core_signature(frame, x, self.y, self.w, self.h)
-            if signature:
-                scores.append(
-                    (sum(a * b for a, b in zip(signature, self.contrast, strict=True)), dx)
-                )
+            for dx in range(-radius, radius + 1):
+                x = self.x + dx
+                if not self.w <= x < frame.width - self.w:
+                    continue
+                signature = _core_signature(frame, x, y, self.w, self.h)
+                if signature:
+                    scores.append(
+                        (sum(a * b for a, b in zip(signature, self.contrast, strict=True)), dx, dy)
+                    )
         if not scores:
             return None
-        score, dx = max(scores)
-        if self.h > 0.25 * frame.height:
-            if score < 0.86 or abs(dx - step) > 0.07 * self.w:
+        score, dx, dy = max(scores)
+        if large:
+            if score < 0.86 or (step and abs(dx - step) > 0.07 * self.w):
                 return None
         else:
             if score < (0.75 if step else 0.90) or abs(dx) < 0.04 * self.w:
@@ -143,10 +149,10 @@ class TorsoTrace:
             if step and (dx * step <= 0 or abs(dx - step) > 0.07 * self.w):
                 return None
         if any(
-            abs(other - dx) > 0.12 * self.w and value >= score - 0.08 for value, other in scores
+            abs(other - dx) > 0.12 * self.w and value >= score - 0.08 for value, other, _ in scores
         ):
             return None
-        return replace(self, x=self.x + dx, core_motion=(frame.captured_at, dx))
+        return replace(self, x=self.x + dx, y=self.y + dy, core_motion=(frame.captured_at, dx))
 
     @property
     def single_sighting(self) -> bool:
@@ -381,7 +387,7 @@ class TorsoTrace:
                 not trace
                 or abs(trace.x - (box.x1 + box.x2) * frame.width / 2) > 0.1 * self.w
                 or abs(top - self.y) > 0.05 * self.h
-                or abs((box.x2 - box.x1) * frame.width - self.w) > 0.15 * self.w
+                or abs(round((box.x2 - box.x1) * frame.width) - self.w) > 0.15 * self.w
                 or abs((box.y2 - box.y1) * frame.height - self.h) > 0.1 * self.h
             ):
                 return None

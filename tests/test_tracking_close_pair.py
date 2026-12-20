@@ -2085,3 +2085,22 @@ def test_adjacent_strip_needs_stable_geometry_and_independent_neighbour(fault):
         people += (people[0],)
     result = tracker._recover_strips(frame, people, {} if fault == "no_peer" else {2: 1})
     assert result == ({0: 1} if fault is None else {})
+
+
+@pytest.mark.parametrize("change", ["both", "one_band", "lighting", "same"])
+def test_unambiguous_overlap_does_not_carry_an_id_to_a_replacement(change):
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    neighbor = (0.47, 0.31, 0.64, 0.81)
+    wider = (0.29, 0.30, 0.53, 0.80)
+    for frame in range(3):
+        assert observe(tracker, frame, [(A, RED), (neighbor, BLUE)]) == {1: 0.30, 2: 0.47}
+    # The adjacent person remains visible. Only the first torso changes.
+    current = {"both": BLUE, "lighting": bytes((51, 51, 250))}.get(change, RED)
+    bodies = [(neighbor, BLUE), (wider, current)]
+    visible = bodies.copy()
+    if change == "one_band":
+        visible.append(((0.29, 0.42, 0.53, 0.50), BLUE))
+    result = observe(tracker, 3, bodies, visible_bodies=visible)
+    assert result[2] == 0.47
+    assert (1 in result) == (change != "both")
+    assert sorted(result.values()) == [0.29, 0.47]

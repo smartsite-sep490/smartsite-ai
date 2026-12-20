@@ -89,6 +89,36 @@ def _distinct_bands(
     )
 
 
+def _covers_torso_samples(box: NormalizedBoundingBox, other: NormalizedBoundingBox) -> bool:
+    width, height = box.x2 - box.x1, box.y2 - box.y1
+    return (
+        other.x1 <= box.x1 + width * 0.6
+        and other.x2 >= box.x1 + width * 0.4
+        and other.y1 <= box.y1 + height * 0.54
+        and other.y2 >= box.y1 + height * 0.28
+    )
+
+
+def _opposite_torso_bands(previous: tuple[int, ...], current: tuple[int, ...]) -> bool:
+    """Veto a match only on the same strong channel reversal in both torso bands."""
+    if min(len(previous), len(current)) < 6:
+        return False
+    # Channel differences cancel a uniform brightness shift. A single arm
+    # or a different lower garment in one band is not sufficient evidence.
+    for a, b in ((0, 1), (0, 2), (1, 2)):
+        old = previous[a] - previous[b]
+        if abs(old) < 64:
+            continue
+        direction = 1 if old > 0 else -1
+        if (
+            direction * (previous[a + 3] - previous[b + 3]) >= 64
+            and direction * (current[b] - current[a]) >= 64
+            and direction * (current[b + 3] - current[a + 3]) >= 64
+        ):
+            return True
+    return False
+
+
 def _weak_side_fragment(previous: NormalizedDetection, current: NormalizedDetection) -> bool:
     """A narrow side proposal can overlap by IoU while excluding the old centre."""
     if previous.confidence < 0.5 or current.confidence >= 0.4:
@@ -834,6 +864,29 @@ class IoUPersonTracker:
         if source_frame and visual_pairs and self._require_motion_after_dropout:
             for tid, index in tuple(assignments.items()):
                 candidate = self._tracks[tid]
+                # Even a unique IoU winner can be a different person stepping
+                # in front. Do not let a cached side trace revive this number.
+                if (
+                    not candidate.missed_frames
+                    and len(candidate.history) == 3
+                    and _opposite_torso_bands(candidate.shirt, shirts[index])
+                    and tid in prior_boxes
+                    and not any(
+                        k != tid and _covers_torso_samples(prior_boxes[tid], box)
+                        for k, box in prior_boxes.items()
+                    )
+                    and not any(
+                        j != index
+                        and _covers_torso_samples(
+                            person_detections[index].bounding_box, person.bounding_box
+                        )
+                        for j, person in enumerate(person_detections)
+                    )
+                ):
+                    del assignments[tid]
+                    del self._tracks[tid]
+                    self._strips = tuple(trace for trace in self._strips if trace.owner != tid)
+                    continue
                 # A weak side fragment beside a vanished detection is still
                 # displayed, but cannot inherit its number or PPE evidence.
                 if (

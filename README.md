@@ -840,6 +840,11 @@ eligible. When one loses support the other can still be used only if it was
 continuously supported from the first miss. Do not combine partial histories.
 Only the display number can return. Full occlusion provides no strip evidence.
 
+In visual motion mode, even a unique overlap can be rejected when both exposed
+torso bands strongly reverse the same colour-channel ordering after three
+observations. The test requires at least 64 levels of separation in both directions.
+It only rejects a link. It cannot identify a person or establish continuity.
+
 On adjacent frames, an ambiguous assignment can keep its display number
 only through this exposed-strip fallback when the original neighbour has
 its own match, exactly one nearby box remains, and the pixel boxes have

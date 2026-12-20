@@ -33,6 +33,17 @@ def _bands(frame: FrameEnvelope, x: int, y: int, w: int, h: int) -> tuple[int, .
     return tuple(values)
 
 
+def torso_rows(frame: FrameEnvelope, box: NormalizedBoundingBox) -> tuple[int, ...]:
+    """Four interior rows used only as negative evidence for weak matches."""
+    w = round((box.x2 - box.x1) * frame.width)
+    h = round((box.y2 - box.y1) * frame.height)
+    if w < 24 or h < 48:
+        return ()
+    x = int((box.x1 + box.x2) * frame.width / 2)
+    y = round(box.y1 * frame.height)
+    return _bands(frame, x, y, w, h)
+
+
 def _contrast(frame: FrameEnvelope, x: int, y: int, w: int, h: int) -> tuple[float, ...]:
     """Unit-length spatial contrast, without brightness, color or original pixels."""
     data = frame.payload

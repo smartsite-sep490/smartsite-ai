@@ -17,8 +17,8 @@ from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.tracking.continuity import FrameContinuityPolicy
 from smartsite_ai.tracking.models import TrackedFrame, TrackedPerson
 from smartsite_ai.tracking.segment_lifecycle import SegmentLifecycle, SegmentLifecycleState
-from smartsite_ai.tracking.strip_trace import StripTrace, pixels, resolve_returns
-from smartsite_ai.tracking.torso_trace import TorsoTrace
+from smartsite_ai.tracking.strip_trace import StripTrace, covering_edge, pixels, resolve_returns
+from smartsite_ai.tracking.torso_trace import TorsoTrace, torso_rows
 
 _DEFAULT_PERSON_CLASS_NAMES: Final[frozenset[str]] = frozenset({"person"})
 
@@ -117,6 +117,13 @@ def _opposite_torso_bands(previous: tuple[int, ...], current: tuple[int, ...]) -
         ):
             return True
     return False
+
+
+def _conflicting_rows(previous: tuple[int, ...], current: tuple[int, ...]) -> bool:
+    if not previous or not current:
+        return False
+    differences = [abs(a - b) for a, b in zip(previous, current, strict=True)]
+    return sum(max(differences[i : i + 3]) > 24 for i in range(0, len(differences), 3)) >= 2
 
 
 def _weak_side_fragment(previous: NormalizedDetection, current: NormalizedDetection) -> bool:
@@ -475,6 +482,7 @@ class _MutableTrack:
     flanks: tuple[int, ...] = field(default=(), repr=False)
     # Indices only. Never persist a crop or carry evidence across a missed frame.
     prior_points: tuple[int, ...] = ()
+    rows: tuple[int, ...] = field(default=(), repr=False)
     exposed: _Exposed | None = None
     behind: int | None = None
     lower_required: bool = False
@@ -712,6 +720,7 @@ class IoUPersonTracker:
                 track.upper = ()
                 track.flanks = ()
                 track.prior_points = ()
+                track.rows = ()
         visual_pairs = (
             source_frame is not None
             and self._new_track_confidence is None
@@ -869,7 +878,21 @@ class IoUPersonTracker:
                 if (
                     not candidate.missed_frames
                     and len(candidate.history) == 3
-                    and _opposite_torso_bands(candidate.shirt, shirts[index])
+                    and (
+                        _opposite_torso_bands(candidate.shirt, shirts[index])
+                        or (
+                            person_detections[index].confidence < 0.5
+                            and bounding_box_iou(
+                                candidate.detection.bounding_box,
+                                person_detections[index].bounding_box,
+                            )
+                            < 0.6
+                            and _conflicting_rows(
+                                candidate.rows,
+                                torso_rows(source_frame, person_detections[index].bounding_box),
+                            )
+                        )
+                    )
                     and tid in prior_boxes
                     and not any(
                         k != tid and _covers_torso_samples(prior_boxes[tid], box)
@@ -959,6 +982,11 @@ class IoUPersonTracker:
             previous_score = track.detection.confidence
             track.detection = person_detections[detection_index]
             track.shirt = shirts[detection_index]
+            track.rows = (
+                torso_rows(source_frame, track.detection.bounding_box)
+                if source_frame and visual_pairs and self._require_motion_after_dropout
+                else ()
+            )
             track.flanks = (
                 _flanks(source_frame, track.detection.bounding_box)
                 if source_frame and visual_pairs and self._require_motion_after_dropout
@@ -1191,6 +1219,10 @@ class IoUPersonTracker:
                 trace.owner not in joint and trace.peers.isdisjoint(assigned)
             ):
                 continue
+            projected = trace.project_edge(assigned, boxes)
+            if projected is None:
+                continue
+            trace = projected
             left, top, end, base = trace.box
             nearby = [
                 i
@@ -1203,6 +1235,25 @@ class IoUPersonTracker:
                 advanced = trace.follow(frame, boxes, None)
                 if advanced:
                     keep.append(advanced)
+            elif trace.anchor is not None:
+                # Do not use the edge to join an immediate split or a crowd.
+                if not trace.missed or len(nearby) != 1 or trace.owner in joint:
+                    continue
+                i = nearby[0]
+                peer, side, _ = trace.anchor
+                other = boxes[assigned[peer]]
+                x, y, right, bottom = boxes[i]
+                if (
+                    covering_edge(boxes[i], other) != side
+                    or people[i].confidence < 0.35
+                    or abs(x + right - left - end - 2 * trace.dx) > (end - left) * 0.4
+                    or not 0.8 <= (right - x) / (end - left) <= 1.25
+                    or not 0.85 <= (bottom - y) / (base - top) <= 1.15
+                ):
+                    continue
+                alternatives[trace.owner] = nearby
+                if trace.follow(frame, boxes[:i] + boxes[i + 1 :], boxes[i]):
+                    choices.setdefault(i, []).append(trace.owner)
             elif trace.missed in (0, 2, 3) and (
                 len(nearby) == 1 or (trace.owner in joint and len(nearby) == 2)
             ):
@@ -1243,9 +1294,20 @@ class IoUPersonTracker:
                 for peer, j in assigned.items()
                 if i != j and bounding_box_iou(box, people[j].bounding_box) > 0.15
             )
+            anchor = None
             if not peers:
-                continue
-            seed = StripTrace.start(frame, tid, boxes[i], boxes[:i] + boxes[i + 1 :], peers)
+                edges = [
+                    (peer, side, boxes[j][side])
+                    for peer, j in assigned.items()
+                    if i != j and (side := covering_edge(boxes[i], boxes[j])) is not None
+                ]
+                if len(edges) != 1:
+                    continue
+                anchor = edges[0]
+                peers = frozenset({anchor[0]})
+            seed = StripTrace.start(
+                frame, tid, boxes[i], boxes[:i] + boxes[i + 1 :], peers, anchor=anchor
+            )
             if seed:
                 keep.append(seed)
         self._strips = tuple(keep)

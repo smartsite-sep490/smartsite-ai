@@ -2104,3 +2104,80 @@ def test_unambiguous_overlap_does_not_carry_an_id_to_a_replacement(change):
     assert result[2] == 0.47
     assert (1 in result) == (change != "both")
     assert sorted(result.values()) == [0.29, 0.47]
+
+
+@pytest.mark.parametrize("gap", [1, 2, 3])
+@pytest.mark.parametrize(
+    "fault",
+    [None, "replacement", "lost_texture", "second_candidate", "reverse", "mirror", "peer_lost"],
+)
+def test_small_person_returns_beside_moving_foreground(gap, fault):
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    segments = []
+    for k in range(4 + gap):
+        dx = max(0, k - 2) * 12
+        x = 160 + dx
+        target = (x / 640, 0.4, (x + 48) / 640, 0.625)
+        peer = ((x + 23) / 640, 0.05, (x + 205) / 640, 0.95)
+        returning = k == gap + 3
+        if fault == "mirror":
+            target = (1 - target[2], target[1], 1 - target[0], target[3])
+            peer = (1 - peer[2], peer[1], 1 - peer[0], peer[3])
+        boxes = [] if fault == "peer_lost" and k == 3 else [peer]
+        if k <= 2 or returning:
+            boxes.append(target)
+        if returning and fault == "second_candidate":
+            boxes.append(((x - 5) / 640, 0.4, (x + 43) / 640, 0.625))
+        if fault == "reverse":
+            boxes.reverse()
+        b = batch(
+            k,
+            *(
+                detection("person", box, 0.4 if returning and box == target else 0.85)
+                for box in boxes
+            ),
+        )
+        at = batch(0).captured_at + timedelta(milliseconds=33 * k)
+        pixels = bytearray(640 * 480 * 3)
+        for y in range(192, 300):
+            start = 3 * (640 * y + (640 - x - 23 if fault == "mirror" else x))
+            color = RED if y < 244 else BLUE
+            if (fault == "replacement" and returning) or (fault == "lost_texture" and k == 3):
+                color = b"\x12\xbb\x11"
+            pixels[start : start + 23 * 3] = color * 23
+        frame = FrameEnvelope(
+            stream_id=b.stream_id,
+            session_id=b.session_id,
+            camera_external_id=b.camera_external_id,
+            captured_at=at,
+            width=640,
+            height=480,
+            sequence_number=k,
+            payload=bytes(pixels),
+        )
+        result = tracker.update(b.model_copy(update={"captured_at": at}), source_frame=frame)
+        if 2 < k < gap + 3:
+            assert len(result.persons) == len(boxes)
+        if k == 2 or returning:
+            tid = next(p.track_id for p in result.persons if p.bounding_box.x1 == target[0])
+            segments.append(
+                (tid, next(s.segment_id for s in result.subject_segments if s.track_id == tid))
+            )
+    assert (segments[0][0] == segments[1][0]) == (fault in (None, "reverse", "mirror"))
+    assert segments[0][1] != segments[1][1]
+
+
+@pytest.mark.parametrize("replace_person", [False, True])
+def test_weak_sideways_match_needs_consistent_exposed_rows(replace_person):
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    for k in range(3):
+        assert observe(tracker, k, [(A, RED)], period=33) == {1: A[0]}
+    moved = (0.37, 0.30, 0.57, 0.8)
+    ids = observe(
+        tracker,
+        3,
+        [(moved, bytes((50, 60, 170)) if replace_person else RED)],
+        confidence=0.4,
+        period=33,
+    )
+    assert (1 in ids) == (not replace_person)

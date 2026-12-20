@@ -42,14 +42,40 @@ class StripTrace:
     dx: int = 0
     dy: int = 0
     missed: int = 0
+    # A taller occluder can cover most of a distant person despite a tiny IoU.
+    # Keep its original edge only as a search origin, never as match evidence.
+    anchor: tuple[int, int, int] | None = None
+
+    def project_edge(self, assigned: dict[int, int], boxes: list[Rect]) -> "StripTrace | None":
+        if self.anchor is None:
+            return self
+        peer, side, origin = self.anchor
+        if peer not in assigned:
+            return None
+        other = boxes[assigned[peer]]
+        shift = other[side] - origin
+        width = self.box[2] - self.box[0]
+        if abs(shift - self.dx) > width / 2 or abs(shift) > width:
+            return None
+        x, y, r, b = self.box
+        if covering_edge((x + shift, y, r + shift, b), other) != side:
+            return None
+        return replace(self, dx=shift)
 
     @classmethod
     def start(
-        cls, frame: FrameEnvelope, owner: int, box: Rect, others: list[Rect], peers: frozenset[int]
+        cls,
+        frame: FrameEnvelope,
+        owner: int,
+        box: Rect,
+        others: list[Rect],
+        peers: frozenset[int],
+        *,
+        anchor: tuple[int, int, int] | None = None,
     ) -> "StripTrace | None":
         left, top, end, base = box
         w, h = end - left, base - top
-        if w < 40 or h < 110:
+        if w < 40 or h < (96 if anchor else 110):
             return None
         points = []
         # Keep interior samples when two or more columns are exposed.
@@ -79,6 +105,7 @@ class StripTrace:
             frame.sequence_number,
             (frame.width, frame.height),
             tuple(points),
+            anchor=anchor,
         )
 
     def follow(
@@ -325,3 +352,16 @@ def resolve_returns(
             return {i: tid for tid, i in matched.items()}
         for tid in rejected:
             del matched[tid]
+
+
+def covering_edge(box: Rect, other: Rect) -> int | None:
+    """Index of the single foreground edge cutting across a smaller body."""
+    left, top, right, bottom = box
+    x, y, r, b = other
+    if not (y < top and b > bottom and b - y >= 2 * (bottom - top)):
+        return None
+    if left < x < right < r:
+        return 0
+    if x < left < r < right:
+        return 2
+    return None

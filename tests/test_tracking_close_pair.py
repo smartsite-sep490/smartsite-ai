@@ -2006,3 +2006,41 @@ def test_distant_shoulder_keeps_display_id_only_with_continuous_texture(gap, fau
                 s.segment_id for s in result.subject_segments if s.track_id == ids[target[0]]
             ]
             assert len(returned) == 1 and segments.isdisjoint(returned)
+
+
+@pytest.mark.parametrize(
+    ("x", "dx", "neighbour"), [(103, -6, (40, 100, 99, 300)), (145, 6, (149, 100, 200, 300))]
+)
+def test_moving_shoulder_must_not_sample_a_neighbour_outside_previous_box(x, dx, neighbour):
+    from smartsite_ai.tracking.strip_trace import StripTrace
+
+    b = batch(4)
+    pixels = bytearray(640 * 480 * 3)
+    points = []
+    for j in range(18):
+        y = 150 + j * 5
+        shade = 80 if j % 2 else 180
+        points.append((x, y, shade, shade, shade))
+        i = 3 * (640 * y + x + dx)
+        pixels[i : i + 3] = bytes([shade] * 3)
+    frame = FrameEnvelope(
+        stream_id=b.stream_id,
+        session_id=b.session_id,
+        camera_external_id=b.camera_external_id,
+        captured_at=b.captured_at,
+        width=640,
+        height=480,
+        sequence_number=4,
+        payload=bytes(pixels),
+    )
+    trace = StripTrace(
+        1,
+        (100, 100, 148, 300),
+        b.captured_at - timedelta(milliseconds=33),
+        frozenset({2}),
+        3,
+        (640, 480),
+        tuple(points),
+    )
+    assert trace.follow(frame, [], None) is not None
+    assert trace.follow(frame, [neighbour], None) is None

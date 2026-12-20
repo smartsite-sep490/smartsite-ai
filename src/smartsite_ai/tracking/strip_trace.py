@@ -98,10 +98,10 @@ class StripTrace:
         others = [
             (x, y, right, bottom)
             for x, y, right, bottom in others
-            if x <= end + self.dx
-            and right >= left + self.dx
-            and y <= base + self.dy
-            and bottom >= top + self.dy
+            if x <= end + self.dx + 3 * sx
+            and right >= left + self.dx - 3 * sx
+            and y <= base + self.dy + 2 * sy
+            and bottom >= top + self.dy - 2 * sy
         ]
         best = None
         data = frame.payload

@@ -1910,7 +1910,8 @@ def test_simultaneous_crowd_dropout_requires_independent_support(missed, fault):
 
 
 @pytest.mark.parametrize("mismatch", [None, "recent", "reference", "uniform"])
-def test_partial_return_needs_contrast_and_agreement_with_both_samples(mismatch):
+@pytest.mark.parametrize("missed", [2, 3])
+def test_partial_return_needs_contrast_and_agreement_with_both_samples(mismatch, missed):
     from smartsite_ai.tracking.strip_trace import StripTrace
 
     b = batch(4)
@@ -1953,6 +1954,6 @@ def test_partial_return_needs_contrast_and_agreement_with_both_samples(mismatch)
         (640, 480),
         tuple(original),
         tuple(recent),
-        missed=3,
+        missed=missed,
     )
     assert (trace.follow(f, [(0, 174, 250, 400)], trace.box) is not None) == (mismatch is None)

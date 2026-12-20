@@ -198,7 +198,7 @@ class StripTrace:
                 # Require a shrinking footprint and two high-contrast matches
                 # within the tight colour budget, never a recent match alone.
                 if (
-                    self.missed == 3
+                    self.missed in (2, 3)
                     and len(pairs) < len(self.recent) < len(self.points)
                     and first <= 40
                     and reference >= 0.88

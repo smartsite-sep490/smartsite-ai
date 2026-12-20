@@ -1090,3 +1090,46 @@ async def test_run_manifest_reports_payload_and_exception_class_via_callback(
     # Default (no callback) preserves prior behavior cleanly.
     monkeypatch.setattr(runtime_mod, "execute_runtime", fake_execute)
     assert await runtime_mod.run_manifest(manifest_path, settings=settings) == 1
+
+
+def test_dedicated_cli_applies_probe_only_during_multi_rtsp_capture(tmp_path, monkeypatch):
+    import os
+    import sys
+
+    from smartsite_ai.tools import run_camera_runtime as cli
+
+    entries = []
+    for suffix, camera, region in (("A", CAMERA_A, REGION_A), ("B", CAMERA_B, REGION_B)):
+        key = f"SMARTSITE_AI_CAMERA_{suffix}_SOURCE"
+        monkeypatch.setenv(key, f"rtsp://127.0.0.1/{suffix}")
+        entry = _entry(
+            f"cam-{suffix}",
+            camera,
+            f"CAM-{suffix}",
+            source={"kind": "env", "name": key},
+            outbox=str(tmp_path / f"{suffix}.sqlite3"),
+            ppe_region_id=region,
+        )
+        entry["live"] = True
+        entries.append(entry)
+    path = tmp_path / "two.json"
+    path.write_text(json.dumps(_document(tmp_path, entries)), encoding="utf-8")
+    option = "OPENCV_FFMPEG_CAPTURE_OPTIONS"
+    monkeypatch.delenv(option, raising=False)
+    monkeypatch.delenv("SMARTSITE_AI_FAST_RTSP_PROBE", raising=False)
+    observed = []
+
+    async def capture(plan, **kwargs):
+        observed.append(os.environ.get(option))
+        raise CameraRuntimeError("fixture stop")
+
+    monkeypatch.setattr(cli, "execute_runtime", capture)
+    args = ["--manifest", str(path)]
+    assert cli.run(args) == 1
+    for extra in (["--check"], []):
+        monkeypatch.setattr(sys, "argv", ["smartsite-ai-camera-runtime", *args, *extra])
+        with pytest.raises(SystemExit) as result:
+            cli.main()
+        assert result.value.code == 1
+        assert option not in os.environ
+    assert observed == [None, None, "rtsp_flags;prefer_tcp|analyzeduration;500000|probesize;32768"]

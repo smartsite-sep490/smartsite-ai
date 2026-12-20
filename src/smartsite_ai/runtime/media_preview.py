@@ -8,6 +8,7 @@ import logging
 import math
 from collections import deque
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, TypedDict
@@ -138,11 +139,27 @@ class CameraPreviewObserver:
             or self._frames.is_closed
             or not self._is_streaming()
             or self._revision != self._frames.revision
+            or self._latest is None
+            or self._latest["sessionId"] != self._frames.session_id
             or self._latest_time is None
             or not self._fresh(self._latest_time)
         ):
             return None
         return copy.deepcopy(self._latest)
+
+    def switching_session(self) -> bool:
+        """Allow existing readers to wait only within the old frame's freshness budget."""
+        return (
+            self.state == "RUNNING"
+            and not self._frames.is_closed
+            and self._is_streaming()
+            and self._revision == self._frames.revision
+            and self._latest is not None
+            and self._latest_time is not None
+            and self._fresh(self._latest_time)
+            and self._frames.session_id is not None
+            and self._latest["sessionId"] != self._frames.session_id
+        )
 
     def encoded_frame_for(self, session_id: str, sequence_number: int) -> CameraMediaFrame | None:
         """Return a bounded recently encoded raw frame for exact v2 raw+metadata pairing."""
@@ -151,6 +168,7 @@ class CameraPreviewObserver:
             or self._frames.is_closed
             or not self._is_streaming()
             or self._revision != self._frames.revision
+            or session_id != self._frames.session_id
         ):
             return None
         seq_str = str(sequence_number)
@@ -184,8 +202,18 @@ class CameraPreviewObserver:
             return None
         return copy.deepcopy(self._configuration)
 
+    async def _pace_encoder(self, started: float) -> None:
+        remaining = self._min_encode_interval - (asyncio.get_running_loop().time() - started)
+        if remaining > 0 and not self._stopping:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self._stop_event.wait(), timeout=remaining)
+
     async def _run(self) -> None:
         loop = asyncio.get_running_loop()
+        # Keep one in-flight job per camera even if analysis fills the shared pool.
+        encoder_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="camera-preview")
+        consecutive_encode_errors = 0
+        encoding_scope: tuple[int, str] | None = None
         try:
             while not self._stopping:
                 frame = await self._frames.get()
@@ -195,8 +223,32 @@ class CameraPreviewObserver:
                     raise ValueError("Preview camera identity mismatch")
                 if not self._fresh(frame.captured_at) or not self._is_streaming():
                     continue
-                payload = await _finish_cleanup(asyncio.to_thread(self._encoder, frame))
+                scope = (revision, str(frame.session_id))
+                if scope != encoding_scope:
+                    if encoding_scope is None or encoding_scope[1] != scope[1]:
+                        self._configuration_encoded_at = None
+                    encoding_scope = scope
+                    consecutive_encode_errors = 0
+                try:
+                    payload = await _finish_cleanup(
+                        loop.run_in_executor(encoder_pool, self._encoder, frame)
+                    )
+                except (ValueError, OSError, MemoryError):
+                    if scope != (self._frames.revision, self._frames.session_id):
+                        continue
+                    # Drop only the failed capture. Never pair a previous JPEG
+                    # with its sequence or let a broken encoder loop forever.
+                    consecutive_encode_errors += 1
+                    if consecutive_encode_errors >= 3:
+                        raise
+                    if consecutive_encode_errors == 1:
+                        _LOGGER.warning("dropping unencodable preview frame")
+                    await self._pace_encoder(started)
+                    continue
+                consecutive_encode_errors = 0
                 self.encodes_completed += 1
+                if scope != (self._frames.revision, self._frames.session_id):
+                    continue
                 configuration = None
                 # Authoring retains native geometry without making the 640px video lane larger.
                 if min(frame.width, frame.height) >= 64 and (
@@ -206,11 +258,18 @@ class CameraPreviewObserver:
                     self._configuration_encoded_at = loop.time()
                     try:
                         jpeg = await _finish_cleanup(
-                            asyncio.to_thread(encode_configuration_image, frame)
+                            loop.run_in_executor(encoder_pool, encode_configuration_image, frame)
                         )
                         configuration = configuration_payload(frame, self.source_kind, jpeg)
-                        self._configuration_encode_failed = False
                     except Exception:
+                        configuration = None
+                    # Native JPEG encoding may outlive the capture session.
+                    # Do not consume the new session's first snapshot opportunity.
+                    if scope != (self._frames.revision, self._frames.session_id):
+                        continue
+                    if configuration is not None:
+                        self._configuration_encode_failed = False
+                    else:
                         self._configuration = self._configuration_time = None
                         if not self._configuration_encode_failed:
                             _LOGGER.warning("configuration image encoding failed")
@@ -249,10 +308,7 @@ class CameraPreviewObserver:
                         self.preliminary.offer(frame)
                     self._notify()
                 # One encoder paced by a bounded minimum interval, independent of viewers.
-                remaining = self._min_encode_interval - (loop.time() - started)
-                if remaining > 0 and not self._stopping:
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(self._stop_event.wait(), timeout=remaining)
+                await self._pace_encoder(started)
         except QueueClosedError:
             pass
         except asyncio.CancelledError:
@@ -260,6 +316,7 @@ class CameraPreviewObserver:
         except Exception:
             self.state, self.reason = "FAILED", "preview_encoding_failed"
         finally:
+            encoder_pool.shutdown(wait=False, cancel_futures=True)
             self._latest = self._latest_time = None
             self._configuration = self._configuration_time = None
             self._recent_encoded.clear()

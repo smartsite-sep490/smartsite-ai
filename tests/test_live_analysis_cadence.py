@@ -864,7 +864,11 @@ async def test_cancel_reconciles_shielded_enqueue_before_rolling_back_uncommitte
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("predecessor_wait_seconds", "seal_delay_seconds", "frame_count"),
-    [pytest.param(1.10, 0.65, 4, id="1.1"), pytest.param(0.35, 0.49, 5, id="0.35")],
+    [
+        pytest.param(1.10, 0.65, 4, id="1.1"),
+        pytest.param(0.50, 0.65, 4, id="0.5"),
+        pytest.param(0.35, 0.49, 5, id="0.35"),
+    ],
 )
 async def test_staging_timeout_rollback_and_queued_lease_bounded_by_credential(
     tmp_path: Path,

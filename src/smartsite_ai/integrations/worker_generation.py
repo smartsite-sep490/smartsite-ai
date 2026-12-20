@@ -20,6 +20,10 @@ from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.ingestion.source import FrameSource
 
 
+class WorkerGenerationExpiredError(RuntimeError):
+    """The issued generation reached its authority deadline, not an RTSP failure."""
+
+
 class WorkerGenerationCredential(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
     schema_version: Literal["1.0.0"] = Field(alias="schemaVersion")
@@ -47,12 +51,10 @@ class WorkerGenerationCredential(BaseModel):
         return _validate_utc_millisecond_timestamp(value)
 
     def ensure_current(self, now: datetime) -> None:
-        if (
-            now.tzinfo is None
-            or now.utcoffset() is None
-            or now >= datetime.fromisoformat(self.expires_at)
-        ):
+        if now.tzinfo is None or now.utcoffset() is None:
             raise RuntimeError("Worker generation expired or clock unavailable")
+        if now >= datetime.fromisoformat(self.expires_at):
+            raise WorkerGenerationExpiredError("Worker generation expired")
 
 
 def read_private_runtime_json(path: Path) -> object:

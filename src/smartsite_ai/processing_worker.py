@@ -822,6 +822,9 @@ class HeadlessCameraProcessingWorker:
         if remaining is None:
             return None
         if remaining <= 0:
+            # The pending frame lease is capped by the generation credential. Report
+            # that boundary distinctly so operators know a new generation is needed.
+            credential.ensure_current(self._tracked_clock_now())
             raise TimeoutError("Timed out waiting for final tracked frame confirmation") from None
         return remaining
 

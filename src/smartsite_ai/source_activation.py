@@ -14,7 +14,14 @@ from cryptography.fernet import Fernet, InvalidToken
 from pydantic import SecretStr
 
 from smartsite_ai.runtime.memory_admission import ResourceAdmission, probe_memory_admission
-from smartsite_ai.source_resume_models import ResumeBinding, ResumeManifest, ResumePrepare
+from smartsite_ai.source_resume_models import (
+    CaptureOnly,
+    CaptureReceipt,
+    ResumeBinding,
+    ResumeManifest,
+    ResumePrepare,
+    saved_resume,
+)
 from smartsite_ai.source_runtime_models import RuntimeState, RuntimeStatusRequest
 
 Scope = tuple[str, str]
@@ -31,6 +38,13 @@ class SourceDriver(Protocol):
     async def stop(self, scope: Scope) -> None: ...
     async def start(self, scope: Scope, source: str, generation: Mapping[str, str]) -> None: ...
     async def is_running(self, scope: Scope, generation_id: str) -> bool: ...
+
+
+@runtime_checkable
+class RenewalDriver(Protocol):
+    def owns_prepared_renewal(self, scope: Scope, source: str, request: ResumePrepare) -> bool: ...
+
+    async def prepare_renewal(self, scope: Scope, request: ResumePrepare) -> None: ...
 
 
 @runtime_checkable
@@ -129,6 +143,7 @@ class SourceActivator:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         minimum_available_memory_bytes: int | None = None,
         memory_probe: Callable[[int | None], ResourceAdmission] = probe_memory_admission,
+        validate_capture: Callable[[str], None] | None = None,
     ) -> None:
         if minimum_available_memory_bytes is not None and (
             type(minimum_available_memory_bytes) is not int
@@ -137,6 +152,7 @@ class SourceActivator:
             raise ValueError("Memory admission requires a reviewed positive byte threshold")
         self.minimum_available_memory_bytes = minimum_available_memory_bytes
         self.memory_probe = memory_probe
+        self.validate_capture = validate_capture
         self.registry = registry
         self.driver = driver
         self.clock = clock
@@ -175,7 +191,7 @@ class SourceActivator:
                         _, revision = self._failed_start_details(row)
                     except SourceActivationError:
                         return None
-                elif state in {"RUNNING", "STOPPED"}:
+                elif state in {"RUNNING", "STOPPED", "CAPTURE_EXITED"}:
                     revision = row.get("sourceRevision", 0)
                 else:
                     return None
@@ -214,7 +230,7 @@ class SourceActivator:
                 and row.get("reconciledFailedGenerationId") == worker_generation_id
             )
             if (
-                (row.get("state") != "RUNNING" and not reconciled_resume)
+                (row.get("state") not in {"RUNNING", "CAPTURE_EXITED"} and not reconciled_resume)
                 or row.get("sourceKind") != "LIVE"
                 or type(row.get("sourceRevision")) is not int
                 or row.get("sourceRevision") != payload.get("expectedRevision")
@@ -275,7 +291,7 @@ class SourceActivator:
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
         if row.get("operation") == "RESUME":
             try:
-                manifest = ResumeManifest.model_validate(row["resumeManifest"])
+                manifest = saved_resume.validate_python(row["resumeManifest"])
             except (KeyError, ValueError):
                 raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED") from None
             if (
@@ -396,7 +412,7 @@ class SourceActivator:
                 old = await self._reconcile_failed_start_locked(
                     scope, old, expected_generation_id=failed_generation_id
                 )
-            elif old and old.get("state") not in {"RUNNING", "STOPPED"}:
+            elif old and old.get("state") not in {"RUNNING", "STOPPED", "CAPTURE_EXITED"}:
                 raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
             revision = old.get("sourceRevision", 0) if old else 0
             tested = self.receipts.get(receipt)
@@ -487,7 +503,7 @@ class SourceActivator:
         return self.driver
 
     def _owns_running_resume(self, scope: Scope, row: dict[str, object]) -> bool:
-        manifest = ResumeManifest.model_validate(row["resumeManifest"])
+        manifest = saved_resume.validate_python(row["resumeManifest"])
         return self._resume_driver(scope).owns_resume(
             scope, str(row["source"]), manifest.generationBinding
         )
@@ -536,9 +552,16 @@ class SourceActivator:
         ):
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
         state: RuntimeState = "RECONCILIATION_REQUIRED"
-        if row.get("state") == "RUNNING":
+        if row.get("state") in {"RUNNING", "CAPTURE_EXITED"} or (
+            row.get("state") == "STOPPED"
+            and row.get("operation") == "RESUME"
+            and row.get("reconciledFailedGenerationId") == binding.workerGenerationId
+            and self._is_capture_receipt(row, binding)
+        ):
             assert isinstance(self.driver, RuntimeStatusDriver)
             state = self.driver.runtime_state(scope, row["source"], binding)
+            if row.get("state") != "RUNNING" and state != "EXITED":
+                state = "RECONCILIATION_REQUIRED"
             if state not in {"RUNNING", "EXITED", "STOPPED", "RECONCILIATION_REQUIRED"}:
                 raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
         result: dict[str, object] = {
@@ -586,7 +609,7 @@ class SourceActivator:
                     scope, str(row["currentGenerationId"])
                 ):
                     raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
-                result["newGenerationBinding"] = ResumeManifest.model_validate(
+                result["newGenerationBinding"] = saved_resume.validate_python(
                     row["resumeManifest"]
                 ).generationBinding.model_dump()
             return result
@@ -707,6 +730,14 @@ class SourceActivator:
         except (ValueError, TypeError, KeyError, OSError):
             raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED") from None
 
+    @staticmethod
+    def _is_capture_receipt(row: dict[str, object], binding: ResumeBinding) -> bool:
+        try:
+            receipt = saved_resume.validate_python(row.get("resumeManifest"))
+        except ValueError:
+            return False
+        return isinstance(receipt, CaptureReceipt) and receipt.generationBinding == binding
+
     async def prepare_resume(self, scope: Scope, request: ResumePrepare) -> dict[str, object]:
         # Revalidate even callers using model_copy/model_construct; freeze before awaiting.
         request = ResumePrepare.model_validate(request.model_dump())
@@ -734,6 +765,13 @@ class SourceActivator:
                     return self._public(row)
                 source = row.get("source")
                 if (
+                    request.purpose == "LEASE_RENEWAL"
+                    and isinstance(source, str)
+                    and isinstance(driver, RenewalDriver)
+                    and driver.owns_prepared_renewal(scope, source, request)
+                ):
+                    return self._public(row)
+                if (
                     (not isinstance(source, str) or not driver.owns_resume(scope, source, binding))
                     and isinstance(driver, StoppedOwnerResumeDriver)
                     and driver.supports_stopped_owner_resume(scope)
@@ -751,7 +789,18 @@ class SourceActivator:
                         raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
                     await self._verify_stopped_owner(driver, scope, source, binding)
                 return self._public(row)
-            if request.expectedRuntimeState == "EXITED":
+            if request.expectedRuntimeState is not None:
+                # Never replace an inference owner with capture-only on missing policy data.
+                if isinstance(request.configuration, CaptureOnly) and row:
+                    if row.get("operation") == "RESUME" and not self._is_capture_receipt(
+                        row, binding
+                    ):
+                        raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+                    if self.validate_capture:
+                        try:
+                            self.validate_capture(str(row.get("source", "")))
+                        except ValueError:
+                            raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED") from None
                 status = self._runtime_status_locked(
                     scope,
                     RuntimeStatusRequest(
@@ -759,7 +808,15 @@ class SourceActivator:
                         generationBinding=request.generationBinding,
                     ),
                 )
-                if status["state"] != "EXITED" or status["resourcesReady"] is not True:
+                if status["state"] != request.expectedRuntimeState:
+                    raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+                if request.expectedRuntimeState == "RUNNING":
+                    if (
+                        self.minimum_available_memory_bytes is None
+                        or not self.memory_probe(self.minimum_available_memory_bytes).ready
+                    ):
+                        raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+                elif status["resourcesReady"] is not True:
                     raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
             prior = row.get("generation") if row else None
             reconciled_resume = (
@@ -770,7 +827,15 @@ class SourceActivator:
             )
             if (
                 not row
-                or (row.get("state") != "RUNNING" and not reconciled_resume)
+                or (
+                    row.get("state") != "RUNNING"
+                    and not reconciled_resume
+                    and not (
+                        row.get("state") == "CAPTURE_EXITED"
+                        and request.expectedRuntimeState == "EXITED"
+                        and self._is_capture_receipt(row, binding)
+                    )
+                )
                 or row.get("sourceKind") != "LIVE"
                 or type(row.get("sourceRevision")) is not int
                 or row.get("sourceRevision") != request.expectedRevision
@@ -781,7 +846,15 @@ class SourceActivator:
                 or not isinstance(row.get("source"), str)
             ):
                 raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
-            if not driver.owns_resume(scope, row["source"], binding):
+            if request.expectedRuntimeState == "RUNNING":
+                try:
+                    expiry = datetime.fromisoformat(prior["expiresAt"])
+                    valid = expiry.tzinfo is not None and expiry > self.clock()
+                except (KeyError, TypeError, ValueError):
+                    valid = False
+                if not valid or not driver.owns_resume(scope, row["source"], binding):
+                    raise SourceActivationError("SOURCE_RECONCILIATION_REQUIRED")
+            elif not driver.owns_resume(scope, row["source"], binding):
                 await self._verify_stopped_owner(driver, scope, row["source"], binding)
             row.pop("reconciledFailedGenerationId", None)
             row.update(
@@ -793,7 +866,10 @@ class SourceActivator:
                 resumeHistory={**history, request.commandId: request.model_dump()},
             )
             self.registry.write(scope, row)
-            await self.driver.stop(scope)
+            if request.purpose == "LEASE_RENEWAL" and isinstance(driver, RenewalDriver):
+                await driver.prepare_renewal(scope, request)
+            else:
+                await self.driver.stop(scope)
             row["state"] = "PREPARED"
             self.registry.write(scope, row)
             return self._public(row)
@@ -845,15 +921,38 @@ class SourceActivator:
                 or not 32 <= len(generation["secret"]) <= 4096
             ):
                 raise SourceActivationError()
-            manifest = ResumeManifest(
-                generationBinding=binding, configuration=request.configuration
+            manifest = (
+                CaptureReceipt(generationBinding=binding, configuration=request.configuration)
+                if isinstance(request.configuration, CaptureOnly)
+                else ResumeManifest(generationBinding=binding, configuration=request.configuration)
             )
             row.update(
                 state="STARTING", generation=generation, resumeManifest=manifest.model_dump()
             )
             self.registry.write(scope, row)
-            await driver.start_resume(scope, str(row["source"]), generation, manifest)
-            if not await self.driver.is_running(scope, binding.workerGenerationId):
+            if isinstance(manifest, CaptureReceipt):
+                await self.driver.start(scope, str(row["source"]), generation)
+                ready = False
+                try:
+                    ready = await self.driver.is_running(scope, binding.workerGenerationId)
+                finally:
+                    if not ready and driver.owns_resume(scope, str(row["source"]), binding):
+                        assert isinstance(self.driver, RuntimeStatusDriver)
+                        state = self.driver.runtime_state(scope, str(row["source"]), binding)
+                        if state == "EXITED":
+                            # Never report a failed replacement as RUNNING. Keep the
+                            # new owner visible to the bounded supervisor for retry.
+                            row.update(
+                                state="CAPTURE_EXITED",
+                                currentGenerationId=binding.workerGenerationId,
+                            )
+                            self.registry.write(scope, row)
+                        elif state == "RUNNING":
+                            await self.driver.stop(scope)
+            else:
+                await driver.start_resume(scope, str(row["source"]), generation, manifest)
+                ready = await self.driver.is_running(scope, binding.workerGenerationId)
+            if not ready:
                 raise SourceActivationError("SOURCE_NOT_RUNNING")
             if "restoreRecovery" in row:
                 row["completedRestoreRecovery"] = row.pop("restoreRecovery")

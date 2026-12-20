@@ -393,6 +393,11 @@ capture time, sequence, observations and confirmed Zone occupancy. They do not b
 frame. Configuration/session/freshness are checked before/after encoding and again on API reads.
 When no current analyzed frame is available, the route returns503, including during warmup. Raw preview remains independent.
 
+Snapshot and tracked overlay person detections always include both `HARD_HAT` and
+`SAFETY_VEST` in `ppeStatus`. An item outside the active policy is serialized as
+`UNKNOWN` after evaluating that policy. This preserves the Backend preview contract
+without adding requirements or generating missing-item alerts.
+
 Expanded v2 policies resolve each person's bottom-center location using the same geometry helper
 and canonical Camera/Region PPE resolver. Required PPE with no observation remains UNKNOWN;
 COMPLIANT requires a nonempty required set with every item observed PRESENT. DISABLED does not
@@ -485,6 +490,23 @@ transport, not model qualification or end-to-end readiness.
 
 ## Draft physical runtime liveness (paired Backend integration pending)
 
+The private host advertises `captureResumeSupported: true` with runtime status.
+Upgrade the Backend capability reader first. For an exited capture generation
+before a policy is available, prepare-resume accepts `configuration` equal to
+`{"mode":"CAPTURE_ONLY"}` only with `expectedRuntimeState` equal to `EXITED`.
+The persisted receipt records the new binding for idempotent commit and status.
+The child uses the original source and capture command. This receipt cannot
+serve as an inference manifest or downgrade a prior inference resume.
+Unconfirmed ownership, missing admission, manual stops and stale sessions
+remain ineligible. Roll back the host before the Backend.
+
+If a replacement child exits before readiness, the private registry records
+`CAPTURE_EXITED` against the replacement generation. A later attempt still
+requires a new command, matching host and generation evidence, a fresh EXITED
+probe, current source policy and resource admission. A timeout with ambiguous
+ownership remains blocked for reconciliation. This internal state is never
+returned as a successful activation.
+
 An opt-in physical source operator advertises `runtimeStatusSupported: true`.
 The authenticated Backend may POST `/v1/source-control/{siteId}/{cameraExternalId}/runtime-status`
 with `expectedRevision` and a `generationBinding` containing `cameraId`,
@@ -553,6 +575,36 @@ are unchanged. Never collect raw child output to diagnose these failures.
 A remote protocol disconnect while fetching a browser frame uses the existing
 bounded transient recovery path. Authorization failures and invalid frame data
 remain terminal.
+
+### M2 recovery and physical worker renewal
+
+A launch that runs out of memory while building the operator environment has
+no child to reclaim. The supervisor closes the pending heartbeat and repeats
+memory admission before trying again. A failure after starting a process
+requires ownership reconciliation. A failed wait is not evidence of exit.
+
+For a running physical worker the backend sends both
+`expectedRuntimeState: RUNNING` and `purpose: LEASE_RENEWAL`. Prepare checks the
+current lease, resource threshold and owner. On Windows, a supervised RTSP
+analysis child with unchanged configuration can retain its native reader,
+capture lock, loopback listener and model. The old runtime drains before the
+private pipe acknowledges prepare. Frames between owners are discarded.
+Commit validates the configuration again and supplies a new generation and
+stream session through the pipe. Only new frames are published. Track state
+and event delivery clients are not carried across generations.
+
+The loopback listener waits up to 1.5 seconds for new images during the switch
+(up to 16 waiting requests). Configuration images can resume independently of
+analysis. Unavailable frames return 503. Existing streaming clients still need
+to handle a session boundary. The child releases retained resources if no
+commit arrives within 45 seconds. Unsupported sources and changed policies
+retain the cooperative stop and restart path. A failed drain must never
+authorize two capture owners.
+
+Measure the largest gap between successive capture timestamps while continuously
+requesting preview and configuration images. Verify a new generation header,
+an unchanged RTSP socket, and advancing frames for each rotation. A loopback
+control fixture does not replace an unattended backend soak.
 
 ### Assigned live source before AI activation
 

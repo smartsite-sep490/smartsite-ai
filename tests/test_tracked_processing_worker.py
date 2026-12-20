@@ -14,6 +14,7 @@ from smartsite_ai.evidence.local_publisher import LocalEvidencePublisher
 from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.integrations.backend_client import BackendClient
 from smartsite_ai.integrations.outbox import OutboxDispatcher, SqliteEventOutbox
+from smartsite_ai.integrations.worker_generation import WorkerGenerationExpiredError
 from smartsite_ai.processing_worker import HeadlessCameraProcessingWorker, TrackedCapturePolicy
 
 SITE = "00000000-0000-4000-8000-000000000077"
@@ -573,7 +574,7 @@ async def test_tracked_eof_early_timeout_and_bounded_sleep_cases(monkeypatch, tm
     ("pending_seconds", "cred_ms", "expected_exc"),
     [
         (0.06, None, TimeoutError),
-        (5.0, 60, (RuntimeError, TimeoutError)),
+        (5.0, 60, WorkerGenerationExpiredError),
     ],
 )
 @pytest.mark.anyio

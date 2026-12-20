@@ -862,7 +862,7 @@ async def test_cancel_reconciles_shielded_enqueue_before_rolling_back_uncommitte
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("predecessor_wait_seconds", [1.10, 0.50])
+@pytest.mark.parametrize("predecessor_wait_seconds", [1.10, 0.50, 0.35, 0.15])
 async def test_staging_timeout_rollback_and_queued_lease_bounded_by_credential(
     tmp_path: Path,
     predecessor_wait_seconds: float,

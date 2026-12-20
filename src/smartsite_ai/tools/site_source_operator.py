@@ -98,7 +98,16 @@ class SiteSourceOperators:
     Persisted slots are not recycled automatically while ownership may be uncertain.
     """
 
-    def __init__(self, profile_path: Path, environ: Mapping[str, str]) -> None:
+    def __init__(
+        self,
+        profile_path: Path,
+        environ: Mapping[str, str],
+        *,
+        supervisor_directory: Path | None = None,
+        stall_timeout: int = 0,
+    ) -> None:
+        self.supervisor_directory = supervisor_directory
+        self.stall_timeout = stall_timeout
         self.profile = load_operator_profile(profile_path)
         self.environ = dict(environ)
         self.host, self.capture, _assigned_configuration, _mask_policy, _negotiate_policy = (
@@ -111,7 +120,13 @@ class SiteSourceOperators:
         self.token = _secret(environ, "SMARTSITE_AI_SOURCE_CONTROL_TOKEN")
         self.preview_token = _secret(environ, "SMARTSITE_AI_PREVIEW_SERVICE_TOKEN")
         self.root = self.profile.state_directory / "enrolled"
-        app, driver = build_operator_app(profile_path, environ, _single=True)
+        app, driver = build_operator_app(
+            profile_path,
+            environ,
+            _single=True,
+            supervisor_directory=supervisor_directory,
+            stall_timeout=stall_timeout,
+        )
         assert isinstance(driver, SourceProcessDriver)
         driver.base_lease_owner_known = self.owns_base_capture_lease
         self.apps = {self.profile.camera_external_id: app}
@@ -265,7 +280,11 @@ class SiteSourceOperators:
         _write_private(directory / "runtime-manifest.json", runtime)
         _write_private(directory / "operator-profile.json", profile)
         app, driver = build_operator_app(
-            directory / "operator-profile.json", self.environ, _single=True
+            directory / "operator-profile.json",
+            self.environ,
+            _single=True,
+            supervisor_directory=self.supervisor_directory,
+            stall_timeout=self.stall_timeout,
         )
         assert isinstance(driver, SourceProcessDriver)
         driver.base_lease_owner_known = self.owns_base_capture_lease
@@ -356,12 +375,21 @@ def _command(
 
 
 def build_site_operator_app(
-    profile_path: Path, environ: Mapping[str, str]
+    profile_path: Path,
+    environ: Mapping[str, str],
+    *,
+    supervisor_directory: Path | None = None,
+    stall_timeout: int = 0,
 ) -> tuple[FastAPI, SiteSourceOperators]:
     from smartsite_ai.config import preview_object_overlay_v2_enabled
 
     allow_overlay_v2 = preview_object_overlay_v2_enabled(environ)
-    owners = SiteSourceOperators(profile_path, environ)
+    owners = SiteSourceOperators(
+        profile_path,
+        environ,
+        supervisor_directory=supervisor_directory,
+        stall_timeout=stall_timeout,
+    )
     policy = owners.host.source_policy()
     observer = build_source_control_app(owners.host, owners.token)
 
@@ -575,8 +603,41 @@ def build_site_operator_app(
 
             try:
                 if operation == "runtime-status":
+                    # Read-only. SourceActivator serializes this with mutations on
+                    # this camera. A probe on another camera must not block it.
+                    target = owners.apps.get(external)
+
+                    def binding_current() -> bool:
+                        return (
+                            target is not None
+                            and owners.apps.get(external) is target
+                            and owners.identities.get(external) == camera
+                            and owners.sites.get(external) == site
+                            and not (
+                                owners.browser_workers is not None
+                                and (
+                                    owners.browser_workers.has_camera_site_conflict(
+                                        site, camera, external
+                                    )
+                                    or owners.browser_workers.has_active_or_unresolved_camera(
+                                        camera, external
+                                    )
+                                )
+                            )
+                        )
+
+                    if owners.closed:
+                        return _error(503, "SOURCE_HOST_STOPPED")
+                    if target is None:
+                        return _error(409, "CAMERA_UNBOUND")
+                    if not binding_current():
+                        return _error(409, "CAMERA_BINDING_CONFLICT")
                     async with asyncio.timeout(5):
-                        result = await guarded_dispatch()
+                        result = await dispatch(target)
+                    if owners.closed:
+                        return _error(503, "SOURCE_HOST_STOPPED")
+                    if not binding_current():
+                        return _error(409, "CAMERA_BINDING_CONFLICT")
                 else:
                     result = (
                         await _connected_probe(request, guarded_dispatch())

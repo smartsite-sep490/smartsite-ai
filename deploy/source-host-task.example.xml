@@ -1,0 +1,30 @@
+<?xml version="1.0"?>
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <BootTrigger><Repetition><Interval>PT1M</Interval></Repetition><Delay>PT60S</Delay></BootTrigger>
+    <BootTrigger><Repetition><Interval>PT1M</Interval></Repetition><Delay>PT75S</Delay></BootTrigger>
+    <BootTrigger><Repetition><Interval>PT1M</Interval></Repetition><Delay>PT90S</Delay></BootTrigger>
+    <BootTrigger><Repetition><Interval>PT1M</Interval></Repetition><Delay>PT105S</Delay></BootTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Host">
+      <UserId>REPLACE_WITH_DEDICATED_USER_SID</UserId>
+      <LogonType>Password</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <Enabled>false</Enabled>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+  </Settings>
+  <Actions Context="Host">
+    <Exec>
+      <Command>C:\REPLACE\venv\Scripts\python.exe</Command>
+      <Arguments>-I -m smartsite_ai.tools.source_host_task --retry-directory "C:\REPLACE\private\operator-state" --profile "C:\REPLACE\private\profile.json" --retry-spawn-memory --stall-timeout-seconds 120</Arguments>
+      <WorkingDirectory>C:\REPLACE\private</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>

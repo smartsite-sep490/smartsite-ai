@@ -338,8 +338,6 @@ def _extract_zone_polygons(configuration: Any, ppe_region_id: str) -> list[dict[
 def _apply_policy_bundle_detections(
     detections: list[dict[str, Any]],
     configuration: CameraPolicyConfigurationBundle | MaskCameraPolicyConfigurationBundle,
-    *,
-    ensure_core_ppe_keys: bool = False,
 ) -> None:
     for person in detections:
         box = person.get("boundingBox")
@@ -363,9 +361,6 @@ def _apply_policy_bundle_detections(
         raw_confirmed = list(person.get("confirmedMissingItems") or ())
         confirmed = sorted(ppe for ppe in raw_confirmed if ppe in preview_required)
         filtered_unsupported_confirmed = any(ppe not in _ALLOWED_PPE_ITEMS for ppe in raw_confirmed)
-        if ensure_core_ppe_keys:
-            for core_item in _REQUIRED_CORE_PPE_KEYS:
-                status.setdefault(core_item, "UNKNOWN")
         person["ppeStatus"] = status
         person["confirmedMissingItems"] = confirmed
         person["active"] = bool(confirmed)
@@ -392,7 +387,7 @@ def _apply_policy_bundle_detections(
 
 
 def _sanitize_v1_detection_ppe(
-    person: dict[str, Any], *, ensure_core_ppe_keys: bool
+    person: dict[str, Any],
 ) -> tuple[dict[str, str], list[str], str, bool, str]:
     """Keep immutable v1 PPE fields on the 5 canonical items without fabricating COMPLIANT."""
     raw_status = person.get("ppeStatus") or {}
@@ -404,9 +399,10 @@ def _sanitize_v1_detection_ppe(
     filtered_unsupported_non_present = any(
         k not in _ALLOWED_PPE_ITEMS and v != "PRESENT" for k, v in raw_status.items()
     )
-    if ensure_core_ppe_keys:
-        for core_item in _REQUIRED_CORE_PPE_KEYS:
-            ppe_status.setdefault(core_item, "UNKNOWN")
+    # Both v1 snapshots and overlay metadata require the core keys even outside
+    # policy regions. Fill them only on the wire, after evaluating required items.
+    for core_item in _REQUIRED_CORE_PPE_KEYS:
+        ppe_status.setdefault(core_item, "UNKNOWN")
     raw_confirmed = list(person.get("confirmedMissingItems") or ())
     confirmed_missing = [k for k in raw_confirmed if k in _ALLOWED_PPE_ITEMS]
     filtered_confirmed = len(confirmed_missing) != len(raw_confirmed)
@@ -497,7 +493,7 @@ def encode_analysis_frame(item: AnalysisFrame) -> dict[str, Any]:
         _apply_policy_bundle_detections(payload["detections"], item.configuration)
     for person in payload["detections"]:
         ppe_status, confirmed_missing, alert_state, active, label = _sanitize_v1_detection_ppe(
-            person, ensure_core_ppe_keys=False
+            person
         )
         person["ppeStatus"] = ppe_status
         person["confirmedMissingItems"] = confirmed_missing
@@ -526,9 +522,7 @@ def encode_overlay_metadata(item: AnalysisFrame) -> dict[str, Any]:
     if isinstance(
         item.configuration, (CameraPolicyConfigurationBundle, MaskCameraPolicyConfigurationBundle)
     ):
-        _apply_policy_bundle_detections(
-            ui["detections"], item.configuration, ensure_core_ppe_keys=True
-        )
+        _apply_policy_bundle_detections(ui["detections"], item.configuration)
 
     zone_polygons = _extract_zone_polygons(item.configuration, item.ppe_region_id)
 
@@ -543,7 +537,7 @@ def encode_overlay_metadata(item: AnalysisFrame) -> dict[str, Any]:
             continue
         seen_tracks.add(track_id)
         ppe_status, confirmed_missing, alert_state, active, label = _sanitize_v1_detection_ppe(
-            person, ensure_core_ppe_keys=True
+            person
         )
         entry: dict[str, Any] = {
             "trackId": track_id,

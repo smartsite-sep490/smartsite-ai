@@ -11,7 +11,7 @@ import secrets
 import signal
 import sys
 from collections.abc import Mapping
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal
@@ -31,6 +31,7 @@ from smartsite_ai.browser_worker_control import (
 from smartsite_ai.config import preview_object_overlay_v2_enabled
 from smartsite_ai.configuration_runtime import ConfigurationCaptureRuntime, _opencv_source
 from smartsite_ai.ingestion.configuration_process_lease import ConfigurationProcessLease
+from smartsite_ai.ingestion.opencv_source import FAST_RTSP_OPTIONS
 from smartsite_ai.integrations.backend_configuration_client import (
     BackendConfigurationClient,
     ConfigurationBundleResult,
@@ -46,6 +47,7 @@ from smartsite_ai.processing_worker import (
 from smartsite_ai.runtime.manifest import load_manifest_bytes
 from smartsite_ai.runtime.source_control_child import _require_live_source
 from smartsite_ai.runtime.supervisor import _finish_cleanup
+from smartsite_ai.runtime.warm_renewal import WarmResources, run_renewable
 from smartsite_ai.source_activation import SourceActivator, SourceRegistry
 from smartsite_ai.source_control_api import ProbeFrame
 from smartsite_ai.source_control_models import resolve_physical_resource_id
@@ -266,7 +268,12 @@ def _load_bindings(
 
 
 def build_operator_app(
-    profile_path: Path, environ: Mapping[str, str], *, _single: bool = False
+    profile_path: Path,
+    environ: Mapping[str, str],
+    *,
+    _single: bool = False,
+    supervisor_directory: Path | None = None,
+    stall_timeout: int = 0,
 ) -> tuple[FastAPI, SourceProcessDriver | SiteSourceOperators]:
     """Compose owned control only. User commands explicitly start capture/inference later."""
     allow_overlay_v2 = preview_object_overlay_v2_enabled(environ)
@@ -274,7 +281,12 @@ def build_operator_app(
     if profile.enrollment_preview_ports and not _single:
         from smartsite_ai.tools.site_source_operator import build_site_operator_app
 
-        return build_site_operator_app(profile_path, environ)
+        return build_site_operator_app(
+            profile_path,
+            environ,
+            supervisor_directory=supervisor_directory,
+            stall_timeout=stall_timeout,
+        )
     scope = (str(profile.site_id), profile.camera_external_id)
     control_token = _secret(environ, "SMARTSITE_AI_SOURCE_CONTROL_TOKEN")
     preview_token = _secret(environ, "SMARTSITE_AI_PREVIEW_SERVICE_TOKEN")
@@ -347,6 +359,9 @@ def build_operator_app(
             "SMARTSITE_AI_AUTO_FACE_JOB_DRAIN",
         }
     }
+    # Fixed opt-in preset only. Do not forward arbitrary FFmpeg protocol options.
+    if environ.get("SMARTSITE_AI_FAST_RTSP_PROBE") == "1":
+        forwarded["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = FAST_RTSP_OPTIONS
     command = (
         str(Path(sys.executable)),
         "-m",
@@ -355,11 +370,21 @@ def build_operator_app(
         str(profile_path),
         "--child",
     )
+    resume_command = command
+    if supervisor_directory is not None and stall_timeout:
+        if not 60 <= stall_timeout <= 3600:
+            raise ValueError("Invalid prediction stall timeout")
+        resume_command = (*command, "--prediction-stall-seconds", str(stall_timeout))
+        # Enrolled cameras use separate child profiles, but maintenance belongs
+        # to the root operator that owns the private supervision epoch.
+        forwarded["SMARTSITE_SUPERVISOR_STATE"] = str(supervisor_directory.parent)
     driver = SourceProcessDriver(
         scope=scope,
         command=command,
-        resume_command=command,
+        resume_command=resume_command,
+        warm_renewal=os.name == "nt",
         stop_file=profile.state_directory / "STOP",
+        supervisor_directory=supervisor_directory,
         generation_file=profile.state_directory / "generation.json",
         environment=forwarded,
         ready=ready,
@@ -388,6 +413,7 @@ def build_operator_app(
     activator = SourceActivator(
         registry,
         driver,
+        validate_capture=lambda source: _require_live_source(source, scoped_host.source_policy()),
         minimum_available_memory_bytes=profile.minimum_available_memory_bytes,
     )
     app = build_source_control_app(
@@ -769,16 +795,22 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
                 else:
                     os.environ.pop(name, None)
             os.environ["SMARTSITE_AI_HOST"] = "127.0.0.1"
-            runtime_task = asyncio.create_task(
-                run_manifest(
+
+            async def run_once(warm: WarmResources | None = None) -> int:
+                return await run_manifest(
                     profile.runtime_manifest,
                     expected_camera_id=profile.camera_id,
                     preview_port=profile.preview_port,
                     require_resume_manifest=True,
                     source_control_profile=profile.host_manifest,
                     report_callback=record_outcome,
+                    **({"warm": warm} if warm is not None else {}),
                 )
-            )
+
+            if values.get("SMARTSITE_AI_WARM_RENEWAL") == "1":
+                runtime_task = asyncio.create_task(run_renewable(expected, run_once))
+            else:
+                runtime_task = asyncio.create_task(run_once())
             stopped = asyncio.create_task(requested.wait())
             try:
                 done, _ = await asyncio.wait(
@@ -834,10 +866,16 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
 
 
 async def _serve_operator(
-    server: uvicorn.Server, driver: SourceProcessDriver | SiteSourceOperators
+    server: uvicorn.Server,
+    driver: SourceProcessDriver | SiteSourceOperators,
+    *,
+    watchdog: tuple[Path, int] | None = None,
 ) -> None:
+    from smartsite_ai.tools.operator_watchdog import watch_serving_loop
+
     try:
-        await server.serve()
+        with watch_serving_loop(server, *watchdog) if watchdog else nullcontext():
+            await server.serve()
     finally:
         if isinstance(driver, SourceProcessDriver):
             browser_workers = getattr(
@@ -853,14 +891,28 @@ async def _serve_operator(
             await _finish_cleanup(driver.close())
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    supervisor_directory: Path | None = None,
+    stall_timeout: int = 0,
+) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", type=Path, required=True)
     parser.add_argument("--port", type=int, default=62035)
     parser.add_argument("--child", action="store_true")
+    parser.add_argument("--prediction-stall-seconds", type=int, default=0, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     control_lease = None
     try:
+        if args.prediction_stall_seconds:
+            from smartsite_ai.tools.operator_watchdog import watch_predictions
+
+            if not args.child or not 60 <= args.prediction_stall_seconds <= 3600:
+                raise ValueError("Invalid prediction watchdog scope")
+            state = Path(os.environ["SMARTSITE_SUPERVISOR_STATE"])
+            with watch_predictions(args.prediction_stall_seconds, state=state):
+                return asyncio.run(run_operator_child(args.profile))
         if args.child:
             return asyncio.run(run_operator_child(args.profile))
         if not 1 <= args.port <= 65535:
@@ -870,7 +922,15 @@ def main(argv: list[str] | None = None) -> int:
 
         control_lease = operator_lifecycle_lease(profile.state_directory)
         control_lease.acquire()
-        app, driver = build_operator_app(args.profile, os.environ)
+        if supervisor_directory is None:
+            app, driver = build_operator_app(args.profile, os.environ)
+        else:
+            app, driver = build_operator_app(
+                args.profile,
+                os.environ,
+                supervisor_directory=supervisor_directory,
+                stall_timeout=stall_timeout,
+            )
         if args.port in (
             profile.preview_port,
             *profile.enrollment_preview_ports,
@@ -886,7 +946,12 @@ def main(argv: list[str] | None = None) -> int:
                 access_log=False,
             )
         )
-        asyncio.run(_serve_operator(server, driver))
+        if supervisor_directory is not None and stall_timeout:
+            asyncio.run(
+                _serve_operator(server, driver, watchdog=(profile.state_directory, stall_timeout))
+            )
+        else:
+            asyncio.run(_serve_operator(server, driver))
         return 0
     except (Exception, KeyboardInterrupt):
         print(json.dumps({"state": "SOURCE_OPERATOR_FAILED", "code": "OPERATOR_UNAVAILABLE"}))

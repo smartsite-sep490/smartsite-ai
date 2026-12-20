@@ -323,7 +323,10 @@ class OpenCvFrameSource:
                     return None
                 if ok and frame is not None:
                     break
-                if attempt + 1 == attempts:
+                # A full native timeout is a disconnect, not a transient empty frame.
+                if attempt + 1 == attempts or (
+                    deadline is not None and self._monotonic_clock() >= deadline
+                ):
                     return None
                 # Cancellable, bounded wait under the existing read/close lock.
                 await self._sleeper(self._live_read_retry_delay)

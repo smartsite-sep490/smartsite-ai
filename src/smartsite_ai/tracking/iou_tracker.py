@@ -495,6 +495,7 @@ class _MutableTrack:
     upper: tuple[int, ...] = field(default=(), repr=False)
     lower: tuple[int, ...] = field(default=(), repr=False)
     flanks: tuple[int, ...] = field(default=(), repr=False)
+    edge_sample: StripTrace | None = field(default=None, repr=False)
     initial_texture: tuple[int, ...] = field(default=(), repr=False)
     # Indices only. Never persist a crop or carry evidence across a missed frame.
     prior_points: tuple[int, ...] = ()
@@ -772,7 +773,12 @@ class IoUPersonTracker:
             and self._tracks
             and self._iou_threshold == 0.3
         ):
-            person_detections, expanded = self._expanded_torsos(source_frame, person_detections)
+            person_detections, expanded = self._expanded_torsos(
+                source_frame, person_detections, dormant
+            )
+            if any(t.edge_sample for t in self._tracks.values()):
+                person_detections, merged = self._edge_duplicates(source_frame, person_detections)
+                expanded.update(merged)
         shirts = [
             _shirt(source_frame, d.bounding_box) if source_frame and visual_pairs else ()
             for d in person_detections
@@ -1350,6 +1356,29 @@ class IoUPersonTracker:
         for tid, i in assigned.items():
             track = self._tracks[tid]
             box = people[i].bounding_box
+            track.edge_sample = None
+            if len(track.history) == 3 and 32 <= boxes[i][2] - boxes[i][0] < 40:
+                # Narrow distant tracks cannot provide the full torso descriptor.
+                # Retain just the exposed strip for one adjacent sample.
+                covers = [
+                    (peer, side)
+                    for peer, j in assigned.items()
+                    if j != i
+                    and people[j].confidence >= 0.7
+                    and (side := covering_edge(boxes[i], boxes[j], min_height_ratio=1.8))
+                    is not None
+                ]
+                if len(covers) == 1:
+                    peer, side = covers[0]
+                    track.edge_sample = StripTrace.start(
+                        frame,
+                        tid,
+                        boxes[i],
+                        boxes[:i] + boxes[i + 1 :],
+                        frozenset({peer}),
+                        anchor=(peer, side, boxes[assigned[peer]][side]),
+                        narrow_edge=True,
+                    )
             if len(track.history) < 2:
                 continue
             if people[i].confidence < 0.5:
@@ -2169,8 +2198,70 @@ class IoUPersonTracker:
 
         return tuple(d for d in people if not composite(d))
 
-    def _expanded_torsos(
+    def _edge_duplicates(
         self, frame: FrameEnvelope, people: tuple[NormalizedDetection, ...]
+    ) -> tuple[tuple[NormalizedDetection, ...], set[int]]:
+        """Collapse proposals differing only behind a stable foreground person."""
+        boxes = [pixels(frame, d.bounding_box) for d in people]
+        removed: set[int] = set()
+        restored: set[int] = set()
+        for track in self._tracks.values():
+            seed = track.edge_sample
+            if not seed or not seed.anchor or track.missed_frames:
+                continue
+            peer, side, _ = seed.anchor
+            front = self._tracks.get(peer)
+            if not front or front.missed_frames:
+                continue
+            matches = [
+                i
+                for i, d in enumerate(people)
+                if d.confidence >= 0.7
+                and bounding_box_iou(front.detection.bounding_box, d.bounding_box) >= 0.7
+            ]
+            if len(matches) != 1:
+                continue
+            cover = boxes[matches[0]]
+            pair = [
+                i
+                for i, d in enumerate(people)
+                if bounding_box_iou(track.detection.bounding_box, d.bounding_box) >= 0.45
+            ]
+            if len(pair) != 2 or any(
+                people[i].confidence > 0.45
+                or covering_edge(boxes[i], cover, min_height_ratio=1.8) != side
+                for i in pair
+            ):
+                continue
+            small, large = sorted(pair, key=lambda i: boxes[i][2] - boxes[i][0])
+            a, b = boxes[small], boxes[large]
+            w, h = a[2] - a[0], a[3] - a[1]
+            if not (
+                1.15 * w <= b[2] - b[0] <= 1.5 * w
+                and abs(a[side] - b[side]) <= 0.08 * w
+                and max(abs(a[1] - b[1]), abs(a[3] - b[3])) <= 0.06 * h
+                and abs(a[side] - cover[side]) >= w * 0.3
+            ):
+                continue
+            if any(
+                other is not track
+                and any(
+                    bounding_box_iou(other.detection.bounding_box, people[i].bounding_box) >= 0.3
+                    for i in pair
+                )
+                for other in self._tracks.values()
+            ):
+                continue
+            if seed.follow(frame, [q for k, q in enumerate(boxes) if k not in pair], b):
+                removed.add(small)
+                restored.add(track.track_id)
+        return tuple(d for i, d in enumerate(people) if i not in removed), restored
+
+    def _expanded_torsos(
+        self,
+        frame: FrameEnvelope,
+        people: tuple[NormalizedDetection, ...],
+        dormant: tuple[_MutableTrack, ...],
     ) -> tuple[tuple[NormalizedDetection, ...], set[int]]:
         """Resolve a torso and its taller proposal only for a single visible owner.
 
@@ -2218,6 +2309,21 @@ class IoUPersonTracker:
                 and bounding_box_iou(old, a) >= 0.8
                 and abs(old.y1 - b.y1) <= 0.04 * h
                 and b.y1 + (old.y2 - old.y1) <= b.y2
+            ):
+                continue
+            # The legs may belong to a separate person below the torso.
+            # Check both proposals and the previous footprint, including
+            # temporarily hidden owners, before removing any observation.
+            rivals = (
+                other.detection.bounding_box
+                for other in (*self._tracks.values(), *self._hidden, *dormant)
+                if other.track_id != t.track_id
+            )
+            neighbours = (d.bounding_box for k, d in enumerate(people) if k not in (i, j))
+            if any(
+                bounding_box_iou(other, candidate) > 0.2
+                for other in (*rivals, *neighbours)
+                for candidate in (a, b, old)
             ):
                 continue
             crop = b.model_copy(update={"y2": b.y1 + (old.y2 - old.y1)})

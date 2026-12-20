@@ -2421,3 +2421,90 @@ def test_nested_crop_collapse_rejects_cross_person_carry(reverse, scene):
                 p for p in result.persons if abs(p.detection.bounding_box.x1 - current[0]) < 1e-6
             )
             assert cur.track_id != original
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("fault", [None, "flat", "replacement", "uncovered", "late"])
+def test_narrow_duplicate_requires_same_exposed_sleeve(reverse, fault):
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    for k in range(4):
+        x = 210 + k * 3
+        front = x + 14 if k < 3 else x + 21
+        choices = [
+            ((front / 640, 0.1, 0.66, 0.94), 0.9),
+            ((x / 640, 0.25, (x + 37) / 640, 0.65), 0.33),
+        ]
+        if k == 3:
+            choices.append((((x + 2) / 640, 0.25, (x + 51) / 640, 0.66), 0.27))
+            if fault == "uncovered":
+                choices[0] = ((0.6, 0.1, 0.86, 0.94), 0.9)
+        if reverse:
+            choices.reverse()
+        b = batch(k, *(detection("person", box, score) for box, score in choices))
+        b = b.model_copy(
+            update={
+                "captured_at": batch(0).captured_at
+                + timedelta(milliseconds=k * 33 + (80 if fault == "late" and k == 3 else 0))
+            }
+        )
+        image = bytearray(640 * 480 * 3)
+        for y in range(120, 312):
+            v = 90 if fault == "flat" else (y // 10 * 57) % 235
+            if fault == "replacement" and k == 3:
+                v = 255 - v
+            start = 3 * (640 * y + x)
+            image[start : start + 63] = bytes([v]) * 63
+        frame = FrameEnvelope(
+            stream_id=b.stream_id,
+            session_id=b.session_id,
+            camera_external_id=b.camera_external_id,
+            captured_at=b.captured_at,
+            width=640,
+            height=480,
+            sequence_number=k,
+            payload=bytes(image),
+        )
+        result = tracker.update(b, source_frame=frame)
+        if k == 2:
+            old = next(p.track_id for p in result.persons if p.detection.confidence < 0.5)
+            prior = {v.segment_id for v in result.subject_segments if v.track_id == old}
+    assert len(result.persons) == (2 if fault is None else 3)
+    if fault is None:
+        assert old in {p.track_id for p in result.persons}
+        assert prior.isdisjoint(v.segment_id for v in result.subject_segments)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("where", ["prior", "prior_low", "current", "shift"])
+def test_expanded_torso_preserves_short_proposal_when_a_rival_can_own_the_extension(reverse, where):
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    image = b"".join(bytes([(y // 12 * 77) % 240]) * 1920 for y in range(480))
+    for k in range(4):
+        x = 0.315 if where == "shift" and k == 3 else 0.3
+        choices = [((x, 0.1, x + 0.2, 0.66), 0.38)]
+        if k < 3 and where.startswith("prior"):
+            choices.append(((0.31, 0.60 if where == "prior" else 0.62, 0.49, 0.86), 0.85))
+        if k == 3:
+            choices.append(((x, 0.1, x + 0.2, 0.86), 0.55))
+            if where == "current":
+                choices.append(((0.35, 0.44, 0.55, 0.86), 0.85))
+            if where == "shift":
+                choices.append(((0.2, 0.1, 0.4, 0.66), 0.85))
+        if reverse:
+            choices.reverse()
+        b = batch(k, *(detection("person", box, score) for box, score in choices))
+        b = b.model_copy(
+            update={"captured_at": batch(0).captured_at + timedelta(milliseconds=k * 33)}
+        )
+        frame = FrameEnvelope(
+            stream_id=b.stream_id,
+            session_id=b.session_id,
+            camera_external_id=b.camera_external_id,
+            captured_at=b.captured_at,
+            width=640,
+            height=480,
+            sequence_number=k,
+            payload=image,
+        )
+        result = tracker.update(b, source_frame=frame)
+    assert any(p.detection.confidence == 0.38 for p in result.persons)

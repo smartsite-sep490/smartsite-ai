@@ -75,10 +75,11 @@ class StripTrace:
         *,
         anchor: tuple[int, int, int] | None = None,
         lower_only: bool = False,
+        narrow_edge: bool = False,
     ) -> "StripTrace | None":
         left, top, end, base = box
         w, h = end - left, base - top
-        if w < 40 or h < (96 if anchor else 110):
+        if w < (32 if narrow_edge else 40) or h < (96 if anchor else 110):
             return None
         points = []
         # Keep interior samples when two or more columns are exposed.
@@ -369,11 +370,11 @@ def resolve_returns(
             del matched[tid]
 
 
-def covering_edge(box: Rect, other: Rect) -> int | None:
+def covering_edge(box: Rect, other: Rect, *, min_height_ratio: float = 2.0) -> int | None:
     """Index of the single foreground edge cutting across a smaller body."""
     left, top, right, bottom = box
     x, y, r, b = other
-    if not (y < top and b > bottom and b - y >= 2 * (bottom - top)):
+    if not (y < top and b > bottom and b - y >= min_height_ratio * (bottom - top)):
         return None
     if left < x < right < r:
         return 0

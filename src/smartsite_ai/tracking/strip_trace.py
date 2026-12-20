@@ -52,7 +52,12 @@ class StripTrace:
         if w < 40 or h < 110:
             return None
         points = []
-        for j in range(3, 14):
+        # Keep interior samples when two or more columns are exposed.
+        # Below four pixels per grid step, the only remaining shoulder
+        # may be closer to the box edge. Never sample through another box.
+        for j in (*range(3, 14), 1, 2, 14, 15):
+            if j == 1 and (w >= 64 or len(points) > 18):
+                break
             x = left + round(w * j / 16)
             for k in range(7, 25):
                 y = top + round(h * k / 32)

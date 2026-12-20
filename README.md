@@ -837,6 +837,12 @@ eligible. When one loses support the other can still be used only if it was
 continuously supported from the first miss. Do not combine partial histories.
 Only the display number can return. Full occlusion provides no strip evidence.
 
+For a distant box between 40 and 63 pixels wide with at most 18 visible
+interior samples, the short-gap tracker also tests two additional columns
+inside each shoulder. Samples behind another box remain excluded. A match
+after two or three missed detections starts a new evidence segment. The
+display ID does not transfer a Face match, access decision or PPE history.
+
 When one obstruction is also lost on the first missed sample, the strip
 check cannot continue. For a two- or three-sample gap a separate check
 can preserve a display number if the same exposed points in both torso

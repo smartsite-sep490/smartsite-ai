@@ -1957,3 +1957,52 @@ def test_partial_return_needs_contrast_and_agreement_with_both_samples(mismatch,
         missed=missed,
     )
     assert (trace.follow(f, [(0, 174, 250, 400)], trace.box) is not None) == (mismatch is None)
+
+
+@pytest.mark.parametrize("gap", [2, 3])
+@pytest.mark.parametrize("fault", [None, "swap", "occluded", "flat"])
+def test_distant_shoulder_keeps_display_id_only_with_continuous_texture(gap, fault):
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    for k in range(gap + 4):
+        last = k == gap + 3
+        x = 210 + k * 2
+        edge = x + (0 if fault == "occluded" and k == 3 else 9)
+        target = (x / 640, 0.25, (x + 48) / 640, 0.55)
+        front = (edge / 640, 0.125, (edge + 86) / 640, 0.65)
+        boxes = [front, target] if last or k < 3 else [front]
+        b = batch(k, *(detection("person", box, 0.85) for box in boxes))
+        b = b.model_copy(
+            update={"captured_at": batch(0).captured_at + timedelta(milliseconds=33 * k)}
+        )
+        pixels = bytearray(640 * 480 * 3)
+        for row in range(60, 312):
+            value = 50 if fault == "flat" else 30 + (row // 12 * 53) % 181
+            if fault == "swap" and last:
+                value = 255 - value
+            base = (row * 640 + x) * 3
+            pixels[base : base + 27] = bytes([value, 40, 255 - value]) * 9
+            start = (row * 640 + edge) * 3
+            pixels[start : start + 258] = BLUE * 86
+        frame = FrameEnvelope(
+            stream_id=b.stream_id,
+            session_id=b.session_id,
+            camera_external_id=b.camera_external_id,
+            captured_at=b.captured_at,
+            width=640,
+            height=480,
+            sequence_number=k,
+            payload=bytes(pixels),
+        )
+        result = tracker.update(b, source_frame=frame)
+        ids = {p.detection.bounding_box.x1: p.track_id for p in result.persons}
+        if k == 2:
+            original = ids[target[0]]
+            segments = {s.segment_id for s in result.subject_segments}
+        if k > 2 and not last:
+            assert original not in ids.values()
+        if last:
+            assert (ids[target[0]] == original) == (fault is None)
+            returned = [
+                s.segment_id for s in result.subject_segments if s.track_id == ids[target[0]]
+            ]
+            assert len(returned) == 1 and segments.isdisjoint(returned)

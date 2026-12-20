@@ -2837,10 +2837,29 @@ class IoUPersonTracker:
                 box = detection.bounding_box
                 overlap = bounding_box_iou(old, box)
                 scores = (track.detection.confidence, detection.confidence)
-                # Leave weak crops to the stricter flank check in _retain_foreground.
-                if overlap < 0.65 or min(scores) < 0.35 or max(scores) < 0.45:
+                # For two weak samples require a tighter fit than for one weak
+                # sample beside a strong one. Never continue the evidence segment.
+                weak = min(scores) < 0.35 or max(scores) < 0.45
+                if overlap < 0.65 or (
+                    weak
+                    and overlap < (0.70 if min(scores) >= 0.30 and max(scores) >= 0.50 else 0.80)
+                ):
                     continue
-                if any(abs(track.shirt[k] - shirts[idx][k]) > 18 for k in range(6)):
+                # For a stationary crop with distinct flanks, the middle can
+                # belong to an occluder. Require both previous sides as well.
+                if (
+                    weak
+                    and overlap >= 0.95
+                    and len(track.shirt) == 12
+                    and max(abs(track.shirt[k] - track.shirt[k + 3]) for k in range(6, 9)) >= 48
+                    and (
+                        len(shirts[idx]) != 12
+                        or any(abs(track.shirt[k] - shirts[idx][k]) > 32 for k in range(6, 12))
+                    )
+                ):
+                    continue
+                tolerance = 16 if weak else 18
+                if any(abs(track.shirt[k] - shirts[idx][k]) > tolerance for k in range(6)):
                     continue
                 # Check every competitor in both directions, including assigned owners.
                 # A prior assignment must never turn a tie into a unique match.
@@ -2859,7 +2878,12 @@ class IoUPersonTracker:
                 # A close rival needs clear separation in both colour bands
                 # from both frames, in addition to a strong geometric lead.
                 if any(
-                    iou >= limit
+                    (
+                        weak
+                        and iou >= self._iou_threshold
+                        and not _distinct_bands(rival, track.shirt, shirts[idx])
+                    )
+                    or iou >= limit
                     and (
                         len(track.history) < 2
                         or min(scores) < 0.5

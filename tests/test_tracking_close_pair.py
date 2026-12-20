@@ -1578,3 +1578,28 @@ def test_distant_stripe_needs_continuous_pixels_and_unique_return(gap, fault, in
         returned = next(s for s in tracked.subject_segments if s.track_id == original)
         assert returned.segment_id != segment
         assert returned.previous_sequence_number is None
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_unequal_group_preserves_only_clear_high_rate_owner(reverse):
+    # Left person moves slightly away while the neighbour disappears.
+    left = (0.27, 0.30, 0.47, 0.80)
+    for rival, returning, period, keep in (
+        (BLUE, RED, 33, True),
+        (RED, RED, 33, False),
+        (BLUE, BLUE, 33, False),
+        (BLUE, RED, 200, False),
+    ):
+        tracker = IoUPersonTracker(require_motion_after_dropout=True)
+        people = [(A, RED), ((0.36, 0.30, 0.56, 0.80), rival)]
+        prior = observe(tracker, 0, people[::-1] if reverse else people, period=period)
+        owner = next(tid for tid, x in prior.items() if x == A[0])
+        old_segments = {
+            s.segment_id for s in tracker.checkpoint_state().segments.previous.subject_segments
+        }
+        result = observe(tracker, 1, [(left, returning)], period=period, confidence=0.31)
+        assert len(result) == 1
+        assert set(result).intersection(prior) == ({owner} if keep else set())
+        assert old_segments.isdisjoint(
+            s.segment_id for s in tracker.checkpoint_state().segments.previous.subject_segments
+        )

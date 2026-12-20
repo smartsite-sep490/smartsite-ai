@@ -1505,12 +1505,14 @@ class IoUPersonTracker:
                     )
             if len(track.history) < 2:
                 continue
-            if people[i].confidence < 0.5:
-                if (
-                    len(track.history) == 3
-                    and people[i].confidence >= 0.25
-                    and all(bounding_box_iou(past, box) >= 0.8 for _, past in track.history[:-1])
-                ):
+            weak_seed = people[i].confidence < 0.5
+            if weak_seed:
+                if len(track.history) != 3 or people[i].confidence < 0.25:
+                    continue
+                first, middle = (past for _, past in track.history[:-1])
+                recent = bounding_box_iou(middle, box)
+                span = bounding_box_iou(first, box)
+                if recent >= 0.8 and span >= 0.8:
                     bottom = boxes[i][3]
                     stable = frozenset(
                         peer
@@ -1531,13 +1533,24 @@ class IoUPersonTracker:
                         )
                         if seed:
                             keep.append(seed)
-                continue
+                        continue
+                # Gradual box expansion beside a moving edge can reduce endpoint
+                # overlap even when both adjacent steps are stable.
+                if (
+                    people[i].confidence < 0.35
+                    or recent < 0.8
+                    or span < 0.7
+                    or bounding_box_iou(first, middle) < 0.8
+                ):
+                    continue
             peers = frozenset(
                 peer
                 for peer, j in assigned.items()
                 if i != j and bounding_box_iou(box, people[j].bounding_box) > 0.15
             )
             anchor = None
+            if weak_seed and peers:
+                continue
             if not peers:
                 edges = [
                     (peer, side, boxes[j][side])
@@ -1547,6 +1560,11 @@ class IoUPersonTracker:
                 if len(edges) != 1:
                     continue
                 anchor = edges[0]
+                if weak_seed and (
+                    len(self._tracks[anchor[0]].history) != 3
+                    or people[assigned[anchor[0]]].confidence < 0.7
+                ):
+                    continue
                 peers = frozenset({anchor[0]})
             seed = StripTrace.start(
                 frame, tid, boxes[i], boxes[:i] + boxes[i + 1 :], peers, anchor=anchor

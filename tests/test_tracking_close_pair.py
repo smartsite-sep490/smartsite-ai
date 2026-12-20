@@ -2111,14 +2111,18 @@ def test_unambiguous_overlap_does_not_carry_an_id_to_a_replacement(change):
     "fault",
     [None, "replacement", "lost_texture", "second_candidate", "reverse", "mirror", "peer_lost"],
 )
-def test_small_person_returns_beside_moving_foreground(gap, fault):
+@pytest.mark.parametrize("weak_seed", [False, True])
+def test_small_person_returns_beside_moving_foreground(gap, fault, weak_seed):
     tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    exposed = 34 if weak_seed else 23
     segments = []
     for k in range(4 + gap):
         dx = max(0, k - 2) * 12
         x = 160 + dx
-        target = (x / 640, 0.4, (x + 48) / 640, 0.625)
-        peer = ((x + 23) / 640, 0.05, (x + 205) / 640, 0.95)
+        # Adjacent IoUs exceed 0.8, but the visible box grows by a quarter.
+        width = (38, 43)[k] if weak_seed and k < 2 else 48
+        target = (x / 640, 0.4, (x + width) / 640, 0.625)
+        peer = ((x + exposed) / 640, 0.05, (x + 205) / 640, 0.95)
         returning = k == gap + 3
         if fault == "mirror":
             target = (1 - target[2], target[1], 1 - target[0], target[3])
@@ -2133,18 +2137,20 @@ def test_small_person_returns_beside_moving_foreground(gap, fault):
         b = batch(
             k,
             *(
-                detection("person", box, 0.4 if returning and box == target else 0.85)
+                detection(
+                    "person", box, 0.4 if box == target and (returning or weak_seed) else 0.85
+                )
                 for box in boxes
             ),
         )
         at = batch(0).captured_at + timedelta(milliseconds=33 * k)
         pixels = bytearray(640 * 480 * 3)
         for y in range(192, 300):
-            start = 3 * (640 * y + (640 - x - 23 if fault == "mirror" else x))
+            start = 3 * (640 * y + (640 - x - exposed if fault == "mirror" else x))
             color = RED if y < 244 else BLUE
             if (fault == "replacement" and returning) or (fault == "lost_texture" and k == 3):
                 color = b"\x12\xbb\x11"
-            pixels[start : start + 23 * 3] = color * 23
+            pixels[start : start + exposed * 3] = color * exposed
         frame = FrameEnvelope(
             stream_id=b.stream_id,
             session_id=b.session_id,

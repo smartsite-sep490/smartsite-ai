@@ -50,6 +50,22 @@ def _contrast(frame: FrameEnvelope, x: int, y: int, w: int, h: int) -> tuple[flo
     return tuple(v / norm for v in centered)
 
 
+def _core_signature(frame: FrameEnvelope, x: int, y: int, w: int, h: int) -> tuple[float, ...]:
+    """Normalized central torso contrast; reject flat patches before correlation."""
+    samples = []
+    for row in range(4, 14):
+        base = (y + round(row * h / 20)) * frame.width + x
+        for col in range(-2, 3):
+            offset = 3 * (base + round(w * col / 16))
+            samples.append(sum(frame.payload[offset : offset + 3]))
+    mean = sum(samples) / len(samples)
+    centered = [v - mean for v in samples]
+    norm = sum(v * v for v in centered) ** 0.5
+    if norm < 3 * 20 * len(samples) ** 0.5:
+        return ()
+    return tuple(v / norm for v in centered)
+
+
 @dataclass(frozen=True, slots=True)
 class TorsoTrace:
     x: int
@@ -65,6 +81,56 @@ class TorsoTrace:
 
     medium: bool = False
     drift: tuple[datetime, float] | None = None
+
+    core_motion: tuple[datetime, int] | None = None
+
+    @classmethod
+    def narrow_pair(cls, frame: FrameEnvelope, box: NormalizedBoundingBox) -> "TorsoTrace | None":
+        w = round((box.x2 - box.x1) * frame.width)
+        h = round((box.y2 - box.y1) * frame.height)
+        x = int((box.x1 + box.x2) * frame.width / 2)
+        y = round(box.y1 * frame.height)
+        if not (
+            0.15 * frame.height < h <= 0.25 * frame.height
+            and 24 <= w <= 0.35 * h
+            and w <= x < frame.width - w
+        ):
+            return None
+        signature = _core_signature(frame, x, y, w, h)
+        if not signature:
+            return None
+        return cls(x, y, w, h, (), contrast=signature, core_motion=(frame.captured_at, 0))
+
+    def _follow_core(self, frame: FrameEnvelope) -> "TorsoTrace | None":
+        assert self.core_motion
+        last, step = self.core_motion
+        if not 0 < (frame.captured_at - last).total_seconds() <= 0.05:
+            return None
+        # Compare to the initial visible sample throughout. Never update the
+        # template from the background during a detector gap.
+        radius = min(12, round(self.w / 5))
+        scores = []
+        for dx in range(-radius, radius + 1):
+            x = self.x + dx
+            if not self.w <= x < frame.width - self.w:
+                continue
+            signature = _core_signature(frame, x, self.y, self.w, self.h)
+            if signature:
+                scores.append(
+                    (sum(a * b for a, b in zip(signature, self.contrast, strict=True)), dx)
+                )
+        if not scores:
+            return None
+        score, dx = max(scores)
+        if score < (0.75 if step else 0.90) or abs(dx) < 0.04 * self.w:
+            return None
+        if step and (dx * step <= 0 or abs(dx - step) > 0.07 * self.w):
+            return None
+        if any(
+            abs(other - dx) > 0.12 * self.w and value >= score - 0.08 for value, other in scores
+        ):
+            return None
+        return replace(self, x=self.x + dx, core_motion=(frame.captured_at, dx))
 
     @property
     def single_sighting(self) -> bool:
@@ -148,6 +214,8 @@ class TorsoTrace:
         return cls(x, y, w, h, ref, bands=_bands(frame, x, y, w, h))
 
     def advance(self, frame: FrameEnvelope) -> "TorsoTrace | None":
+        if self.core_motion:
+            return self._follow_core(frame)
         if self.drift:
             last, speed = self.drift
             elapsed = (frame.captured_at - last).total_seconds()
@@ -245,7 +313,26 @@ class TorsoTrace:
             and box.y2 * frame.height > self.y
         )
 
-    def near(self, frame: FrameEnvelope, box: NormalizedBoundingBox) -> bool:
+    def near(
+        self, frame: FrameEnvelope, box: NormalizedBoundingBox, *, assigned: bool = False
+    ) -> bool:
+        if self.core_motion:
+            # A tall neighbour's outer edge may partially overlap a narrow
+            # sample. Its centre must stay well outside the tracked torso.
+            left, right = box.x1 * frame.width, box.x2 * frame.width
+            if (
+                assigned
+                and (box.y2 - box.y1) * frame.height > 1.3 * self.h
+                and abs((left + right) / 2 - self.x) > 0.85 * self.w
+                and (right < self.x + 0.10 * self.w or left > self.x - 0.10 * self.w)
+            ):
+                return False
+            return (
+                box.x1 * frame.width < self.x + 0.16 * self.w
+                and box.x2 * frame.width > self.x - 0.16 * self.w
+                and box.y1 * frame.height < self.y + 0.66 * self.h
+                and box.y2 * frame.height > self.y + 0.19 * self.h
+            )
         if self.medium or self.drift:
             # This trace samples only the central 40% of the body. Leave a
             # 15% margin on both sides for motion, never sample a neighbour.
@@ -272,6 +359,17 @@ class TorsoTrace:
             and 0.5 * self.w <= (box.x2 - box.x1) * frame.width <= 1.5 * self.w
         ):
             return None
+        if self.core_motion:
+            trace = self._follow_core(frame)
+            if (
+                not trace
+                or abs(trace.x - (box.x1 + box.x2) * frame.width / 2) > 0.1 * self.w
+                or abs(top - self.y) > 0.05 * self.h
+                or abs((box.x2 - box.x1) * frame.width - self.w) > 0.15 * self.w
+                or abs((box.y2 - box.y1) * frame.height - self.h) > 0.1 * self.h
+            ):
+                return None
+            return trace
         # Prefer the same row. If clipping shifted the silhouette, allow only
         # the measured detector top as an alternative, never a free row search.
         if self.drift and self.single_sighting:

@@ -745,6 +745,15 @@ contrast. A blank view or an intervening detection at the sampled position
 ends that path. The tracker emits no predicted person during the gap.
 A display number cannot establish identity after complete occlusion.
 
+For a narrow person between 15% and 25% of frame height, two consecutive
+detections with at least 0.8 IoU can seed a moving torso trace. During two
+or three missed samples the trace must move consistently at intervals of
+at most 50 ms. Each step compares normalized contrast against the original
+sample. A second plausible path, a low-contrast crop or a new overlapping
+detection cancels recovery. The return must have confidence at least 0.4
+and agree with the trace position and size. This can recover a display
+number only. PPE and identity evidence remain scoped to a new segment.
+
 For source-backed tracking, a person taller than a quarter of the frame
 and up to 60% of its height can recover the display number after at most
 three misses within 200 ms. This requires a strong detection at each end,

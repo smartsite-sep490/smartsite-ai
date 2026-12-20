@@ -1627,3 +1627,59 @@ def test_shorter_crop_resamples_old_torso_rows_only_when_anchored(reverse):
         )
         assert (owner in result) == (not replaced)
         assert len(result) == 1
+
+
+@pytest.mark.parametrize("missed", [2, 3])
+@pytest.mark.parametrize(
+    "fault",
+    [None, "blank", "different", "static", "slow", "rival", "view", "new_edge", "reversal", "weak"],
+)
+def test_narrow_visible_torso_needs_continuous_unique_motion(missed, fault):
+    t = IoUPersonTracker(require_motion_after_dropout=True)
+    for k in range(missed + 3):
+        last = k == missed + 2
+        x = 300 if fault == "static" else 300 - 2 * max(0, k - 1)
+        if fault == "reversal" and k == 3:
+            x = 300
+        rect = ((x - 15) / 640, 0.25, (x + 15) / 640, 0.25 + 100 / 480)
+        boxes = [rect] if k < 2 or last else []
+        if fault == "rival" and last:
+            boxes.append(((x - 7) / 640, 0.25, (x + 23) / 640, 0.25 + 100 / 480))
+        if fault == "new_edge" and last:
+            boxes.append(((x - 68) / 640, 0.1, (x - 1) / 640, 0.75))
+        confidence = 0.31 if fault == "weak" and last else 0.6
+        b = batch(k, *(detection("person", box, confidence) for box in boxes))
+        b = b.model_copy(
+            update={
+                "captured_at": batch(0).captured_at
+                + timedelta(milliseconds=(100 if fault == "slow" else 33) * k)
+            }
+        )
+        pixels = bytearray(640 * 480 * 3)
+        if not (fault == "blank" and k == 2):
+            for row in range(140, 190):
+                for dx in range(-5, 6):
+                    value = (row * 37 + dx * 71) % 240
+                    if fault == "different" and last:
+                        value = 255 - value
+                    offset = (row * 640 + x + dx) * 3
+                    pixels[offset : offset + 3] = bytes([value]) * 3
+        frame = FrameEnvelope(
+            stream_id=b.stream_id,
+            session_id=b.session_id,
+            camera_external_id=b.camera_external_id,
+            captured_at=b.captured_at,
+            width=640,
+            height=480,
+            sequence_number=k,
+            payload=bytes(pixels),
+        )
+        result = t.update(b, source_frame=frame, view_revision=2 if fault == "view" and last else 1)
+        if k == 1:
+            original = result.persons[0].track_id
+            segments = {s.segment_id for s in result.subject_segments}
+        if k >= 2 and not last:
+            assert not result.persons
+        if last:
+            assert (original in {p.track_id for p in result.persons}) == (fault is None)
+            assert segments.isdisjoint(s.segment_id for s in result.subject_segments)

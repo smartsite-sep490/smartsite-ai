@@ -869,7 +869,10 @@ class IoUPersonTracker:
                 if track.trace and source_frame:
                     trace = track.trace.advance(source_frame)
                     if trace and any(
-                        trace.near(source_frame, d.bounding_box) for d in person_detections
+                        trace.near(
+                            source_frame, d.bounding_box, assigned=j in matched_detection_indexes
+                        )
+                        for j, d in enumerate(person_detections)
                     ):
                         trace = None
                     track.trace = trace
@@ -965,6 +968,27 @@ class IoUPersonTracker:
                     for j, d in enumerate(person_detections)
                 ):
                     track.trace = trace
+            if (
+                source_frame
+                and visual_pairs
+                and self._require_motion_after_dropout
+                and self._iou_threshold == 0.3
+                and self._max_missed_frames == 2
+                and track.trace is None
+                and len(track.history) >= 2
+                and track_id not in display_only
+                and 0 < (track.history[-1][0] - track.history[-2][0]).total_seconds() <= 0.05
+                and bounding_box_iou(track.history[-2][1], track.history[-1][1]) >= 0.8
+            ):
+                core = TorsoTrace.narrow_pair(source_frame, track.detection.bounding_box)
+                if core and not any(
+                    j != detection_index
+                    and core.near(
+                        source_frame, d.bounding_box, assigned=j in matched_detection_indexes
+                    )
+                    for j, d in enumerate(person_detections)
+                ):
+                    track.trace = core
             track.missed_frames = 0
             if not track.confirmed:
                 strong = (
@@ -2134,6 +2158,7 @@ class IoUPersonTracker:
     ) -> None:
         # Dormant owners never compete in ordinary IoU matching. Only small
         # silhouettes with continuous support can outlive the three-miss window.
+        occupied = set(assignments.values())
         for track in dormant:
             previous = track.trace
             if previous is None:
@@ -2148,17 +2173,24 @@ class IoUPersonTracker:
                 continue
             if not 0 < elapsed <= (2.5 if distant else 1.5):
                 continue
-            nearby = [i for i, d in enumerate(detections) if previous.near(frame, d.bounding_box)]
+            nearby = [
+                i
+                for i, d in enumerate(detections)
+                if previous.near(frame, d.bounding_box, assigned=i in occupied)
+            ]
             if not nearby:
                 if track.missed_frames >= (6 if distant else 3):
                     continue
                 advanced = previous.advance(frame)
-                if advanced and not any(advanced.near(frame, d.bounding_box) for d in detections):
+                if advanced and not any(
+                    advanced.near(frame, d.bounding_box, assigned=j in occupied)
+                    for j, d in enumerate(detections)
+                ):
                     self._dormant += (
                         replace(track, trace=advanced, missed_frames=track.missed_frames + 1),
                     )
                 continue
-            if previous.drift and track.missed_frames < 2:
+            if (previous.drift or previous.core_motion) and track.missed_frames < 2:
                 continue
             if len(nearby) != 1 or nearby[0] in assignments.values():
                 continue
@@ -2167,7 +2199,11 @@ class IoUPersonTracker:
 
             if candidate.confidence < max(
                 self._new_track_confidence or 0.0,
-                0.5 if previous.medium or previous.single_sighting else 0.3,
+                0.5
+                if previous.medium or previous.single_sighting
+                else 0.4
+                if previous.core_motion
+                else 0.3,
             ):
                 continue
             if previous.medium:
@@ -2185,13 +2221,14 @@ class IoUPersonTracker:
                     continue
             trace = previous.match_return(frame, candidate.bounding_box)
             if not trace or any(
-                j != index and trace.near(frame, d.bounding_box) for j, d in enumerate(detections)
+                j != index and trace.near(frame, d.bounding_box, assigned=j in occupied)
+                for j, d in enumerate(detections)
             ):
                 continue
             if any(
                 trace.near(frame, t.detection.bounding_box)
                 for tid, t in self._tracks.items()
-                if not previous.drift or tid not in assignments
+                if not (previous.drift or previous.core_motion) or tid not in assignments
             ) or any(
                 other is not track
                 and other.trace
@@ -2203,6 +2240,7 @@ class IoUPersonTracker:
                 track, trace=trace if distant and not previous.drift else None
             )
             assignments[track.track_id] = index
+            occupied.add(index)
 
     def _resume_clipped(
         self,

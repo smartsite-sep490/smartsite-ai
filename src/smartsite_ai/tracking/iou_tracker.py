@@ -163,6 +163,29 @@ def _weak_side_fragment(previous: NormalizedDetection, current: NormalizedDetect
     )
 
 
+def _extends_to_neighbour(
+    old: NormalizedBoundingBox, index: int, people: tuple[NormalizedDetection, ...]
+) -> bool:
+    """A stable head above newly shared legs cannot establish evidence continuity."""
+    box = people[index].bounding_box
+    height = old.y2 - old.y1
+    width = old.x2 - old.x1
+    if (
+        box.y2 - old.y2 < 0.25 * height
+        or abs(box.y1 - old.y1) > 0.10 * height
+        or abs(box.x1 + box.x2 - old.x1 - old.x2) > 0.25 * width
+    ):
+        return False
+    for j, other in enumerate(people):
+        if j == index:
+            continue
+        near = other.bounding_box
+        overlap = min(box.x2, near.x2) - max(box.x1, near.x1)
+        if near.y1 <= old.y1 and abs(near.y2 - box.y2) <= 0.15 * height and overlap >= 0.25 * width:
+            return True
+    return False
+
+
 def _nested_fragment(part: NormalizedDetection, whole: NormalizedDetection) -> bool:
     """Two weak proposals sharing the same crown and silhouette at different crop heights."""
     if part.confidence > 0.46 or part.confidence > whole.confidence + 0.08:
@@ -1010,6 +1033,18 @@ class IoUPersonTracker:
             self._tracks.pop(tid, None)
         verified_returns = {t.track_id for t in dormant if t.track_id in assignments}
         matched_detection_indexes = set(assignments.values())
+        if (
+            visual_pairs
+            and self._require_motion_after_dropout
+            and not gap
+            and len(person_detections) > 1
+        ):
+            display_only.update(
+                tid
+                for tid, idx in assignments.items()
+                if tid in prior_boxes
+                and _extends_to_neighbour(prior_boxes[tid], idx, person_detections)
+            )
 
         for track_id, track in tuple(self._tracks.items()):
             detection_index = assignments.get(track_id)

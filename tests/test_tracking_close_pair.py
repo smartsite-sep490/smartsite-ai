@@ -2181,3 +2181,58 @@ def test_weak_sideways_match_needs_consistent_exposed_rows(replace_person):
         period=33,
     )
     assert (1 in ids) == (not replace_person)
+
+
+@pytest.mark.parametrize("gap", [2, 3])
+@pytest.mark.parametrize("fault", [None, "swap", "flat", "covered", "rival", "lost_peer"])
+def test_lower_strip_only_restores_stable_display_with_unbroken_evidence(gap, fault):
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    for k in range(gap + 5):
+        last = k == gap + 4
+        target = (240, 180, 320, 380)
+        peer = (258, 56, 360, 380 if fault == "covered" and k == 4 else 350)
+        boxes = [] if fault == "lost_peer" and k == 4 else [(peer, 0.86)]
+        if last or k < 4:
+            boxes.append((target, 0.36))
+        if last and fault == "rival":
+            boxes.append(((225, 180, 301, 383), 0.62))
+        b = batch(
+            k,
+            *(
+                detection("person", (x / 640, y / 480, r / 640, z / 480), c)
+                for (x, y, r, z), c in boxes
+            ),
+        )
+        b = b.model_copy(
+            update={"captured_at": batch(0).captured_at + timedelta(milliseconds=33 * k)}
+        )
+        pixels = bytearray(640 * 480 * 3)
+        for y in range(351, 380):
+            for x in range(240, 320):
+                value = 50 if fault == "flat" else (x * 7 + y * 11) % 240
+                if last and fault == "swap":
+                    value = 255 - value
+                pos = (640 * y + x) * 3
+                pixels[pos : pos + 3] = bytes([value, 40, 255 - value])
+        frame = FrameEnvelope(
+            stream_id=b.stream_id,
+            session_id=b.session_id,
+            camera_external_id=b.camera_external_id,
+            captured_at=b.captured_at,
+            width=640,
+            height=480,
+            sequence_number=k,
+            payload=bytes(pixels),
+        )
+        result = tracker.update(b, source_frame=frame)
+        ids = {p.detection.bounding_box.x1: p.track_id for p in result.persons}
+        if k == 3:
+            original = ids[240 / 640]
+            segments = {s.segment_id for s in result.subject_segments}
+        if k >= 4 and not last:
+            assert original not in ids.values()
+        if last:
+            assert (original in ids.values()) == (fault is None)
+            assert segments.isdisjoint(
+                s.segment_id for s in result.subject_segments if s.track_id == original
+            )

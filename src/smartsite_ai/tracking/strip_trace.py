@@ -46,6 +46,8 @@ class StripTrace:
     # Keep its original edge only as a search origin, never as match evidence.
     anchor: tuple[int, int, int] | None = None
 
+    lower_only: bool = False
+
     def project_edge(self, assigned: dict[int, int], boxes: list[Rect]) -> "StripTrace | None":
         if self.anchor is None:
             return self
@@ -72,6 +74,7 @@ class StripTrace:
         peers: frozenset[int],
         *,
         anchor: tuple[int, int, int] | None = None,
+        lower_only: bool = False,
     ) -> "StripTrace | None":
         left, top, end, base = box
         w, h = end - left, base - top
@@ -81,12 +84,12 @@ class StripTrace:
         # Keep interior samples when two or more columns are exposed.
         # Below four pixels per grid step, the only remaining shoulder
         # may be closer to the box edge. Never sample through another box.
-        for j in (*range(3, 14), 1, 2, 14, 15):
+        for j in range(4, 29) if lower_only else (*range(3, 14), 1, 2, 14, 15):
             if j == 1 and (w >= 64 or len(points) > 18):
                 break
-            x = left + round(w * j / 16)
-            for k in range(7, 25):
-                y = top + round(h * k / 32)
+            x = left + round(w * j / (32 if lower_only else 16))
+            for k in range(50, 63) if lower_only else range(7, 25):
+                y = top + round(h * k / (64 if lower_only else 32))
                 if not _blocked(x, y, others):
                     i = 3 * (y * frame.width + x)
                     points.append(
@@ -97,6 +100,15 @@ class StripTrace:
             or max(max(v[c] for v in points) - min(v[c] for v in points) for c in (2, 3, 4)) < 55
         ):
             return None
+        if lower_only:
+            # A single horizontal boundary (floor or shadow) is not a texture.
+            textured_rows = 0
+            for row in {p[1] for p in points}:
+                colors = [p[2:] for p in points if p[1] == row]
+                if any(max(c) - min(c) >= 55 for c in zip(*colors, strict=True)):
+                    textured_rows += 1
+            if textured_rows < 2:
+                return None
         return cls(
             owner,
             box,
@@ -106,6 +118,7 @@ class StripTrace:
             (frame.width, frame.height),
             tuple(points),
             anchor=anchor,
+            lower_only=lower_only,
         )
 
     def follow(
@@ -119,8 +132,8 @@ class StripTrace:
         w, h = end - left, base - top
         if target and _similar_peer(frame, target, others):
             return None
-        sx = max(1, round(w * 0.035))
-        sy = max(1, round(h * 0.012))
+        sx = 1 if self.lower_only else max(1, round(w * 0.035))
+        sy = 1 if self.lower_only else max(1, round(h * 0.012))
         # Only boxes intersecting the search envelope can hide a point.
         others = [
             (x, y, right, bottom)
@@ -158,6 +171,8 @@ class StripTrace:
                     if error <= 60:
                         good += 1
                         matches.append((c0, c1, c2, data[i], data[i + 1], data[i + 2]))
+                if self.lower_only and (count < 36 or good < 0.65 * count):
+                    continue
                 if (
                     count < min_count
                     or good < count * (0.80 if target and count <= 40 else 0.60)
@@ -167,7 +182,7 @@ class StripTrace:
                 score = total / count + abs(a) + abs(j)
                 if (best is None or score < best[0]) and _distinctive(matches):
                     best = score, dx, dy
-        if best is None and target and self.recent:
+        if best is None and target and self.recent and not self.lower_only:
             return self._confirm_return(frame, others, target, sx, sy)
         if best is None:
             return None

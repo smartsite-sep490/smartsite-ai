@@ -1219,6 +1219,12 @@ class IoUPersonTracker:
                 trace.owner not in joint and trace.peers.isdisjoint(assigned)
             ):
                 continue
+            if trace.lower_only:
+                # One independently tracked neighbour must persist for the entire gap.
+                peers = trace.peers.intersection(assigned)
+                if not peers:
+                    continue
+                trace = replace(trace, peers=peers)
             projected = trace.project_edge(assigned, boxes)
             if projected is None:
                 continue
@@ -1235,6 +1241,23 @@ class IoUPersonTracker:
                 advanced = trace.follow(frame, boxes, None)
                 if advanced:
                     keep.append(advanced)
+            elif trace.lower_only:
+                # A stationary, partly exposed lower body is useful only when
+                # the same neighbour stayed visible and the return is unique.
+                if trace.missed not in (2, 3) or len(nearby) != 1 or trace.owner in joint:
+                    continue
+                i = nearby[0]
+                x, y, right, bottom = boxes[i]
+                if (
+                    people[i].confidence < 0.3
+                    or max(abs(x - left), abs(right - end)) > (end - left) * 0.15
+                    or abs(bottom - base) > (base - top) * 0.04
+                    or abs(y - top) > (base - top) * 0.12
+                ):
+                    continue
+                alternatives[trace.owner] = nearby
+                if trace.follow(frame, boxes[:i] + boxes[i + 1 :], boxes[i]):
+                    choices.setdefault(i, []).append(trace.owner)
             elif trace.anchor is not None:
                 # Do not use the edge to join an immediate split or a crowd.
                 if not trace.missed or len(nearby) != 1 or trace.owner in joint:
@@ -1287,7 +1310,34 @@ class IoUPersonTracker:
         for tid, i in assigned.items():
             track = self._tracks[tid]
             box = people[i].bounding_box
-            if len(track.history) < 2 or people[i].confidence < 0.5:
+            if len(track.history) < 2:
+                continue
+            if people[i].confidence < 0.5:
+                if (
+                    len(track.history) == 3
+                    and people[i].confidence >= 0.25
+                    and all(bounding_box_iou(past, box) >= 0.8 for _, past in track.history[:-1])
+                ):
+                    bottom = boxes[i][3]
+                    stable = frozenset(
+                        peer
+                        for peer, j in assigned.items()
+                        if j != i
+                        and len(self._tracks[peer].history) == 3
+                        and boxes[j][3] < bottom
+                        and bounding_box_iou(box, people[j].bounding_box) > 0.08
+                    )
+                    if stable:
+                        seed = StripTrace.start(
+                            frame,
+                            tid,
+                            boxes[i],
+                            boxes[:i] + boxes[i + 1 :],
+                            stable,
+                            lower_only=True,
+                        )
+                        if seed:
+                            keep.append(seed)
                 continue
             peers = frozenset(
                 peer

@@ -2044,3 +2044,44 @@ def test_moving_shoulder_must_not_sample_a_neighbour_outside_previous_box(x, dx,
     )
     assert trace.follow(frame, [], None) is not None
     assert trace.follow(frame, [neighbour], None) is None
+
+
+@pytest.mark.parametrize("fault", [None, "changed", "drift", "competing", "no_peer"])
+def test_adjacent_strip_needs_stable_geometry_and_independent_neighbour(fault):
+    from smartsite_ai.tracking.strip_trace import StripTrace
+
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    observe(tracker, 0, [(A, RED), (B, BLUE)], period=33)
+    b = batch(1)
+
+    def image(color):
+        pixels = bytearray(640 * 480 * 3)
+        for row in range(144, 384):
+            i = 3 * (640 * row + 192)
+            pixels[i : i + 38 * 3] = (color if row < 260 else BLUE) * 38
+        return FrameEnvelope(
+            stream_id=b.stream_id,
+            session_id=b.session_id,
+            camera_external_id=b.camera_external_id,
+            captured_at=batch(0).captured_at,
+            width=640,
+            height=480,
+            sequence_number=0,
+            payload=bytes(pixels),
+        )
+
+    trace = StripTrace.start(
+        image(RED), 1, (192, 144, 320, 384), [(230, 91, 358, 331)], frozenset({2})
+    )
+    assert trace
+    tracker._strips = (trace,)
+    frame = image(BLUE if fault == "changed" else RED)
+    frame = frame.model_copy(
+        update={"captured_at": frame.captured_at + timedelta(milliseconds=33), "sequence_number": 1}
+    )
+    target = (0.26, 0.30, 0.46, 0.80) if fault == "drift" else A
+    people = (detection("person", target, 0.92), detection("person", B, 0.95))
+    if fault == "competing":
+        people += (people[0],)
+    result = tracker._recover_strips(frame, people, {} if fault == "no_peer" else {2: 1})
+    assert result == ({0: 1} if fault is None else {})

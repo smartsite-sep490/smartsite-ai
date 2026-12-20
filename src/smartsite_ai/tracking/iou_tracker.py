@@ -1150,7 +1150,7 @@ class IoUPersonTracker:
                 advanced = trace.follow(frame, boxes, None)
                 if advanced:
                     keep.append(advanced)
-            elif trace.missed in (2, 3) and (
+            elif trace.missed in (0, 2, 3) and (
                 len(nearby) == 1 or (trace.owner in joint and len(nearby) == 2)
             ):
                 alternatives[trace.owner] = nearby
@@ -1162,6 +1162,19 @@ class IoUPersonTracker:
                         or not 0.8 * (base - top) <= bottom - y <= 1.2 * (base - top)
                     ):
                         continue
+                    if trace.missed == 0:
+                        # A neighbouring box can make even a near-stationary
+                        # detection ambiguous. Require an independently matched
+                        # neighbour, one candidate and a tight fit in addition
+                        # to the exposed clothing evidence. Reset evidence below.
+                        if trace.owner in joint or len(nearby) != 1:
+                            continue
+                        common = max(0, min(end, right) - max(left, x)) * max(
+                            0, min(base, bottom) - max(top, y)
+                        )
+                        union = (end - left) * (base - top) + (right - x) * (bottom - y) - common
+                        if common < 0.8 * union:
+                            continue
                     if trace.follow(frame, boxes[:i] + boxes[i + 1 :], boxes[i]):
                         choices.setdefault(i, []).append(trace.owner)
         # Require unambiguous independent matches for both neighbours.

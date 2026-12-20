@@ -837,6 +837,12 @@ eligible. When one loses support the other can still be used only if it was
 continuously supported from the first miss. Do not combine partial histories.
 Only the display number can return. Full occlusion provides no strip evidence.
 
+On adjacent frames, an ambiguous assignment can keep its display number
+only through this exposed-strip fallback when the original neighbour has
+its own match, exactly one nearby box remains, and the pixel boxes have
+at least 0.80 IoU. The exposed samples must still match. This fallback
+always starts fresh evidence, even when no frames were missed.
+
 For a distant box between 40 and 63 pixels wide with at most 18 visible
 interior samples, the short-gap tracker also tests two additional columns
 inside each shoulder. Samples behind another box remain excluded. A match

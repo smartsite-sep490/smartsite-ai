@@ -22,6 +22,69 @@ from smartsite_ai.inference.protocol import DetectorProtocol
 from smartsite_ai.ingestion.envelope import FrameEnvelope
 
 
+def _nested_edge_duplicate(weak: NormalizedDetection, strong: NormalizedDetection) -> bool:
+    """Same clipped head/shoulders, but a weak alternative extends over a seat."""
+    a, b = weak.bounding_box, strong.bounding_box
+    if weak.confidence >= 0.5 or strong.confidence - weak.confidence < 0.075:
+        return False
+    left = max(a.x1, b.x1) <= 0.005
+    right = min(a.x2, b.x2) >= 0.995
+    width = min(a.x2 - a.x1, b.x2 - b.x1)
+    height = min(a.y2 - a.y1, b.y2 - b.y1)
+    return (
+        left != right
+        and abs(a.x1 - b.x1) <= width * 0.08
+        and abs(a.x2 - b.x2) <= width * 0.08
+        and abs(a.y1 - b.y1) <= height * 0.06
+        and height * 0.15 <= abs(a.y2 - b.y2) <= height * 1.1
+    )
+
+
+def _needs_detail(frame: FrameEnvelope, person: NormalizedDetection) -> bool:
+    box = person.bounding_box
+    w = (box.x2 - box.x1) * frame.width
+    h = (box.y2 - box.y1) * frame.height
+    return (
+        person.confidence < 0.5
+        and min(w, h) >= 24  # Smaller crops lost distant people in the local replay.
+        and max(w, h) <= min(frame.width, frame.height) * 0.12
+        and 0.72 * h <= w <= 1.35 * h
+        and min(box.x1, box.y1, 1 - box.x2, 1 - box.y2) > 0.01
+    )
+
+
+async def _confirmed_in_detail(
+    frame: FrameEnvelope, person: NormalizedDetection, detector: DetectorProtocol
+) -> bool:
+    # Re-run the same model at a larger relative scale. Never use crop coordinates
+    # for tracking or mix new objects from the crop into the full-frame batch.
+    b = person.bounding_box
+    w, h = frame.width, frame.height
+    cx, cy = (b.x1 + b.x2) * w / 2, (b.y1 + b.y2) * h / 2
+    bw, bh = (b.x2 - b.x1) * w, (b.y2 - b.y1) * h
+    size = round(4 * max(bw, bh))
+    x = min(max(0, round(cx - size / 2)), w - size)
+    y = min(max(0, round(cy - size / 2)), h - size)
+    data = b"".join(
+        frame.payload[(row * w + x) * 3 : (row * w + x + size) * 3] for row in range(y, y + size)
+    )
+    crop = frame.model_copy(update=dict(width=size, height=size, payload=data))
+    detail = await detector.detect(crop)
+    PersonAnchoredPpeDetector._require_frame(detail, crop)
+    for other in detail.detections:
+        if other.class_name.casefold() != "person":
+            continue
+        r = other.bounding_box
+        if (
+            abs(x + size * (r.x1 + r.x2) / 2 - cx) <= bw * 0.5
+            and abs(y + size * (r.y1 + r.y2) / 2 - cy) <= bh * 0.5
+            and 0.4 * bw <= size * (r.x2 - r.x1) <= 2 * bw
+            and 0.4 * bh <= size * (r.y2 - r.y1) <= 2 * bh
+        ):
+            return True
+    return False
+
+
 class PersonAnchoredPpeDetector:
     """Use reference Person detections and retain every non-Person PPE detection.
 
@@ -37,8 +100,22 @@ class PersonAnchoredPpeDetector:
         self._require_frame(ppe, frame)
         persons = await self._persons.detect(frame)
         self._require_frame(persons, frame)
+        accepted: list[NormalizedDetection] = []
+        detail_used = False
+        for candidate in persons.detections:
+            if candidate.class_name.casefold() != "person":
+                continue
+            if any(_nested_edge_duplicate(candidate, strong) for strong in accepted):
+                continue
+            # Bound work per frame. Keep unexamined candidates in crowded scenes.
+            if not detail_used and _needs_detail(frame, candidate):
+                detail_used = True
+                if not await _confirmed_in_detail(frame, candidate, self._persons):
+                    continue
+            accepted.append(candidate)
         provenance = {
             "composition": "person-anchored-ppe-v1",
+            "personPostprocess": "edge-and-detail-v1",
             "ppe": [ppe.model_artifact_id, ppe.model_version, ppe.model_sha256],
             "persons": [persons.model_artifact_id, persons.model_version, persons.model_sha256],
         }
@@ -51,7 +128,7 @@ class PersonAnchoredPpeDetector:
             model_version="v1",
             model_sha256=digest,
             detections=(
-                *(d for d in persons.detections if d.class_name.casefold() == "person"),
+                *accepted,
                 *(d for d in ppe.detections if d.class_name.casefold() != "person"),
             ),
         )

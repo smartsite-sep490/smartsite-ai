@@ -217,3 +217,108 @@ def test_primary_non_person_ppe_detections_are_preserved_verbatim_and_primary_fa
                 persons=FakeDetector((coco_person,), sha="b" * 64),
             ).detect(source)
         )
+
+
+def proposal(x1, y1, x2, y2, score):
+    return NormalizedDetection(
+        class_id=0,
+        class_name="person",
+        confidence=score,
+        bounding_box=NormalizedBoundingBox(x1=x1, y1=y1, x2=x2, y2=y2),
+    )
+
+
+def test_clipped_duplicates_do_not_retire_the_only_track():
+    from smartsite_ai.tracking.iou_tracker import IoUPersonTracker
+
+    upper = proposal(0.001, 0.25, 0.18, 0.54, 0.52)
+    chair = proposal(0.0, 0.248, 0.181, 0.78, 0.31)
+    source = frame()
+    tracker = IoUPersonTracker()
+    ids = []
+    for i in range(8):
+        detector = PersonAnchoredPpeDetector(
+            ppe=FakeDetector(()), persons=FakeDetector((chair, upper))
+        )
+        batch = asyncio.run(detector.detect(source.model_copy(update={"sequence_number": i + 1})))
+        assert batch.detections == (upper,)
+        ids.append(tracker.update(batch).persons[0].track_id)
+    assert len(set(ids)) == 1
+
+
+def test_overlapping_people_with_distinct_heads_or_strong_support_remain():
+    a = proposal(0.0, 0.25, 0.18, 0.54, 0.64)
+    for b in (
+        proposal(0.0, 0.2, 0.18, 0.78, 0.31),
+        proposal(0.0, 0.25, 0.18, 0.78, 0.63),
+        proposal(0.05, 0.25, 0.21, 0.78, 0.32),
+    ):
+        batch = asyncio.run(
+            PersonAnchoredPpeDetector(ppe=FakeDetector(()), persons=FakeDetector((a, b))).detect(
+                frame()
+            )
+        )
+        assert len(batch.detections) == 2
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_weak_small_square_requires_local_second_look(verified):
+    small = proposal(0.47, 0.45, 0.53, 0.55, 0.3)
+
+    class MultiScale(FakeDetector):
+        async def detect(self, source):
+            self.objects = (
+                (small,)
+                if source.width == 640
+                else ((proposal(0.39, 0.39, 0.61, 0.61, 0.7),) if verified else ())
+            )
+            return await super().detect(source)
+
+    source = frame().model_copy(update=dict(width=640, height=360, payload=bytes(640 * 360 * 3)))
+    batch = asyncio.run(
+        PersonAnchoredPpeDetector(ppe=FakeDetector(()), persons=MultiScale(())).detect(source)
+    )
+    assert batch.detections == ((small,) if verified else ())
+
+
+def test_tiny_distant_worker_is_not_rejected_by_detail_pass():
+    tiny = proposal(0.805, 0.63, 0.826, 0.654, 0.30)
+    source = frame().model_copy(update=dict(width=640, height=640, payload=bytes(640 * 640 * 3)))
+    people = FakeDetector((tiny,))
+    batch = asyncio.run(
+        PersonAnchoredPpeDetector(ppe=FakeDetector(()), persons=people).detect(source)
+    )
+    assert batch.detections == (tiny,)
+    assert people.seen == [source]
+
+
+def test_detail_check_is_bounded_and_does_not_import_other_people_or_ppe():
+    weak = proposal(0.47, 0.45, 0.53, 0.55, 0.35)
+    second = proposal(0.67, 0.45, 0.73, 0.55, 0.3)
+    bystander = proposal(0.02, 0.02, 0.25, 0.25, 0.9)
+    hat = detection("Hardhat")
+
+    class MultiScale(FakeDetector):
+        async def detect(self, source):
+            self.objects = (weak, second) if source.width == 640 else (bystander, detection("Vest"))
+            return await super().detect(source)
+
+    source = frame().model_copy(update=dict(width=640, height=360, payload=bytes(640 * 360 * 3)))
+    people = MultiScale(())
+    result = asyncio.run(
+        PersonAnchoredPpeDetector(ppe=FakeDetector((hat,)), persons=people).detect(source)
+    )
+    assert result.detections == (hat, second)
+    assert len(people.seen) == 2
+
+
+def test_clipped_duplicate_on_right_does_not_hide_a_separate_bystander():
+    upper = proposal(0.82, 0.25, 0.999, 0.54, 0.52)
+    lower = proposal(0.819, 0.248, 1, 0.78, 0.31)
+    bystander = proposal(0.4, 0.25, 0.6, 0.78, 0.7)
+    batch = asyncio.run(
+        PersonAnchoredPpeDetector(
+            ppe=FakeDetector(()), persons=FakeDetector((lower, upper, bystander))
+        ).detect(frame())
+    )
+    assert batch.detections == (bystander, upper)

@@ -16,6 +16,7 @@ from smartsite_ai.inference.models import (
 from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.tracking.continuity import FrameContinuityPolicy
 from smartsite_ai.tracking.models import TrackedFrame, TrackedPerson
+from smartsite_ai.tracking.pair_trace import PairTrace
 from smartsite_ai.tracking.segment_lifecycle import SegmentLifecycle, SegmentLifecycleState
 from smartsite_ai.tracking.strip_trace import StripTrace, covering_edge, pixels, resolve_returns
 from smartsite_ai.tracking.torso_trace import TorsoTrace, torso_rows
@@ -579,6 +580,7 @@ class IoUTrackerState:
     dormant: tuple[_MutableTrack, ...] = ()
     clipped: _ClippedMotion | None = None
     hidden: tuple[_MutableTrack, ...] = ()
+    pairs: tuple[PairTrace, ...] = ()
     strips: tuple[StripTrace, ...] = ()
 
 
@@ -643,6 +645,7 @@ class IoUPersonTracker:
         self._clipped: _ClippedMotion | None = None
         self._dormant: tuple[_MutableTrack, ...] = ()
         self._hidden: tuple[_MutableTrack, ...] = ()
+        self._pairs: tuple[PairTrace, ...] = ()
         self._strips: tuple[StripTrace, ...] = ()
         self._segments = SegmentLifecycle(
             max_segment_gap=max_segment_gap, continuity_policy=continuity_policy
@@ -661,6 +664,7 @@ class IoUPersonTracker:
             dormant=self._dormant,
             clipped=self._clipped,
             hidden=self._hidden,
+            pairs=self._pairs,
             strips=self._strips,
         )
 
@@ -674,6 +678,7 @@ class IoUPersonTracker:
         self._dormant = state.dormant
         self._clipped = state.clipped
         self._hidden = state.hidden
+        self._pairs = state.pairs
         self._strips = state.strips
         self._segments.restore_state(state.segments)
 
@@ -1141,8 +1146,10 @@ class IoUPersonTracker:
             and self._iou_threshold == 0.3
         ):
             recovered = self._recover_strips(source_frame, person_detections, assignments)
+            self._recover_pairs(source_frame, person_detections, assignments, recovered)
         else:
             self._strips = ()
+            self._pairs = ()
         new_track_ids: set[int] = set()
         for detection_index, detection in enumerate(person_detections):
             if detection_index in matched_detection_indexes:
@@ -1230,6 +1237,75 @@ class IoUPersonTracker:
             view_revision=view_revision,
             ambiguous_track_ids=retired_track_ids | display_only,
         )
+
+    def _recover_pairs(
+        self,
+        frame: FrameEnvelope,
+        people: tuple[NormalizedDetection, ...],
+        assigned: dict[int, int],
+        recovered: dict[int, int],
+    ) -> None:
+        boxes = [pixels(frame, p.bounding_box) for p in people]
+
+        def overlaps(a: tuple[int, ...]) -> list[int]:
+            x, y, r, z = a
+            return [
+                i
+                for i, (left, top, right, bottom) in enumerate(boxes)
+                if left < r and right > x and top < z and bottom > y
+            ]
+
+        keep = []
+        for trace in self._pairs:
+            if trace.back in assigned or trace.back in recovered.values():
+                continue
+            near = overlaps(trace.box)
+            strong = [i for i in near if people[i].confidence >= 0.75]
+            if len(strong) != 1:
+                continue
+            i = strong[0]
+            if len(near) == 1 and assigned.get(trace.front) == i and trace.missed < 3:
+                advanced = trace.advance(frame, boxes[i])
+                if advanced:
+                    keep.append(advanced)
+            elif (
+                len(near) == 2
+                and trace.missed in (2, 3)
+                and assigned.get(trace.front, i) == i
+                and trace.front not in recovered.values()
+                and not any(index in near and tid != trace.front for tid, index in assigned.items())
+                and not set(near).intersection(recovered)
+            ):
+                j = next(k for k in near if k != i)
+                if (
+                    0.25 <= people[j].confidence < 0.5
+                    and (confirmed := trace.advance(frame, boxes[i]))
+                    and confirmed.fits(boxes[j])
+                    and set(overlaps(boxes[j])) == set(near)
+                ):
+                    if trace.front not in assigned:
+                        recovered[i] = trace.front
+                    recovered[j] = trace.back
+        by_index = {i: tid for tid, i in assigned.items()}
+        for i, front in by_index.items():
+            if people[i].confidence < 0.75 or len(self._tracks[front].history) < 3:
+                continue
+            near = overlaps(boxes[i])
+            if len(near) != 2:
+                continue
+            j = next(k for k in near if k != i)
+            back = by_index.get(j)
+            if (
+                back is None
+                or not 0.25 <= people[j].confidence < 0.5
+                or len(self._tracks[back].history) < 3
+                or set(overlaps(boxes[j])) != set(near)
+            ):
+                continue
+            seed = PairTrace.seed(frame, front, back, boxes[i], boxes[j])
+            if seed:
+                keep.append(seed)
+        self._pairs = tuple(keep)
 
     def _recover_strips(
         self,
@@ -3789,6 +3865,7 @@ class IoUPersonTracker:
         self._hidden = ()
         self._clipped = None
         self._strips = ()
+        self._pairs = ()
         self._source_key = source_key
         self._last_sequence = None
         self._next_track_id = 1

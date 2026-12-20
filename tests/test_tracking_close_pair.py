@@ -2508,3 +2508,59 @@ def test_expanded_torso_preserves_short_proposal_when_a_rival_can_own_the_extens
         )
         result = tracker.update(b, source_frame=frame)
     assert any(p.detection.confidence == 0.38 for p in result.persons)
+
+
+@pytest.mark.parametrize("gap", [2, 3])
+@pytest.mark.parametrize("failure", ["none", "swap", "cut", "same", "third", "missing_edge"])
+def test_two_distinct_shirts_inside_one_box_do_not_share_evidence(gap, failure):
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    front = (0.4, 0.2, 0.56, 0.77)
+    back = (0.355, 0.18, 0.465, 0.77)
+    returned = (0.385, 0.18, 0.53, 0.77)
+    for k in range(4 + gap):
+        boxes = [front, back] if k < 3 else [front]
+        if k == 3 + gap:
+            boxes = [returned, front]
+            if failure == "third":
+                boxes.append((0.38, 0.21, 0.47, 0.73))
+        b = batch(k, *(detection("person", box, 0.84 if box == front else 0.34) for box in boxes))
+        b = b.model_copy(
+            update={"captured_at": batch(0).captured_at + timedelta(milliseconds=k * 33)}
+        )
+        image = bytearray(640 * 480 * 3)
+        a, c = RED, BLUE
+        if failure == "same":
+            a = c
+        if failure == "swap" and k == 3 + gap:
+            a, c = c, a
+        if failure == "missing_edge" and k == 3:
+            a = c
+        for y in range(140, 265):
+            i = (y * 640 + 235) * 3
+            image[i : i + 120 * 3] = (a if y < 200 else bytes(x // 2 for x in a)) * 44 + c * 76
+        env = FrameEnvelope(
+            stream_id=b.stream_id,
+            session_id=b.session_id,
+            camera_external_id=b.camera_external_id,
+            captured_at=b.captured_at,
+            width=640,
+            height=480,
+            sequence_number=k,
+            payload=bytes(image),
+        )
+        result = tracker.update(
+            b, source_frame=env, view_revision=2 if k >= 3 and failure == "cut" else 1
+        )
+        ids = {p.bounding_box.x1: p.track_id for p in result.persons}
+        if k == 2:
+            old = ids
+            previous_segments = {
+                seg.segment_id for seg in result.subject_segments if seg.track_id == old[back[0]]
+            }
+    if failure == "none":
+        assert previous_segments
+        assert previous_segments.isdisjoint(seg.segment_id for seg in result.subject_segments)
+        assert ids[returned[0]] == old[back[0]]
+        assert ids[front[0]] == old[front[0]]
+    else:
+        assert old[back[0]] not in ids.values()

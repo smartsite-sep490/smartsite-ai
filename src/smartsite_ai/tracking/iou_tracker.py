@@ -1405,7 +1405,7 @@ class IoUPersonTracker:
             trace = projected
             left, top, end, base = trace.box
             # An overlapping rival can disappear before the sole box returns.
-            if trace.weak_anchor and (
+            if trace.anchor is not None and (
                 any(trace.rival(frame, tid, box) for tid, box in prior_boxes.items())
                 or any(
                     trace.rival(frame, t.track_id, t.detection.bounding_box)
@@ -1586,7 +1586,6 @@ class IoUPersonTracker:
                 boxes[:i] + boxes[i + 1 :],
                 peers,
                 anchor=anchor,
-                weak_anchor=weak_seed,
             )
             if seed:
                 keep.append(seed)

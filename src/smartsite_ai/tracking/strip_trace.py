@@ -48,14 +48,23 @@ class StripTrace:
     anchor: tuple[int, int, int] | None = None
 
     lower_only: bool = False
-    weak_anchor: bool = False
+    narrow_edge: bool = False
 
     def rival(self, frame: FrameEnvelope, tid: int, box: NormalizedBoundingBox) -> bool:
         if tid == self.owner or tid in self.peers:
             return False
         left, top, end, base = self.box
         x, y, r, b = pixels(frame, box)
-        return x < end and r > left and y < base and b > top
+        # Include the path from the seed to the projected edge. A rival can
+        # leave this path just before a detector box reappears there.
+        if y >= base + max(0, self.dy) or b <= top + min(0, self.dy):
+            return False
+        if x < end + self.dx and r > left + self.dx:
+            return True
+        # Only a sliver of an old box can brush the trailing edge while
+        # the two tracks separate. Require a full interior sample there.
+        inset = (end - left) / 8
+        return x < end + max(0, self.dx) - inset and r > left + min(0, self.dx) + inset
 
     def project_edge(self, assigned: dict[int, int], boxes: list[Rect]) -> "StripTrace | None":
         if self.anchor is None:
@@ -85,7 +94,6 @@ class StripTrace:
         anchor: tuple[int, int, int] | None = None,
         lower_only: bool = False,
         narrow_edge: bool = False,
-        weak_anchor: bool = False,
     ) -> "StripTrace | None":
         left, top, end, base = box
         w, h = end - left, base - top
@@ -130,7 +138,7 @@ class StripTrace:
             tuple(points),
             anchor=anchor,
             lower_only=lower_only,
-            weak_anchor=weak_anchor,
+            narrow_edge=narrow_edge,
         )
 
     def follow(
@@ -194,20 +202,24 @@ class StripTrace:
                 score = total / count + abs(a) + abs(j)
                 if (best is None or score < best[0]) and _distinctive(matches):
                     best = score, dx, dy
-        if best is None and target and self.recent and not self.lower_only and not self.weak_anchor:
+        # Narrow edges are one-frame duplicate checks, not gap recoveries.
+        check_body = self.anchor is not None and not self.narrow_edge
+        if best is None and target and self.recent and not self.lower_only and not check_body:
             return self._confirm_return(frame, others, target, sx, sy)
         if best is None:
             return None
-        if target and not self.weak_anchor:
+        if target and not check_body:
             # The caller only needs confirmation. Do not seed from the return.
             return self
         recent = []
         for x, y, *_ in self.points:
             u, v = x + best[1], y + best[2]
+            if target and not (target[0] < u < target[2] and target[1] < v < target[3]):
+                continue
             if 0 <= u < frame.width and 0 <= v < frame.height and not _blocked(u, v, others):
                 i = 3 * (v * frame.width + u)
                 recent.append((x, y, data[i], data[i + 1], data[i + 2]))
-        if self.weak_anchor and not self._vertical_support(recent):
+        if check_body and not self._vertical_support(recent):
             return None
         if target:
             return self
@@ -234,16 +246,48 @@ class StripTrace:
                 return None
             return [median(p[c] for p in row) for row in (upper, lower) for c in (2, 3, 4)]
 
+        # A median alone misses replacements covering just under half a band.
+        # Compare only exposed, corresponding pixels, independently per band.
+        original = {(x, y): (b, g, r) for x, y, b, g, r in self.points}
+        for upper_band in (True, False):
+            errors = [
+                max(abs(a - b) for a, b in zip(original[x, y], (b0, g, r), strict=True))
+                for x, y, b0, g, r in current
+                if (y < mid) == upper_band and right - left <= 4 * (x - left) <= 3 * (right - left)
+            ]
+            if sum(error > 60 for error in errors) > len(errors) * 0.25:
+                return False
         ref = profile(self.points)
         now = profile(current)
         if not ref or not now:
             return False
         if any(abs(a - b) > 10 for a, b in zip(ref, now, strict=True)):
             return False
-        return any(
+        if any(
             abs(ref[c] - ref[c + 3]) >= 5 and (ref[c] - ref[c + 3]) * (now[c] - now[c + 3]) >= 25
             for c in range(3)
-        )
+        ):
+            return True
+
+        # Dark clothing may have no overall top/bottom colour change. Require
+        # repeated vertical texture inside the body, not the wall at its edge.
+        columns: dict[int, list[tuple[tuple[int, ...], tuple[int, ...]]]] = {}
+        for x, y, b, g, r in current:
+            if right - left <= 4 * (x - left) <= 3 * (right - left):
+                columns.setdefault(x, []).append((original[x, y], (b, g, r)))
+        matching = 0
+        for column in columns.values():
+            if len(column) < 9:
+                continue
+            for c in range(3):
+                before = [a[c] for a, _ in column]
+                after = [b[c] for _, b in column]
+                if min(max(before) - min(before), max(after) - min(after)) >= 16 and sum(
+                    abs(u - v) for u, v in zip(before, after, strict=True)
+                ) <= 8 * len(column):
+                    matching += 1
+                    break
+        return matching >= 2
 
     def _confirm_return(
         self, frame: FrameEnvelope, others: list[Rect], target: Rect, sx: int, sy: int

@@ -2118,18 +2118,26 @@ def test_small_person_returns_beside_moving_foreground(gap, fault, weak_seed):
     check_moving_edge(gap, fault, weak_seed)
 
 
-@pytest.mark.parametrize("fault", ["rival", "shirt", "brown", "wall_gap"])
-def test_weak_anchor_rejects_background_and_competitors(fault):
-    check_moving_edge(2, fault, True)
+@pytest.mark.parametrize(
+    "fault", ["rival", "shirt", "brown", "wall_gap", "moving_rival", "partial_shirt"]
+)
+@pytest.mark.parametrize("seed_confidence", [0.4, 0.52])
+def test_anchor_rejects_background_and_competitors(fault, seed_confidence):
+    check_moving_edge(2, fault, True, seed_confidence)
 
 
-def check_moving_edge(gap, fault, weak_seed):
+@pytest.mark.parametrize("seed_confidence", [0.4, 0.52])
+def test_separating_edge_retains_dark_textured_track(seed_confidence):
+    check_moving_edge(2, "textured", True, seed_confidence)
+
+
+def check_moving_edge(gap, fault, weak_seed, seed_confidence=0.4):
     tracker = IoUPersonTracker(require_motion_after_dropout=True)
     exposed = 34 if weak_seed else 23
     segments = []
     for k in range(4 + gap):
         dx = max(0, k - 2) * 12
-        x = 160 + dx
+        x = 200 - dx if fault == "moving_rival" else 160 + dx
         # Adjacent IoUs exceed 0.8, but the visible box grows by a quarter.
         width = (38, 43)[k] if weak_seed and k < 2 else 48
         target = (x / 640, 0.4, (x + width) / 640, 0.625)
@@ -2145,13 +2153,21 @@ def check_moving_edge(gap, fault, weak_seed):
             boxes.append(((x - 5) / 640, 0.4, (x + 43) / 640, 0.625))
         if fault == "rival" and k == 3:
             boxes.append((112 / 640, 0.4, 168 / 640, 0.625))
+        if fault == "textured" and k == 3:
+            boxes.append((112 / 640, 0.4, 163 / 640, 0.625))
+        if fault == "moving_rival" and k == 3:
+            boxes.append((150 / 640, 0.4, 198 / 640, 0.625))
         if fault == "reverse":
             boxes.reverse()
         b = batch(
             k,
             *(
                 detection(
-                    "person", box, 0.4 if box == target and (returning or weak_seed) else 0.85
+                    "person",
+                    box,
+                    (0.4 if returning else seed_confidence)
+                    if box == target and (returning or weak_seed)
+                    else 0.85,
                 )
                 for box in boxes
             ),
@@ -2171,6 +2187,15 @@ def check_moving_edge(gap, fault, weak_seed):
                 if returning and fault == "brown":
                     color = bytes([30, 45, 55])
                 pixels[start : start + 3 * exposed] = bytes([220] * 3) * 20 + color * (exposed - 20)
+            if fault == "textured":
+                # Two thin stripes on dark clothing, same median in both bands.
+                stripe = bytes([120 if 222 <= y <= 230 or 252 <= y <= 260 else 20] * 3)
+                pixels[start : start + 3 * exposed] = stripe * exposed
+            if fault == "partial_shirt":
+                color = bytes([30 if y < 246 else 36] * 3)
+                if returning and 216 <= y <= 226:
+                    color = RED
+                pixels[start : start + 3 * exposed] = bytes([220] * 3) * 15 + color * (exposed - 15)
         frame = FrameEnvelope(
             stream_id=b.stream_id,
             session_id=b.session_id,
@@ -2189,7 +2214,7 @@ def check_moving_edge(gap, fault, weak_seed):
             segments.append(
                 (tid, next(s.segment_id for s in result.subject_segments if s.track_id == tid))
             )
-    assert (segments[0][0] == segments[1][0]) == (fault in (None, "reverse", "mirror"))
+    assert (segments[0][0] == segments[1][0]) == (fault in (None, "reverse", "mirror", "textured"))
     assert segments[0][1] != segments[1][1]
 
 

@@ -318,3 +318,28 @@ def test_strong_middle_detection_cannot_bridge_distinct_small_objects(class_id):
     assert sorted(d.confidence for d in kept) == [0.80, 0.95]
     assert min(d.bounding_box.x1 for d in kept) == pytest.approx((0.20 * 0.85 + 0.21 * 0.95) / 1.80)
     assert max(d.bounding_box.x1 for d in kept) == 0.22
+
+
+@pytest.mark.parametrize("class_id", [5, 6, 9, 10])
+def test_tied_supplement_scores_keep_geometry_when_model_reorders_boxes(class_id):
+    from itertools import permutations
+
+    item = objects()[class_id]
+    extra = tuple(
+        item.model_copy(
+            update={
+                "confidence": 0.8,
+                "bounding_box": item.bounding_box.model_copy(update={"x1": x, "x2": x + 0.1}),
+            }
+        )
+        for x in (0.2, 0.21, 0.22)
+    )
+    for rows in permutations(extra):
+        detector = SupplementalPpeDetector(
+            core=FakeDetector(objects()[:5]), supplement=FakeDetector(rows, sha="b" * 64)
+        )
+        result = asyncio.run(detector.detect(frame()))
+        assert result.detections[:5] == objects()[:5]
+        assert sorted(d.bounding_box.x1 for d in result.detections[5:]) == pytest.approx(
+            [0.205, 0.22]
+        )

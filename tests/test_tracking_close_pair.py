@@ -2289,3 +2289,135 @@ def test_nested_crop_collapse_needs_an_independent_visual_winner(reverse, fault)
             assert (result.persons[0].track_id == original) == (fault is None)
             if fault is None:
                 assert segments.isdisjoint(s.segment_id for s in result.subject_segments)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("fault", [None, "flat", "different", "tie", "shifted", "late", "blocked"])
+def test_returning_legs_require_unique_top_aligned_torso(reverse, fault):
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    for k in range(4):
+        torso = (0.4, 0.2, 0.56, 0.67)
+        choices = [(torso, 0.55), ((0.22, 0.06, 0.44, 0.98), 0.93)]
+        if k == 3:
+            choices[0] = ((0.4, 0.2, 0.56, 0.85), 0.49)
+            choices.append(((0.402, 0.204, 0.558, 0.655), 0.48 if fault == "tie" else 0.32))
+            if fault == "shifted":
+                choices[-1] = ((0.43, 0.204, 0.59, 0.64), 0.32)
+            if fault == "blocked":
+                choices.append(((0.45, 0.1, 0.66, 0.9), 0.86))
+        if reverse:
+            choices.reverse()
+        b = batch(k, *(detection("person", box, score) for box, score in choices))
+        b = b.model_copy(
+            update={
+                "captured_at": batch(0).captured_at
+                + timedelta(milliseconds=33 * k + (90 if k == 3 and fault == "late" else 0))
+            }
+        )
+        image = bytearray(640 * 480 * 3)
+        for y in range(480):
+            v = 100 if fault == "flat" else (y // 12 * 77) % 240
+            if k == 3 and fault == "different":
+                v = 255 - v
+            image[y * 1920 : (y + 1) * 1920] = bytes([v]) * 1920
+        frame = FrameEnvelope(
+            stream_id=b.stream_id,
+            session_id=b.session_id,
+            camera_external_id=b.camera_external_id,
+            captured_at=b.captured_at,
+            width=640,
+            height=480,
+            sequence_number=k,
+            payload=bytes(image),
+        )
+        result = tracker.update(b, source_frame=frame)
+        if k == 2:
+            old = next(p.track_id for p in result.persons if p.detection.confidence < 0.6)
+            prior = {v.segment_id for v in result.subject_segments if v.track_id == old}
+    matches = [p for p in result.persons if p.track_id == old]
+    assert bool(matches) == (fault is None)
+    if matches:
+        assert matches[0].detection.confidence == 0.49
+        assert prior.isdisjoint(v.segment_id for v in result.subject_segments)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("scene", ["color_offset", "static_bg", "flanking_bystanders"])
+def test_nested_crop_collapse_rejects_cross_person_carry(reverse, scene):
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    w, h = 640, 480
+    outer = (0.30, 0.10, 0.55, 0.90)
+    inner = (0.34, 0.12, 0.51, 0.89) if scene == "color_offset" else (0.36, 0.11, 0.49, 0.89)
+    current = (0.30, 0.10, 0.533, 0.90)
+    extras = (
+        [((0.14, 0.10, 0.375, 0.90), 0.90), ((0.475, 0.10, 0.71, 0.90), 0.90)]
+        if scene == "flanking_bystanders"
+        else []
+    )
+    for k in (0, 1):
+        dets = ([(outer, 0.85), (inner, 0.41)] if k == 0 else [(current, 0.84)]) + extras
+        if reverse:
+            dets.reverse()
+        b = batch(k, *(detection("person", box, conf) for box, conf in dets))
+        b = b.model_copy(
+            update={"captured_at": batch(0).captured_at + timedelta(milliseconds=33 * k)}
+        )
+        pixels = bytearray(w * h * 3)
+        if scene == "color_offset":
+            span = 160 if k == 0 else 149
+            for x in range(192, 352):
+                rel = (x - 192) / span
+                v = (
+                    90
+                    if 0.25 <= rel <= 0.42
+                    else 45
+                    if 0.42 < rel <= 0.65
+                    else 0
+                    if rel < 0.25
+                    else 75
+                )
+                for y in range(48, 432):
+                    v2 = v + (25 if y < 240 else 0)
+                    color = (v2 + 120, v2 + 10, v2 + 10) if k == 0 else (v2 + 10, v2 + 80, v2 + 130)
+                    i = 3 * (y * w + x)
+                    pixels[i : i + 3] = bytes(color)
+        elif scene == "static_bg":
+            body = b"\x1e\x1e\xb4" if k == 0 else b"\xb4\x1e\x1e"
+            for y in range(h):
+                for x in range(w):
+                    c = b"\xf0\xf0\xf0" if x < 240 else b"\x0f\x0f\x0f" if x > 304 else body
+                    i = 3 * (y * w + x)
+                    pixels[i : i + 3] = c
+        else:
+            pixels[:] = b"\x80\x80\x80" * (w * h)
+            body = b"\x1e\x1e\xb4" if k == 0 else b"\xb4\x1e\x1e"
+            for y in range(48, 432):
+                for x in range(192, 352):
+                    pixels[3 * (y * w + x) : 3 * (y * w + x) + 3] = body
+                for x in range(90, 240):
+                    pixels[3 * (y * w + x) : 3 * (y * w + x) + 3] = b"\xf0\xf0\xf0"
+                for x in range(304, 454):
+                    pixels[3 * (y * w + x) : 3 * (y * w + x) + 3] = b"\x0f\x0f\x0f"
+        frame = FrameEnvelope(
+            stream_id=b.stream_id,
+            session_id=b.session_id,
+            camera_external_id=b.camera_external_id,
+            captured_at=b.captured_at,
+            width=w,
+            height=h,
+            sequence_number=k,
+            payload=bytes(pixels),
+        )
+        result = tracker.update(b, source_frame=frame)
+        if k == 0:
+            original = next(
+                p.track_id
+                for p in result.persons
+                if abs(p.detection.bounding_box.x1 - outer[0]) < 1e-6
+                and p.detection.confidence == 0.85
+            )
+        else:
+            cur = next(
+                p for p in result.persons if abs(p.detection.bounding_box.x1 - current[0]) < 1e-6
+            )
+            assert cur.track_id != original

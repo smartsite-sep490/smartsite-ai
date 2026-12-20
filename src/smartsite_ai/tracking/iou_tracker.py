@@ -762,6 +762,17 @@ class IoUPersonTracker:
                 person_detections = self._without_composites(
                     person_detections, batch.captured_at, source_frame
                 )
+        expanded: set[int] = set()
+        if (
+            visual_pairs
+            and source_frame
+            and not gap
+            and self._require_motion_after_dropout
+            and len(person_detections) > 1
+            and self._tracks
+            and self._iou_threshold == 0.3
+        ):
+            person_detections, expanded = self._expanded_torsos(source_frame, person_detections)
         shirts = [
             _shirt(source_frame, d.bounding_box) if source_frame and visual_pairs else ()
             for d in person_detections
@@ -815,6 +826,7 @@ class IoUPersonTracker:
             display_only = self._sparse_nested_pairs(
                 source_frame, batch, person_detections, shirts, assignments, retired_track_ids
             )
+        display_only.update(expanded)
         if visual_pairs and not gap and retired_track_ids:
             recovered = self._close_groups(
                 batch,
@@ -2157,6 +2169,80 @@ class IoUPersonTracker:
 
         return tuple(d for d in people if not composite(d))
 
+    def _expanded_torsos(
+        self, frame: FrameEnvelope, people: tuple[NormalizedDetection, ...]
+    ) -> tuple[tuple[NormalizedDetection, ...], set[int]]:
+        """Resolve a torso and its taller proposal only for a single visible owner.
+
+        Compare the original footprint, not the newly visible legs. Exclude
+        foreground pixels and restart evidence even when the display ID survives.
+        """
+        discard: set[int] = set()
+        owners: set[int] = set()
+        for i, short in enumerate(people):
+            if short.confidence > 0.4:
+                continue
+            a = short.bounding_box
+            nearby = [
+                j
+                for j, d in enumerate(people)
+                if j != i and bounding_box_iou(a, d.bounding_box) >= 0.3
+            ]
+            if len(nearby) != 1:
+                continue
+            j = nearby[0]
+            b = people[j].bounding_box
+            w, h = b.x2 - b.x1, b.y2 - b.y1
+            if not (
+                people[j].confidence >= short.confidence + 0.10
+                and 0.68 * h < a.y2 - a.y1 <= 0.80 * h
+                and abs(a.y1 - b.y1) <= 0.03 * h
+                and max(abs(a.x1 - b.x1), abs(a.x2 - b.x2)) <= 0.05 * w
+            ):
+                continue
+            candidates = [
+                t
+                for t in self._tracks.values()
+                if bounding_box_iou(t.detection.bounding_box, a) >= 0.3
+            ]
+            if len(candidates) != 1:
+                continue
+            t = candidates[0]
+            old = t.detection.bounding_box
+            if not (
+                len(t.history) == 3
+                and not t.missed_frames
+                and t.behind is None
+                and t.flanks
+                and 0 < (frame.captured_at - t.history[-1][0]).total_seconds() <= 0.05
+                and bounding_box_iou(old, a) >= 0.8
+                and abs(old.y1 - b.y1) <= 0.04 * h
+                and b.y1 + (old.y2 - old.y1) <= b.y2
+            ):
+                continue
+            crop = b.model_copy(update={"y2": b.y1 + (old.y2 - old.y1)})
+            current = _flanks(frame, crop)
+            if not current:
+                continue
+            points = _visible_points(
+                old,
+                tuple(o.detection.bounding_box for o in self._tracks.values() if o is not t),
+                tuple(range(0, len(current), 3)),
+            )
+            points = _visible_points(
+                crop, tuple(d.bounding_box for k, d in enumerate(people) if k not in (i, j)), points
+            )
+            if len(points) * 6 < len(current):
+                continue
+            before = tuple(t.flanks[p + c] for p in points for c in range(3))
+            after = tuple(current[p + c] for p in points for c in range(3))
+            if _texture_score(before, after) >= 0.85 and sum(
+                abs(u - v) for u, v in zip(before, after, strict=True)
+            ) <= 15 * len(before):
+                discard.add(i)
+                owners.add(t.track_id)
+        return tuple(d for i, d in enumerate(people) if i not in discard), owners
+
     def _duplicate_of_stable_person(
         self, weak: NormalizedDetection, strong: NormalizedDetection
     ) -> bool:
@@ -3318,6 +3404,14 @@ class IoUPersonTracker:
         now = _flanks(frame, current)
         if not now or not outer.initial_texture or not inner.initial_texture:
             return True, None
+        # Correlation removes channel means. A different shirt can share the
+        # same pattern, or static edges can dominate a plain torso. Check raw
+        # colour in the middle independently of the surrounding silhouettes.
+        core = [3 * i for i, (x, _) in enumerate(_FLANK_POINTS) if 0.3 < x < 0.7]
+        for channel in range(3):
+            changes = [outer.initial_texture[i + channel] - now[i + channel] for i in core]
+            if abs(sum(changes)) > 24 * len(core) or sum(map(abs, changes)) > 40 * len(core):
+                return True, None
         score = _texture_score(outer.initial_texture, now)
         if score >= 0.75 and score - _texture_score(inner.initial_texture, now) >= 0.15:
             return True, outer.track_id

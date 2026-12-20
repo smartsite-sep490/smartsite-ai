@@ -142,7 +142,12 @@ async def stage_tracked_capture(
                         if predecessor is not None:
                             break
                         raise TimeoutError(message) from None
-                    wait_limit = min(remaining, lease_deadline - clock(), 2 * wait_limit)
+                    # Sub-second probes can otherwise exhaust both attempts
+                    # inside one outbox result-query rate window. Only this
+                    # exact pending row can extend the wait, and neither
+                    # original frame lease nor credential moves.
+                    retry_budget = max(1.0, 2 * wait_limit)
+                    wait_limit = min(remaining, lease_deadline - clock(), retry_budget)
                     if wait_limit <= 0:
                         raise TimeoutError(message) from None
     parts, references = encode_complete_tracked_frame(

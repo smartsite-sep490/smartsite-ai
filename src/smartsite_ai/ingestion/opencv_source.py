@@ -4,6 +4,7 @@ import asyncio
 import importlib
 import math
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from time import monotonic
 from typing import Any
@@ -13,9 +14,12 @@ from smartsite_ai.ingestion.config import StreamConfig
 from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.ingestion.source import SourceConnectionError, SourceReadError
 
+FAST_RTSP_OPTIONS = "rtsp_transport;tcp|analyzeduration;500000|probesize;32768"
 CAP_PROP_POS_MSEC = 0
 CAP_PROP_FPS = 5
 DEFAULT_REPLAY_FPS = 30.0
+_RTSP_OPEN_MS = 5000
+_RTSP_READ_MS = 3000
 
 
 class _CaptureReleaseError(SourceConnectionError):
@@ -23,12 +27,13 @@ class _CaptureReleaseError(SourceConnectionError):
 
 
 async def _drain_native_call(
+    pool: ThreadPoolExecutor | None,
     operation: Callable[..., Any],
     *args: Any,
     discard_on_cancel: Callable[[Any], Awaitable[None]] | None = None,
 ) -> Any:
     """Keep the caller's I/O lock until native work ends, even after cancellation."""
-    task = asyncio.create_task(asyncio.to_thread(operation, *args))
+    task = asyncio.get_running_loop().run_in_executor(pool, operation, *args)
     cancelled = False
     while not task.done():
         try:
@@ -86,6 +91,10 @@ class OpenCvFrameSource:
         self._sequence_number = 0
         self._is_connected = False
         self._io_lock = asyncio.Lock()
+        self._pool: ThreadPoolExecutor | None = None
+        self._live_rtsp = config.is_live and config.get_raw_source_url().strip().lower().startswith(
+            ("rtsp://", "rtsps://")
+        )
         self._monotonic_clock = monotonic_clock
         self._sleeper = sleeper
         self._replay_wall_start: float | None = None
@@ -123,7 +132,30 @@ class OpenCvFrameSource:
     def _open_capture(self, cv2: Any) -> Any:
         source = self._resolve_capture_source()
         try:
-            capture = cv2.VideoCapture(source)
+            # Cancelling a Python future cannot interrupt a blocked native read.
+            # Set deadlines at open time on FFmpeg builds, leaving webcams alone.
+            if (
+                self._live_rtsp
+                and hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC")
+                and hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC")
+                and hasattr(cv2, "CAP_FFMPEG")
+                and (
+                    not hasattr(cv2, "videoio_registry")
+                    or cv2.videoio_registry.hasBackend(cv2.CAP_FFMPEG)
+                )
+            ):
+                capture = cv2.VideoCapture(
+                    source,
+                    cv2.CAP_FFMPEG,
+                    [
+                        cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,
+                        _RTSP_OPEN_MS,
+                        cv2.CAP_PROP_READ_TIMEOUT_MSEC,
+                        _RTSP_READ_MS,
+                    ],
+                )
+            else:
+                capture = cv2.VideoCapture(source)
         except Exception as exc:
             raise SourceConnectionError(
                 f"OpenCV failed to create VideoCapture for {self.config.sanitized_source_url}: "
@@ -227,29 +259,45 @@ class OpenCvFrameSource:
         """Open the configured video source and start a fresh stream session."""
         async with self._io_lock:
             await self._close_locked()
-            cv2 = await asyncio.to_thread(self._load_cv2)
-            capture = await _drain_native_call(
-                self._open_capture, cv2, discard_on_cancel=self._release_native_capture
-            )
+            # Capture must keep advancing when inference saturates the default
+            # executor. The I/O lock bounds each live lane to one native call.
+            if self.config.is_live:
+                self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="live-capture")
             try:
-                fallback_frame_interval_ms = await _drain_native_call(
-                    self._frame_interval_ms, capture
-                )
-                self._capture = capture
-                self._session_id = uuid4()
-                self._session_start = datetime.now(UTC)
-                self._sequence_number = 0
-                self._replay_wall_start = None
-                self._replay_media_start_ms = None
-                self._last_replay_media_ms = None
-                self._last_raw_media_ms = None
-                self._last_effective_media_ms = None
-                self._fallback_frame_interval_ms = fallback_frame_interval_ms
-                self._is_connected = True
-                capture = None
+                await self._connect_locked()
             finally:
-                if capture is not None:
-                    await self._release_native_capture(capture)
+                if not self._is_connected:
+                    self._release_pool()
+
+    def _release_pool(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=False)
+            self._pool = None
+
+    async def _connect_locked(self) -> None:
+        cv2 = await _drain_native_call(self._pool, self._load_cv2)
+        capture = await _drain_native_call(
+            self._pool, self._open_capture, cv2, discard_on_cancel=self._release_native_capture
+        )
+        try:
+            fallback_frame_interval_ms = await _drain_native_call(
+                self._pool, self._frame_interval_ms, capture
+            )
+            self._capture = capture
+            self._session_id = uuid4()
+            self._session_start = datetime.now(UTC)
+            self._sequence_number = 0
+            self._replay_wall_start = None
+            self._replay_media_start_ms = None
+            self._last_replay_media_ms = None
+            self._last_raw_media_ms = None
+            self._last_effective_media_ms = None
+            self._fallback_frame_interval_ms = fallback_frame_interval_ms
+            self._is_connected = True
+            capture = None
+        finally:
+            if capture is not None:
+                await self._release_native_capture(capture)
 
     async def read_frame(self) -> FrameEnvelope | None:
         """Read one decoded BGR24 frame from the connected source."""
@@ -261,19 +309,26 @@ class OpenCvFrameSource:
             # A transient empty LIVE read is not a reconnect. Keep the same
             # capture/session and assign a sequence only to an actual frame.
             attempts = self._live_read_attempts if self.config.is_live else 1
+            deadline = self._monotonic_clock() + _RTSP_READ_MS / 1000 if self._live_rtsp else None
             for attempt in range(attempts):
                 try:
-                    ok, frame = await _drain_native_call(self._capture.read)
+                    ok, frame = await _drain_native_call(self._pool, self._capture.read)
                 except Exception as exc:
                     raise SourceReadError(
                         f"OpenCV failed to read frame: {type(exc).__name__}"
                     ) from exc
+                # FFmpeg can return buffered pixels even after a socket timeout.
+                # Never timestamp those pixels as a fresh preview or AI frame.
+                if deadline is not None and self._monotonic_clock() >= deadline:
+                    return None
                 if ok and frame is not None:
                     break
                 if attempt + 1 == attempts:
                     return None
                 # Cancellable, bounded wait under the existing read/close lock.
                 await self._sleeper(self._live_read_retry_delay)
+                if deadline is not None and self._monotonic_clock() >= deadline:
+                    return None
 
             pos_msec: float | None = None
             if not self.config.is_live:
@@ -283,7 +338,7 @@ class OpenCvFrameSource:
                         "OpenCV capture is missing 'get' method for media timestamps"
                     )
                 try:
-                    raw_pos = await _drain_native_call(get_fn, CAP_PROP_POS_MSEC)
+                    raw_pos = await _drain_native_call(self._pool, get_fn, CAP_PROP_POS_MSEC)
                 except Exception as exc:
                     raise SourceReadError(
                         f"OpenCV failed to read media timestamp: {type(exc).__name__}"
@@ -361,8 +416,11 @@ class OpenCvFrameSource:
         self._last_raw_media_ms = None
         self._last_effective_media_ms = None
         self._fallback_frame_interval_ms = 1000.0 / DEFAULT_REPLAY_FPS
-        if capture is not None:
-            await self._release_native_capture(capture)
+        try:
+            if capture is not None:
+                await self._release_native_capture(capture)
+        finally:
+            self._release_pool()
 
     async def _release_native_capture(self, capture: Any) -> None:
-        await _drain_native_call(self._release_capture, capture)
+        await _drain_native_call(self._pool, self._release_capture, capture)

@@ -14,6 +14,7 @@ from smartsite_ai.domain.policy_configuration_bundle import CameraPolicyConfigur
 from smartsite_ai.evidence.models import FrameBatchBindingError
 from smartsite_ai.inference.models import NormalizedBoundingBox, NormalizedDetection
 from smartsite_ai.inference.ppe_profiles import UNIFIED_PPE_15_PROFILE
+from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.pipelines._geometry import (
     PPE_OWNER_MIN_COVERAGE,
     FaceEyeMouthLandmarks,
@@ -691,6 +692,7 @@ class AnalysisPreviewObserver:
         camera_external_id: str,
         *,
         current: Callable[[AnalysisFrame | PreliminaryObjectFrame], Awaitable[bool]],
+        owns_frame: Callable[[FrameEnvelope], bool] | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         encoder: Callable[[AnalysisFrame], dict[str, Any]] = encode_analysis_frame,
         metadata_encoder: Callable[[AnalysisFrame], dict[str, Any]] = encode_overlay_metadata,
@@ -703,6 +705,7 @@ class AnalysisPreviewObserver:
     ) -> None:
         self.camera_external_id = camera_external_id
         self._current, self._clock, self._encoder = current, clock, encoder
+        self._owns_frame = owns_frame
         self._metadata_encoder = metadata_encoder
         self._metadata_v2_tracked_encoder = metadata_v2_tracked_encoder
         self._metadata_v2_preliminary_encoder = metadata_v2_preliminary_encoder
@@ -802,6 +805,14 @@ class AnalysisPreviewObserver:
         for event in tuple(self._subscribers):
             event.set()
 
+    def _accept_offer(self, item: AnalysisFrame | PreliminaryObjectFrame) -> bool:
+        # Reject retired sessions before they can clear the active session's slots.
+        return (
+            self.state == "RUNNING"
+            and self._fresh(item)
+            and (self._owns_frame is None or self._owns_frame(item.frame))
+        )
+
     def _fresh(self, item: AnalysisFrame | PreliminaryObjectFrame) -> bool:
         age = (self._clock() - item.frame.captured_at).total_seconds()
         return item.frame.camera_external_id == self.camera_external_id and -1 <= age < 2
@@ -843,7 +854,7 @@ class AnalysisPreviewObserver:
         )
 
     def offer(self, item: AnalysisFrame) -> None:
-        if self.state != "RUNNING" or not self._fresh(item):
+        if not self._accept_offer(item):
             return
         event = item.observation
         if event is not None and (
@@ -896,7 +907,7 @@ class AnalysisPreviewObserver:
 
     def offer_preliminary(self, item: PreliminaryObjectFrame) -> None:
         """Store at most one preliminary object preview if strictly advancing its frontier."""
-        if self.state != "RUNNING" or not self._fresh(item):
+        if not self._accept_offer(item):
             return
         sid = item.frame.session_id
         tracked = self._pending_metadata

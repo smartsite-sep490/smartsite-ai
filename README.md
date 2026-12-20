@@ -711,6 +711,9 @@ misses. Frame indices refer to the source clip across session restarts; each fil
 inference run per camera/clip. Overlapping sessions and conflicting frame associations are rejected.
 
 `identitySwitches` counts changes of matched track for a ground-truth person within a session.
+`shortGapReturns` separates two and three consecutive explicitly unmatched frames. Each
+bucket counts returns within one session and the subset whose display ID changed. Unreviewed
+holes do not qualify. A matching display ID alone does not prove correct reassociation.
 `trackSubjectChanges` counts one track changing ground-truth people. `fragmentsAfterMiss` requires
 matched/missed/matched observations; `sessionBoundaryContinuations` describes ground-truth matches
 across session boundaries, without proving online recovery. Counts use sampled ledger rows; no

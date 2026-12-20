@@ -127,6 +127,10 @@ def test_report_exposes_counts_with_an_explicit_diagnostic_scope() -> None:
         "trackSubjectChanges": 0,
         "fragmentsAfterMiss": 0,
         "sessionBoundaryContinuations": 0,
+        "shortGapReturns": {
+            "2": {"returns": 0, "switches": 0},
+            "3": {"returns": 0, "switches": 0},
+        },
     }
 
 
@@ -140,3 +144,21 @@ def test_error_does_not_echo_raw_identifiers() -> None:
     with pytest.raises(ValueError) as error:
         evaluate_tracking_continuity([row(0, sensitive), row(0, sensitive)])
     assert sensitive not in str(error.value)
+
+
+@pytest.mark.parametrize("gap", [2, 3])
+def test_short_gaps_need_every_miss_and_both_endpoints_in_one_session(gap: int) -> None:
+    samples = []
+    for person, final in (("a", "a"), ("b", "new"), ("c", "other")):
+        samples.append(row(0, person, person))
+        samples.extend(row(i, person, None) for i in range(1, gap + 1))
+        if person != "c":
+            samples.append(row(gap + 1, person, final))
+    # One unreviewed frame must not be classified as a miss.
+    samples.extend([row(0, "d", "d"), row(2, "d", None), row(3, "d", "d")])
+    samples.append(row(gap + 2, "c", "c", session="next"))
+    report = evaluate_tracking_continuity(samples[::-1])
+    assert report.to_dict()["shortGapReturns"] == {
+        str(length): {"returns": 2 if length == gap else 0, "switches": int(length == gap)}
+        for length in (2, 3)
+    }

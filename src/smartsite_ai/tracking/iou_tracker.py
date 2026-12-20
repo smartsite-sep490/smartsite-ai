@@ -1033,18 +1033,19 @@ class IoUPersonTracker:
             self._tracks.pop(tid, None)
         verified_returns = {t.track_id for t in dormant if t.track_id in assignments}
         matched_detection_indexes = set(assignments.values())
-        if (
-            visual_pairs
-            and self._require_motion_after_dropout
-            and not gap
-            and len(person_detections) > 1
-        ):
-            display_only.update(
+        # The shared-leg frame must not inherit or seed evidence. Keep the
+        # display numbers and retire this segment on the following update,
+        # including after a checkpoint restore or with delayed admission.
+        if self._require_motion_after_dropout and not gap and len(person_detections) > 1:
+            extensions = frozenset(
                 tid
                 for tid, idx in assignments.items()
                 if tid in prior_boxes
                 and _extends_to_neighbour(prior_boxes[tid], idx, person_detections)
             )
+            display_only.update(extensions)
+        else:
+            extensions = frozenset()
 
         for track_id, track in tuple(self._tracks.items()):
             detection_index = assignments.get(track_id)
@@ -1204,7 +1205,7 @@ class IoUPersonTracker:
                 track.confirmed = track.confirmation_streak >= self._confirmation_frames
 
         display_only.update(self._composite_ids)
-        self._composite_ids = frozenset()
+        self._composite_ids = extensions
         recovered = {}
         if (
             source_frame

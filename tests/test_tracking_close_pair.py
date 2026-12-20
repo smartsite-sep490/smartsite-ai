@@ -2706,10 +2706,14 @@ def test_clipped_exit_cannot_pass_its_number_to_new_arrival(right, change):
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("case", ["collision", "alone", "separate", "steady", "distant_feet"])
-def test_sudden_extension_to_neighbour_feet_preserves_display_only(case, reverse):
-    tracker = IoUPersonTracker(require_motion_after_dropout=True)
-    for k in range(4):
-        bottom = 0.69 if k == 3 and case != "steady" else 0.62
+@pytest.mark.parametrize("mode", ["normal", "held", "no_pixels", "confirmed"])
+def test_sudden_extension_to_neighbour_feet_preserves_display_only(case, reverse, mode):
+    tracker = IoUPersonTracker(
+        require_motion_after_dropout=True,
+        new_track_confirmation_frames=2 if mode == "confirmed" else 1,
+    )
+    for k in range(6):
+        bottom = 0.69 if (k == 3 or (k > 3 and mode == "held")) and case != "steady" else 0.62
         boxes = [(0.51, 0.42, 0.55, bottom)]
         left = 0.39 if case == "separate" else 0.49
         if case != "alone":
@@ -2730,12 +2734,12 @@ def test_sudden_extension_to_neighbour_feet_preserves_display_only(case, reverse
             sequence_number=k,
             payload=bytes(640 * 480 * 3),
         )
-        result = tracker.update(b, source_frame=env)
+        result = tracker.update(b, source_frame=None if mode == "no_pixels" else env)
         ids = {p.bounding_box.x1: p.track_id for p in result.persons}
         if k == 2:
             before = ids
-        if k == 3:
+        if k >= 3:
             assert ids == before
             for seg in result.subject_segments:
-                split = case == "collision" and seg.track_id == ids[0.51]
+                split = k in (3, 4) and case == "collision" and seg.track_id == ids[0.51]
                 assert (seg.previous_sequence_number is None) == split

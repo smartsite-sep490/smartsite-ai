@@ -127,6 +127,29 @@ def _conflicting_rows(previous: tuple[int, ...], current: tuple[int, ...]) -> bo
     return sum(max(differences[i : i + 3]) > 24 for i in range(0, len(differences), 3)) >= 2
 
 
+def _edge_replacement(
+    track: "_MutableTrack", box: NormalizedBoundingBox, shirt: tuple[int, ...]
+) -> bool:
+    """An exiting sliver and a new arrival can overlap at the same image edge."""
+    if len(track.history) != 3 or min(len(track.shirt), len(shirt)) < 3:
+        return False
+    first, middle, last = (b for _, b in track.history)
+    boxes = (first, middle, last, box)
+    if not (all(b.x1 <= 0.005 for b in boxes) or all(b.x2 >= 0.995 for b in boxes)):
+        return False
+    height = last.y2 - last.y1
+    if not (
+        last.x2 - last.x1 < middle.x2 - middle.x1 < first.x2 - first.x1
+        and height <= 0.75 * (middle.y2 - middle.y1)
+        and box.y2 - box.y1 >= 1.5 * height
+        and box.x2 - box.x1 >= last.x2 - last.x1
+    ):
+        return False
+    # Uniform lighting shifts all three channels together.
+    delta = [a - b for a, b in zip(track.shirt[:3], shirt[:3], strict=True)]
+    return sum(map(abs, delta)) >= 240 and max(delta) - min(delta) >= 40
+
+
 def _weak_side_fragment(previous: NormalizedDetection, current: NormalizedDetection) -> bool:
     """A narrow side proposal can overlap by IoU while excluding the old centre."""
     if previous.confidence < 0.5 or current.confidence >= 0.4:
@@ -925,7 +948,12 @@ class IoUPersonTracker:
                     and (
                         _opposite_torso_bands(candidate.shirt, shirts[index])
                         or (
-                            person_detections[index].confidence < 0.5
+                            (
+                                person_detections[index].confidence < 0.5
+                                or _edge_replacement(
+                                    candidate, person_detections[index].bounding_box, shirts[index]
+                                )
+                            )
                             and bounding_box_iou(
                                 candidate.detection.bounding_box,
                                 person_detections[index].bounding_box,

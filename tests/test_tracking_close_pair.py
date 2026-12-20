@@ -2676,3 +2676,29 @@ def test_two_distinct_shirts_inside_one_box_do_not_share_evidence(gap, failure):
         assert ids[front[0]] == old[front[0]]
     else:
         assert old[back[0]] not in ids.values()
+
+
+@pytest.mark.parametrize("right", [False, True])
+@pytest.mark.parametrize("change", ["replacement", "lighting", "same", "interior", "steady"])
+def test_clipped_exit_cannot_pass_its_number_to_new_arrival(right, change):
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    old = bytes((77, 93, 51))
+    new = bytes((213, 213, 233))
+    if change == "lighting":
+        new = bytes(c + 110 for c in old)
+    if change == "same":
+        new = old
+    for k, (width, top, base) in enumerate(
+        [(42, 100, 398), (30, 144, 381), (19, 206, 362), (21, 188, 461)]
+    ):
+        if change == "steady" and k < 3:
+            width, top, base = 19, 206, 362
+        width *= 2
+        x = 150 if change == "interior" else 0
+        if right:
+            x = 640 - x - width
+        box = (x / 640, top / 480, (x + width) / 640, base / 480)
+        result = observe(tracker, k, [(box, new if k == 3 else old)], period=33, confidence=0.55)
+        if k == 2:
+            prior = set(result)
+    assert (prior != set(result)) == (change == "replacement")

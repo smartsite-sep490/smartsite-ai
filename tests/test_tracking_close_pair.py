@@ -2511,7 +2511,21 @@ def test_expanded_torso_preserves_short_proposal_when_a_rival_can_own_the_extens
 
 
 @pytest.mark.parametrize("gap", [2, 3])
-@pytest.mark.parametrize("failure", ["none", "swap", "cut", "same", "third", "missing_edge"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "none",
+        "swap",
+        "cut",
+        "same",
+        "third",
+        "missing_edge",
+        "stranger",
+        "rival",
+        "shift",
+        "flat_return",
+    ],
+)
 def test_two_distinct_shirts_inside_one_box_do_not_share_evidence(gap, failure):
     tracker = IoUPersonTracker(require_motion_after_dropout=True)
     front = (0.4, 0.2, 0.56, 0.77)
@@ -2519,8 +2533,15 @@ def test_two_distinct_shirts_inside_one_box_do_not_share_evidence(gap, failure):
     returned = (0.385, 0.18, 0.53, 0.77)
     for k in range(4 + gap):
         boxes = [front, back] if k < 3 else [front]
+        if failure == "rival" and k == 3:
+            boxes.append((0.31, 0.22, 0.395, 0.73))
+        if failure == "shift" and k == 3 + gap:
+            front = (0.418, 0.2, 0.578, 0.77)
+            returned = (0.403, 0.18, 0.548, 0.77)
         if k == 3 + gap:
             boxes = [returned, front]
+            if failure == "shift":
+                boxes.append((0.565, 0.21, 0.70, 0.73))
             if failure == "third":
                 boxes.append((0.38, 0.21, 0.47, 0.73))
         b = batch(k, *(detection("person", box, 0.84 if box == front else 0.34) for box in boxes))
@@ -2536,8 +2557,13 @@ def test_two_distinct_shirts_inside_one_box_do_not_share_evidence(gap, failure):
         if failure == "missing_edge" and k == 3:
             a = c
         for y in range(140, 265):
-            i = (y * 640 + 235) * 3
+            i = (y * 640 + round(640 * front[0]) - 21) * 3
             image[i : i + 120 * 3] = (a if y < 200 else bytes(x // 2 for x in a)) * 44 + c * 76
+            if failure == "flat_return" and k == 3 + gap:
+                image[i : i + 63] = bytes(3 * x // 4 for x in a) * 21
+            if failure == "stranger":
+                exposed = b"\x10\xbb\x16" if k < 3 else b"\x03\xe0\xdf"
+                image[i : i + 63] = exposed * 21
         env = FrameEnvelope(
             stream_id=b.stream_id,
             session_id=b.session_id,
@@ -2554,10 +2580,15 @@ def test_two_distinct_shirts_inside_one_box_do_not_share_evidence(gap, failure):
         ids = {p.bounding_box.x1: p.track_id for p in result.persons}
         if k == 2:
             old = ids
-            previous_segments = {
-                seg.segment_id for seg in result.subject_segments if seg.track_id == old[back[0]]
-            }
+            previous_segments = {seg.segment_id for seg in result.subject_segments}
+        if k == 3 and failure == "none":
+            assert previous_segments.isdisjoint(seg.segment_id for seg in result.subject_segments)
+        if k == 2 + gap:
+            merged_segments = {seg.segment_id for seg in result.subject_segments}
+    if failure in ("swap", "third"):
+        assert merged_segments.isdisjoint(seg.segment_id for seg in result.subject_segments)
     if failure == "none":
+        assert merged_segments.isdisjoint(seg.segment_id for seg in result.subject_segments)
         assert previous_segments
         assert previous_segments.isdisjoint(seg.segment_id for seg in result.subject_segments)
         assert ids[returned[0]] == old[back[0]]

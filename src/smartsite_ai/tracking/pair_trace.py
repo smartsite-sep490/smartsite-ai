@@ -19,6 +19,21 @@ def _signature(frame: FrameEnvelope, box: Rect, side: int) -> tuple[int, ...]:
     return tuple(result)
 
 
+def _exposed(frame: FrameEnvelope, front: Rect, back: Rect, side: int) -> tuple[int, ...]:
+    # Sample a narrow strip strictly outside the foreground, even if most
+    # of the rear detection is hidden. Never infer its colour from the cover.
+    lo, hi = (back[0], front[0]) if side < 0 else (front[2] + 1, back[2])
+    if hi - lo < 6:
+        return ()
+    result = []
+    for row in range(29, 48, 3):
+        y = back[1] + round((back[3] - back[1]) * row / 100)
+        start = 3 * (y * frame.width + (hi - 5 if side < 0 else lo))
+        strip = frame.payload[start : start + 15]
+        result.extend(sum(strip[c::3]) // 5 for c in range(3))
+    return tuple(result)
+
+
 def _error(a: tuple[int, ...], b: tuple[int, ...]) -> float:
     return sum(abs(x - y) for x, y in zip(a, b, strict=True)) / len(a)
 
@@ -44,6 +59,8 @@ class PairTrace:
     box: Rect
     side: int
     sample: tuple[int, ...]
+    exposed: tuple[int, ...]
+    rear: Rect
     at: datetime
     sequence: int
     size: tuple[int, int]
@@ -70,12 +87,17 @@ class PairTrace:
         sample = _signature(frame, a, side)
         if _error(sample[:42], sample[42:]) < 45 or max(sample[:42]) - min(sample[:42]) < 60:
             return None
+        exposed = _exposed(frame, a, b, side)
+        if not exposed or _error(exposed, sample[42:63]) < 35:
+            return None
         return cls(
             front,
             back,
             a,
             side,
             sample,
+            exposed,
+            b,
             frame.captured_at,
             frame.sequence_number,
             (frame.width, frame.height),
@@ -106,9 +128,19 @@ class PairTrace:
             missed=self.missed + 1,
         )
 
-    def fits(self, b: Rect) -> bool:
+    def fits(self, frame: FrameEnvelope, b: Rect) -> bool:
         x, y, r, z = self.box
         w, h = r - x, z - y
+        exposed = _exposed(frame, self.box, b, self.side)
+        if (
+            not exposed
+            # A uniformly coloured patch can agree with the mean of a
+            # different shirt. Require vertical contrast on the returning side.
+            or max(max(exposed[c::3]) - min(exposed[c::3]) for c in range(3)) < 55
+            or _error(exposed, self.exposed) > 40
+            or _error(exposed, self.sample[42:63]) < 35
+        ):
+            return False
         return (
             0.05 * w < self.side * (b[0] + b[2] - x - r) / 2 < 0.32 * w
             and 0.65 * w < b[2] - b[0] <= w

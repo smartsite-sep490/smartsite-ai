@@ -1146,7 +1146,9 @@ class IoUPersonTracker:
             and self._iou_threshold == 0.3
         ):
             recovered = self._recover_strips(source_frame, person_detections, assignments)
-            self._recover_pairs(source_frame, person_detections, assignments, recovered)
+            self._recover_pairs(
+                source_frame, person_detections, assignments, recovered, display_only, prior_boxes
+            )
         else:
             self._strips = ()
             self._pairs = ()
@@ -1244,6 +1246,8 @@ class IoUPersonTracker:
         people: tuple[NormalizedDetection, ...],
         assigned: dict[int, int],
         recovered: dict[int, int],
+        display_only: set[int],
+        prior_boxes: dict[int, NormalizedBoundingBox],
     ) -> None:
         boxes = [pixels(frame, p.bounding_box) for p in people]
 
@@ -1257,6 +1261,10 @@ class IoUPersonTracker:
 
         keep = []
         for trace in self._pairs:
+            # Do not append a split or third arrival to a composite segment,
+            # even when the proposed pair fails the recovery checks below.
+            if trace.missed:
+                display_only.add(trace.front)
             if trace.back in assigned or trace.back in recovered.values():
                 continue
             near = overlaps(trace.box)
@@ -1264,7 +1272,13 @@ class IoUPersonTracker:
             if len(strong) != 1:
                 continue
             i = strong[0]
+            if set(overlaps(boxes[i])) != set(near) or set(overlaps(trace.rear)).difference(near):
+                continue
             if len(near) == 1 and assigned.get(trace.front) == i and trace.missed < 3:
+                # A composite can contain evidence from either person even
+                # when ordinary IoU keeps the foreground ID. Bound its evidence
+                # to this sample, including when visual continuation fails.
+                display_only.add(trace.front)
                 advanced = trace.advance(frame, boxes[i])
                 if advanced:
                     keep.append(advanced)
@@ -1280,9 +1294,26 @@ class IoUPersonTracker:
                 if (
                     0.25 <= people[j].confidence < 0.5
                     and (confirmed := trace.advance(frame, boxes[i]))
-                    and confirmed.fits(boxes[j])
+                    and confirmed.fits(frame, boxes[j])
+                    and not any(
+                        tid not in (trace.front, trace.back) and j in overlaps(pixels(frame, other))
+                        for tid, other in prior_boxes.items()
+                    )
+                    and not any(
+                        track.track_id not in (trace.front, trace.back)
+                        and j in overlaps(pixels(frame, track.detection.bounding_box))
+                        for track in (*self._hidden, *self._dormant)
+                    )
+                    and not any(
+                        other.owner not in (trace.front, trace.back) and j in overlaps(other.box)
+                        for other in self._strips
+                    )
+                    and not any(
+                        other is not trace and j in overlaps(other.rear) for other in self._pairs
+                    )
                     and set(overlaps(boxes[j])) == set(near)
                 ):
+                    display_only.update((trace.front, trace.back))
                     if trace.front not in assigned:
                         recovered[i] = trace.front
                     recovered[j] = trace.back
@@ -1306,6 +1337,8 @@ class IoUPersonTracker:
             if seed:
                 keep.append(seed)
         self._pairs = tuple(keep)
+        if recovered:
+            self._strips = tuple(z for z in self._strips if z.owner not in recovered.values())
 
     def _recover_strips(
         self,

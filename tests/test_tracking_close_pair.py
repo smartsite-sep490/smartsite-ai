@@ -2083,7 +2083,9 @@ def test_adjacent_strip_needs_stable_geometry_and_independent_neighbour(fault):
     people = (detection("person", target, 0.92), detection("person", B, 0.95))
     if fault == "competing":
         people += (people[0],)
-    result = tracker._recover_strips(frame, people, {} if fault == "no_peer" else {2: 1})
+    result = tracker._recover_strips(
+        frame, people, {} if fault == "no_peer" else {2: 1}, prior_boxes={}, incoming=()
+    )
     assert result == ({0: 1} if fault is None else {})
 
 
@@ -2113,6 +2115,15 @@ def test_unambiguous_overlap_does_not_carry_an_id_to_a_replacement(change):
 )
 @pytest.mark.parametrize("weak_seed", [False, True])
 def test_small_person_returns_beside_moving_foreground(gap, fault, weak_seed):
+    check_moving_edge(gap, fault, weak_seed)
+
+
+@pytest.mark.parametrize("fault", ["rival", "shirt", "brown", "wall_gap"])
+def test_weak_anchor_rejects_background_and_competitors(fault):
+    check_moving_edge(2, fault, True)
+
+
+def check_moving_edge(gap, fault, weak_seed):
     tracker = IoUPersonTracker(require_motion_after_dropout=True)
     exposed = 34 if weak_seed else 23
     segments = []
@@ -2132,6 +2143,8 @@ def test_small_person_returns_beside_moving_foreground(gap, fault, weak_seed):
             boxes.append(target)
         if returning and fault == "second_candidate":
             boxes.append(((x - 5) / 640, 0.4, (x + 43) / 640, 0.625))
+        if fault == "rival" and k == 3:
+            boxes.append((112 / 640, 0.4, 168 / 640, 0.625))
         if fault == "reverse":
             boxes.reverse()
         b = batch(
@@ -2151,6 +2164,13 @@ def test_small_person_returns_beside_moving_foreground(gap, fault, weak_seed):
             if (fault == "replacement" and returning) or (fault == "lost_texture" and k == 3):
                 color = b"\x12\xbb\x11"
             pixels[start : start + exposed * 3] = color * exposed
+            if fault in ("shirt", "brown") or (fault == "wall_gap" and k > 2):
+                color = bytes([30] * 3)
+                if returning and fault == "shirt" and 216 <= y <= 235:
+                    color = RED
+                if returning and fault == "brown":
+                    color = bytes([30, 45, 55])
+                pixels[start : start + 3 * exposed] = bytes([220] * 3) * 20 + color * (exposed - 20)
         frame = FrameEnvelope(
             stream_id=b.stream_id,
             session_id=b.session_id,

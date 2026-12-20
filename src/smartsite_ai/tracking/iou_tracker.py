@@ -1151,7 +1151,9 @@ class IoUPersonTracker:
             and self._max_missed_frames == 2
             and self._iou_threshold == 0.3
         ):
-            recovered = self._recover_strips(source_frame, person_detections, assignments)
+            recovered = self._recover_strips(
+                source_frame, person_detections, assignments, prior_boxes, (*hidden, *dormant)
+            )
             self._recover_pairs(
                 source_frame,
                 person_detections,
@@ -1360,6 +1362,8 @@ class IoUPersonTracker:
         frame: FrameEnvelope,
         people: tuple[NormalizedDetection, ...],
         assigned: dict[int, int],
+        prior_boxes: dict[int, NormalizedBoundingBox],
+        incoming: tuple[_MutableTrack, ...],
     ) -> dict[int, int]:
         """Resolve only unclaimed boxes. A return always starts fresh evidence."""
         boxes = [pixels(frame, p.bounding_box) for p in people]
@@ -1400,6 +1404,15 @@ class IoUPersonTracker:
                 continue
             trace = projected
             left, top, end, base = trace.box
+            # An overlapping rival can disappear before the sole box returns.
+            if trace.weak_anchor and (
+                any(trace.rival(frame, tid, box) for tid, box in prior_boxes.items())
+                or any(
+                    trace.rival(frame, t.track_id, t.detection.bounding_box)
+                    for t in (*incoming, *self._hidden, *self._dormant)
+                )
+            ):
+                continue
             nearby = [
                 i
                 for i, (x, y, right, bottom) in enumerate(boxes)
@@ -1567,7 +1580,13 @@ class IoUPersonTracker:
                     continue
                 peers = frozenset({anchor[0]})
             seed = StripTrace.start(
-                frame, tid, boxes[i], boxes[:i] + boxes[i + 1 :], peers, anchor=anchor
+                frame,
+                tid,
+                boxes[i],
+                boxes[:i] + boxes[i + 1 :],
+                peers,
+                anchor=anchor,
+                weak_anchor=weak_seed,
             )
             if seed:
                 keep.append(seed)

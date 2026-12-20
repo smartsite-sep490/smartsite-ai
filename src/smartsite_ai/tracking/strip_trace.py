@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from statistics import median
 
 from smartsite_ai.inference.models import NormalizedBoundingBox
 from smartsite_ai.ingestion.envelope import FrameEnvelope
@@ -47,6 +48,14 @@ class StripTrace:
     anchor: tuple[int, int, int] | None = None
 
     lower_only: bool = False
+    weak_anchor: bool = False
+
+    def rival(self, frame: FrameEnvelope, tid: int, box: NormalizedBoundingBox) -> bool:
+        if tid == self.owner or tid in self.peers:
+            return False
+        left, top, end, base = self.box
+        x, y, r, b = pixels(frame, box)
+        return x < end and r > left and y < base and b > top
 
     def project_edge(self, assigned: dict[int, int], boxes: list[Rect]) -> "StripTrace | None":
         if self.anchor is None:
@@ -76,6 +85,7 @@ class StripTrace:
         anchor: tuple[int, int, int] | None = None,
         lower_only: bool = False,
         narrow_edge: bool = False,
+        weak_anchor: bool = False,
     ) -> "StripTrace | None":
         left, top, end, base = box
         w, h = end - left, base - top
@@ -120,6 +130,7 @@ class StripTrace:
             tuple(points),
             anchor=anchor,
             lower_only=lower_only,
+            weak_anchor=weak_anchor,
         )
 
     def follow(
@@ -183,11 +194,11 @@ class StripTrace:
                 score = total / count + abs(a) + abs(j)
                 if (best is None or score < best[0]) and _distinctive(matches):
                     best = score, dx, dy
-        if best is None and target and self.recent and not self.lower_only:
+        if best is None and target and self.recent and not self.lower_only and not self.weak_anchor:
             return self._confirm_return(frame, others, target, sx, sy)
         if best is None:
             return None
-        if target:
+        if target and not self.weak_anchor:
             # The caller only needs confirmation. Do not seed from the return.
             return self
         recent = []
@@ -196,6 +207,10 @@ class StripTrace:
             if 0 <= u < frame.width and 0 <= v < frame.height and not _blocked(u, v, others):
                 i = 3 * (v * frame.width + u)
                 recent.append((x, y, data[i], data[i + 1], data[i + 2]))
+        if self.weak_anchor and not self._vertical_support(recent):
+            return None
+        if target:
+            return self
         return replace(
             self,
             at=frame.captured_at,
@@ -204,6 +219,30 @@ class StripTrace:
             dx=best[1],
             dy=best[2],
             missed=self.missed + 1,
+        )
+
+    def _vertical_support(self, current: list[Point]) -> bool:
+        """Reject uniform bodies next to bright static vertical edges."""
+        left, top, right, bottom = self.box
+        mid = top + (bottom - top) // 2
+
+        def profile(points: tuple[Point, ...] | list[Point]) -> list[float] | None:
+            core = [p for p in points if (right - left) <= 4 * (p[0] - left) <= 3 * (right - left)]
+            upper = [p for p in core if p[1] < mid]
+            lower = [p for p in core if p[1] >= mid]
+            if min(len(upper), len(lower)) < 9:
+                return None
+            return [median(p[c] for p in row) for row in (upper, lower) for c in (2, 3, 4)]
+
+        ref = profile(self.points)
+        now = profile(current)
+        if not ref or not now:
+            return False
+        if any(abs(a - b) > 10 for a, b in zip(ref, now, strict=True)):
+            return False
+        return any(
+            abs(ref[c] - ref[c + 3]) >= 5 and (ref[c] - ref[c + 3]) * (now[c] - now[c + 3]) >= 25
+            for c in range(3)
         )
 
     def _confirm_return(

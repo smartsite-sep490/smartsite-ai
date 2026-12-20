@@ -2236,3 +2236,56 @@ def test_lower_strip_only_restores_stable_display_with_unbroken_evidence(gap, fa
             assert segments.isdisjoint(
                 s.segment_id for s in result.subject_segments if s.track_id == original
             )
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize(
+    "fault", [None, "replacement", "flat", "ambiguous", "late", "miss", "inner"]
+)
+def test_nested_crop_collapse_needs_an_independent_visual_winner(reverse, fault):
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    outer = (0.3, 0.1, 0.55, 0.9)
+    inner = (0.34, 0.12, 0.51, 0.89)
+    first = [(outer, 0.85), (inner, 0.8 if fault == "ambiguous" else 0.41)]
+    if reverse:
+        first.reverse()
+    for k in range(3 if fault == "miss" else 2):
+        choices = (
+            first if not k else [(inner if fault == "inner" else (0.3, 0.1, 0.533, 0.9), 0.84)]
+        )
+        if fault == "miss" and k == 1:
+            choices = []
+        b = batch(k, *(detection("person", box, score) for box, score in choices))
+        b = b.model_copy(
+            update={
+                "captured_at": batch(0).captured_at
+                + timedelta(milliseconds=(125 if fault == "late" else 33) * k)
+            }
+        )
+        pixels = bytearray(640 * 480 * 3)
+        for x in range(192, 352):
+            stripe = int((x - 192) * 12 / (160 if not k else 149))
+            val = 90 if fault == "flat" else (stripe * 73) % 240
+            if fault == "replacement" and k:
+                val = 255 - val
+            for c in range(3):
+                pixels[x * 3 + c :: 1920] = bytes([val]) * 480
+        frame = FrameEnvelope(
+            stream_id=b.stream_id,
+            session_id=b.session_id,
+            camera_external_id=b.camera_external_id,
+            captured_at=b.captured_at,
+            width=640,
+            height=480,
+            sequence_number=k,
+            payload=bytes(pixels),
+        )
+        result = tracker.update(b, source_frame=frame)
+        if k == 0:
+            assert len(result.persons) == 2
+            original = next(p.track_id for p in result.persons if p.detection.confidence > 0.82)
+            segments = {s.segment_id for s in result.subject_segments}
+        elif choices:
+            assert (result.persons[0].track_id == original) == (fault is None)
+            if fault is None:
+                assert segments.isdisjoint(s.segment_id for s in result.subject_segments)

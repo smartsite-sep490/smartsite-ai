@@ -245,6 +245,21 @@ _FLANK_STRIPS = tuple(
 )
 
 
+def _texture_score(left: tuple[int, ...], right: tuple[int, ...]) -> float:
+    # Centre each colour channel to reject uniform clothing of the same colour.
+    xx = xy = yy = 0.0
+    for channel in range(3):
+        a, b = left[channel::3], right[channel::3]
+        m, n = sum(a) / len(a), sum(b) / len(b)
+        for u, v in zip(a, b, strict=True):
+            xx += (u - m) ** 2
+            yy += (v - n) ** 2
+            xy += (u - m) * (v - n)
+    if min(xx, yy) < len(left) * 20**2:
+        return 0.0
+    return xy / (xx * yy) ** 0.5
+
+
 def _flanks(frame: FrameEnvelope, box: NormalizedBoundingBox) -> tuple[int, ...]:
     """Transient colour bands on both sides of the torso, without retaining pixels."""
     width = (box.x2 - box.x1) * frame.width
@@ -480,6 +495,7 @@ class _MutableTrack:
     upper: tuple[int, ...] = field(default=(), repr=False)
     lower: tuple[int, ...] = field(default=(), repr=False)
     flanks: tuple[int, ...] = field(default=(), repr=False)
+    initial_texture: tuple[int, ...] = field(default=(), repr=False)
     # Indices only. Never persist a crop or carry evidence across a missed frame.
     prior_points: tuple[int, ...] = ()
     rows: tuple[int, ...] = field(default=(), repr=False)
@@ -718,6 +734,7 @@ class IoUPersonTracker:
                 track.shirt = ()
                 track.lower = ()
                 track.upper = ()
+                track.initial_texture = ()
                 track.flanks = ()
                 track.prior_points = ()
                 track.rows = ()
@@ -978,6 +995,7 @@ class IoUPersonTracker:
 
             if track.missed_frames:
                 track.motion = ()
+            track.initial_texture = ()
             previous_flanks = track.flanks
             previous_score = track.detection.confidence
             track.detection = person_detections[detection_index]
@@ -1127,6 +1145,16 @@ class IoUPersonTracker:
             self._tracks[track_id] = _MutableTrack(
                 track_id=track_id,
                 detection=detection,
+                initial_texture=_flanks(source_frame, detection.bounding_box)
+                if visual_pairs
+                and source_frame
+                and self._require_motion_after_dropout
+                and any(
+                    j != detection_index
+                    and bounding_box_iou(detection.bounding_box, p.bounding_box) >= 0.5
+                    for j, p in enumerate(person_detections)
+                )
+                else (),
                 shirt=shirts[detection_index],
                 confirmation_streak=1,
                 confirmed=self._confirmation_frames == 1,
@@ -3255,6 +3283,46 @@ class IoUPersonTracker:
                 break
         return kept
 
+    def _nested_return(
+        self, frame: FrameEnvelope, group: set[int], detection: NormalizedDetection
+    ) -> tuple[bool, int | None]:
+        """Resolve a dominant box and a weaker inner crop collapsing to one.
+
+        Only the display ID can persist. A colour match at the centre alone
+        must not rescue a replacement when both silhouettes are plausible.
+        """
+        outer, inner = sorted(
+            (self._tracks[t] for t in group), key=lambda t: t.detection.bounding_box.x1
+        )
+        a, b = outer.detection.bounding_box, inner.detection.bounding_box
+        current = detection.bounding_box
+        if not (
+            outer.detection.confidence >= 0.75
+            and bounding_box_iou(a, b) >= 0.5
+            and detection.confidence >= 0.75
+            and a.x1 < b.x1 < b.x2 < a.x2
+            and abs(a.y1 - b.y1) <= 0.08 * (a.y2 - a.y1)
+            and abs(a.y2 - b.y2) <= 0.08 * (a.y2 - a.y1)
+            and bounding_box_iou(a, current) >= 0.9
+            and bounding_box_iou(b, current) <= 0.75
+            and all(
+                not t.missed_frames
+                and len(t.history) == 1
+                and 0 < (frame.captured_at - t.history[0][0]).total_seconds() <= 0.05
+                for t in (outer, inner)
+            )
+        ):
+            return False, None
+        if inner.detection.confidence >= 0.45:
+            return True, None
+        now = _flanks(frame, current)
+        if not now or not outer.initial_texture or not inner.initial_texture:
+            return True, None
+        score = _texture_score(outer.initial_texture, now)
+        if score >= 0.75 and score - _texture_score(inner.initial_texture, now) >= 0.15:
+            return True, outer.track_id
+        return True, None
+
     def _close_groups(
         self,
         batch: DetectionBatch,
@@ -3291,6 +3359,19 @@ class IoUPersonTracker:
         for group, indexes in self._components(edges, owners):
             if not group.intersection(retired):
                 continue
+            if (
+                self._require_motion_after_dropout
+                and frame
+                and len(group) == 2
+                and len(indexes) == 1
+            ):
+                idx = next(iter(indexes))
+                handled, winner = self._nested_return(frame, group, people[idx])
+                if handled:
+                    if winner is not None:
+                        display_only.add(winner)
+                        result[winner] = idx
+                    continue
             self._retain_foreground(batch, people, shirts, group, indexes, edges, result)
             if (
                 self._require_motion_after_dropout

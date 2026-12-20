@@ -13,6 +13,7 @@ from email.parser import BytesParser
 from email.policy import default as email_policy
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import httpx
@@ -861,10 +862,11 @@ async def test_cancel_reconciles_shielded_enqueue_before_rolling_back_uncommitte
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("predecessor_wait_seconds", [1.10, 0.35, 0.15])
+@pytest.mark.parametrize("predecessor_wait_seconds", [1.10, 0.50, 0.35, 0.15])
 async def test_staging_timeout_rollback_and_queued_lease_bounded_by_credential(
     tmp_path: Path,
     predecessor_wait_seconds: float,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     bundle, template, ctx, cred, scope, outbox, publisher = _tracked_setup(tmp_path, evidence=False)
     store = RegionConfigurationStore(allow_policy_v2=True)
@@ -973,6 +975,11 @@ async def test_staging_timeout_rollback_and_queued_lease_bounded_by_credential(
         tracked_result_poll_interval=timedelta(milliseconds=140),
         tracked_initial_result_delay=timedelta(milliseconds=140),
     )
+    # Exercise the lease extension explicitly. The previous 350 + 700 ms
+    # window left little scheduling margin for SQLite and five 140 ms polls.
+    # The first wait still expires before the earliest possible receipt.
+    pending_probe = AsyncMock(wraps=outbox2.pending_predecessor_seconds)
+    monkeypatch.setattr(outbox2, "pending_predecessor_seconds", pending_probe)
     seals2: dict[str, dict] = {}
     first_seen2: dict[str, float] = {}
 
@@ -1042,6 +1049,8 @@ async def test_staging_timeout_rollback_and_queued_lease_bounded_by_credential(
         res = await asyncio.wait_for(worker2.run(), timeout=8.0)
     assert res.frames_processed == 4
     assert res.events_enqueued == 4
+    if predecessor_wait_seconds < seal_delay_seconds:
+        pending_probe.assert_awaited()
     assert not await outbox2.has_pending_tracked_frame(cred)
 
 

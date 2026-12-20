@@ -53,6 +53,7 @@ from smartsite_ai.ingestion.browser_uplink import (
 from smartsite_ai.ingestion.config import StreamConfig
 from smartsite_ai.ingestion.envelope import FrameEnvelope
 from smartsite_ai.ingestion.opencv_source import OpenCvFrameSource
+from smartsite_ai.ingestion.rtsp_probe import multi_camera_probe
 from smartsite_ai.ingestion.source import SourceTransientTransportError
 from smartsite_ai.integrations.backend_client import (
     BackendClient,
@@ -184,6 +185,7 @@ async def run_manifest(
     source_control_profile: Path | None = None,
     warm: WarmResources | None = None,
     check_only: bool = False,
+    _dedicated_cli: bool = False,
     report_callback: Callable[[dict[str, object]], None] | None = None,
 ) -> int:
     if report_callback is not None and not callable(report_callback):
@@ -201,6 +203,7 @@ async def run_manifest(
             source_control_profile=source_control_profile,
             warm=warm,
             check_only=check_only,
+            _dedicated_cli=_dedicated_cli,
         )
     except Exception as exc:
         if report_callback is not None:
@@ -263,6 +266,7 @@ async def _run_manifest_report(
     source_control_profile: Path | None = None,
     warm: WarmResources | None = None,
     check_only: bool = False,
+    _dedicated_cli: bool = False,
 ) -> RuntimeReport:
     if check_only and (preview_port is not None or source_control_profile is not None):
         raise CameraRuntimeError("Check mode cannot start preview or bind a source-control child")
@@ -779,7 +783,12 @@ async def _run_manifest_report(
             preview_options["renewal"] = warm.preview
         if runtime_settings.preview_object_overlay_v2:
             preview_options["allow_overlay_v2"] = True
-        with inference_execution():
+        with ExitStack() as runtime_context:
+            if _dedicated_cli and not check_only:
+                runtime_context.enter_context(
+                    multi_camera_probe([camera.source_config for camera in bound.cameras])
+                )
+            runtime_context.enter_context(inference_execution())
             if check_only:
                 report = await execute_runtime(
                     plan,
@@ -806,10 +815,12 @@ async def _run_manifest_report(
     return report
 
 
-def run(argv: list[str] | None = None) -> int:
+def run(argv: list[str] | None = None, *, _dedicated_cli: bool = False) -> int:
     args = build_parser().parse_args(argv)
     preview_options = {} if args.preview_port is None else {"preview_port": args.preview_port}
     resume_options = {"require_resume_manifest": True} if args.require_resume_manifest else {}
+    if _dedicated_cli:
+        resume_options["_dedicated_cli"] = True
     if args.browser_reader_assignment_file is not None:
         resume_options["browser_reader_assignment_file"] = args.browser_reader_assignment_file
     if args.check:
@@ -862,7 +873,7 @@ def run(argv: list[str] | None = None) -> int:
 
 
 def main() -> None:
-    raise SystemExit(run())
+    raise SystemExit(run(_dedicated_cli=True))
 
 
 if __name__ == "__main__":

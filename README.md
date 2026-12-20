@@ -579,6 +579,41 @@ uv run --frozen --extra cuda126 smartsite-ai-camera-runtime `
   --manifest 'C:\SmartSiteData\config\camera-runtime.json'
 ```
 
+### MF05 camera continuity during detector outages
+
+Video and setup snapshots run on a dedicated single encoder per camera.
+The latest-frame queue fences source changes. A slow optional overlay lookup
+shares a 25 ms budget with the other overlay lookups for that iteration.
+A frame from a retired session cannot refresh the current setup snapshot.
+
+For a synthetic RTSP check, use a disposable vision environment with PyAV,
+numpy and OpenCV installed. Run `python scripts/rtsp_preview_soak.py 120`
+and `python scripts/rtsp_preview_soak.py --stall`. The script binds to
+loopback and generates H.264 locally. It never reads camera credentials.
+With two sources, require first images within 5 seconds, gaps at most 2
+seconds, advancing sequence numbers, bounded drops in the unconsumed AI
+queue and a matching setup snapshot. The stall check requires a new session.
+Use `python scripts/rtsp_preview_soak.py --isolation` to interrupt one
+source while two other cameras keep sending frames. The test rejects a stale
+session reappearing after expiry and requires an updated setup image on the
+replacement session. It measures JPEG delivery with no inference consumer.
+
+The dedicated `smartsite-ai-camera-runtime` command applies a 500 ms analysis
+budget and a 32 KiB FFmpeg probe size when all sources are live RTSP and at
+least two share a process. OpenCV can serialize camera opens. The preset
+prefers TCP and preserves fallback. Single cameras, mixed sources, embedded
+callers, check mode and explicit FFmpeg options keep their probe settings.
+For streams that need longer probing, set `SMARTSITE_AI_FAST_RTSP_PROBE=0`
+for the dedicated command. This also enables a baseline run of the soak.
+
+On OpenCV builds with FFmpeg timeout support, live RTSP opens request a
+5 s timeout and reads request 3 s. Ignore decoded frames arriving after
+the read budget, including buffered frames returned by a stalled source.
+An empty read can retry within the budget. Reopening starts a new session.
+Camera I/O uses one serial executor per live source and drains in-flight
+native work before releasing the capture. These limits do not guarantee
+an end-to-end recovery time on every decoder or network.
+
 ### Source probe
 
 `smartsite-ai-source-probe` checks one video or camera source before the runtime opens a model.

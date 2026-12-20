@@ -2,10 +2,11 @@
 
 import asyncio
 import json
+import logging
 import math
 import secrets
 from collections import deque
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import suppress
 from datetime import datetime
 from typing import Annotated, Any, Never
@@ -19,6 +20,8 @@ from starlette.types import Message, Receive, Scope, Send
 from smartsite_ai.runtime.analysis_preview import MAX_OVERLAY_METADATA_BYTES
 from smartsite_ai.runtime.media_preview import CameraPreviewObserver
 
+_LOGGER = logging.getLogger(__name__)
+_OVERLAY_BUDGET_SECONDS = 0.025
 _HEADERS = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
@@ -234,6 +237,13 @@ def camera_media_router(
                 sent_raw_by_seq.clear()
                 sent_raw_order.clear()
 
+            def session_still_current(session_id: str | None) -> bool:
+                # A send or an awaited analysis lookup can span a source handoff.
+                if session_id is None or observers.get(observer.camera_external_id) is not observer:
+                    return False
+                current = observer.latest()
+                return current is not None and current["sessionId"] == session_id
+
             def prepare_media_v2(media_payload: dict[str, Any]) -> bytes | None:
                 nonlocal last_media_seq, last_media_captured_at, previous_media
                 m_session = str(media_payload["sessionId"])
@@ -268,13 +278,41 @@ def camera_media_router(
                     and metadata.get("sourceKind") == "LIVE"
                     and metadata.get("cameraExternalId") == observer.camera_external_id
                     and metadata.get("sessionId") == active_session
+                    # Reject late results before a timestamp mismatch can
+                    # invalidate the replacement session's shared cache.
+                    and session_still_current(active_session)
                 )
+
+            lookup_warned = False
+
+            async def optional_metadata[**P](
+                lookup: Callable[P, Awaitable[dict[str, Any] | None]],
+                /,
+                *args: P.args,
+                **kwargs: P.kwargs,
+            ) -> dict[str, Any] | None:
+                nonlocal lookup_warned
+                if loop.time() >= overlay_deadline:
+                    return None
+                try:
+                    async with asyncio.timeout_at(overlay_deadline):
+                        return await lookup(*args, **kwargs)
+                except (MemoryError, RuntimeError, OSError) as exc:
+                    if not lookup_warned:
+                        _LOGGER.warning(
+                            "Overlay unavailable, continuing video camera=%s reason=%s",
+                            observer.camera_external_id,
+                            type(exc).__name__,
+                        )
+                        lookup_warned = True
+                    return None
 
             async def next_tracked_v2() -> bytes | None:
                 nonlocal last_tracked_seq, last_tracked_captured_at
                 if analysis is None or active_session is None:
                     return None
-                tracked_meta = await analysis.latest_tracked_metadata_v2(
+                tracked_meta = await optional_metadata(
+                    analysis.latest_tracked_metadata_v2,
                     expected_session_id=active_session,
                     after_sequence=last_tracked_seq,
                     max_sequence=last_media_seq,
@@ -306,11 +344,7 @@ def camera_media_router(
                 tracked_line = (
                     json.dumps(tracked_meta, separators=(",", ":"), ensure_ascii=False) + "\n"
                 ).encode("utf-8")
-                if (
-                    len(tracked_line) - 1 <= MAX_OVERLAY_METADATA_BYTES
-                    and observers.get(observer.camera_external_id) is observer
-                    and observer.latest() is not None
-                ):
+                if len(tracked_line) - 1 <= MAX_OVERLAY_METADATA_BYTES:
                     last_tracked_seq = tracked_seq
                     last_tracked_captured_at = tracked_cap
                     return tracked_line
@@ -321,7 +355,8 @@ def camera_media_router(
                 if analysis is None or active_session is None:
                     return None
                 min_prelim_after = max(last_prelim_seq, last_tracked_seq)
-                prelim_meta = await analysis.latest_preliminary_metadata_v2(
+                prelim_meta = await optional_metadata(
+                    analysis.latest_preliminary_metadata_v2,
                     expected_session_id=active_session,
                     after_sequence=min_prelim_after,
                     max_sequence=last_media_seq,
@@ -348,11 +383,7 @@ def camera_media_router(
                 prelim_line = (
                     json.dumps(prelim_meta, separators=(",", ":"), ensure_ascii=False) + "\n"
                 ).encode("utf-8")
-                if (
-                    len(prelim_line) - 1 <= MAX_OVERLAY_METADATA_BYTES
-                    and observers.get(observer.camera_external_id) is observer
-                    and observer.latest() is not None
-                ):
+                if len(prelim_line) - 1 <= MAX_OVERLAY_METADATA_BYTES:
                     last_prelim_seq = prelim_seq
                     last_prelim_captured_at = prelim_cap
                     return prelim_line
@@ -360,11 +391,19 @@ def camera_media_router(
 
             try:
                 while (remaining := deadline - loop.time()) > 0:
+                    # Buffered, tracked and preliminary lookups share one budget per poll.
+                    overlay_deadline = min(deadline, loop.time() + _OVERLAY_BUDGET_SECONDS)
                     wakeup.clear()
                     if observers.get(observer.camera_external_id) is not observer:
                         return
                     frame = observer.latest()
                     if frame is None:
+                        if observer.switching_session():
+                            # Never replay prior pixels or end an active stream just
+                            # because the replacement JPEG is still being encoded.
+                            with suppress(TimeoutError):
+                                await asyncio.wait_for(wakeup.wait(), timeout=min(0.05, remaining))
+                            continue
                         return
                     media_session = frame["sessionId"]
                     media_seq_str = frame["sequenceNumber"]
@@ -392,6 +431,8 @@ def camera_media_router(
                             if eff_last_seq < target_seq < media_seq and (
                                 media_session != active_session or target_seq not in sent_raw_by_seq
                             ):
+                                if observers.get(observer.camera_external_id) is not observer:
+                                    return
                                 paired_raw = observer.encoded_frame_for(media_session, target_seq)
                                 if paired_raw is not None:
                                     paired_line = prepare_media_v2(paired_raw)
@@ -408,6 +449,8 @@ def camera_media_router(
                                                 prelim_line = await next_prelim_v2()
                                                 if prelim_line is not None:
                                                     yield prelim_line
+                        if not session_still_current(media_session):
+                            continue
                         if identity != previous_media:
                             raw_line = prepare_media_v2(frame)
                             if raw_line is not None:
@@ -436,7 +479,8 @@ def camera_media_router(
                             and analysis is not None
                             and active_session is not None
                         ):
-                            metadata = await analysis.latest_metadata(
+                            metadata = await optional_metadata(
+                                analysis.latest_metadata,
                                 expected_session_id=active_session,
                                 after_sequence=last_metadata_seq,
                                 max_sequence=last_media_seq,
@@ -449,6 +493,7 @@ def camera_media_router(
                                 and metadata.get("sourceKind") == "LIVE"
                                 and metadata.get("cameraExternalId") == observer.camera_external_id
                                 and metadata.get("sessionId") == active_session
+                                and session_still_current(active_session)
                             ):
                                 meta_seq = int(metadata["sequenceNumber"])
                                 if last_metadata_seq < meta_seq <= last_media_seq:
@@ -458,11 +503,7 @@ def camera_media_router(
                                         )
                                         + "\n"
                                     ).encode("utf-8")
-                                    if (
-                                        len(line) - 1 <= MAX_OVERLAY_METADATA_BYTES
-                                        and observers.get(observer.camera_external_id) is observer
-                                        and observer.latest() is not None
-                                    ):
+                                    if len(line) - 1 <= MAX_OVERLAY_METADATA_BYTES:
                                         yield line
                                         last_metadata_seq = meta_seq
                     remaining = deadline - loop.time()

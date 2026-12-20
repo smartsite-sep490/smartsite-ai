@@ -237,7 +237,13 @@ async def run_with_camera_preview(
         finally:
             try:
                 if server_task is not None and not retained:
-                    await _finish_cleanup(server_task)
+                    # A stalled startup never reaches the loop that observes should_exit.
+                    # Drain its cancellation without masking the original timeout.
+                    if server is not None and not server.started and not server_task.done():
+                        server_task.cancel()
+                        await _finish_cleanup(asyncio.gather(server_task, return_exceptions=True))
+                    else:
+                        await _finish_cleanup(server_task)
             finally:
                 if not retained:
                     listener.close()

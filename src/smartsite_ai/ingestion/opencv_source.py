@@ -317,6 +317,10 @@ class OpenCvFrameSource:
                     raise SourceReadError(
                         f"OpenCV failed to read frame: {type(exc).__name__}"
                     ) from exc
+                # FFmpeg can return buffered pixels even after a socket timeout.
+                # Never timestamp those pixels as a fresh preview or AI frame.
+                if deadline is not None and self._monotonic_clock() >= deadline:
+                    return None
                 if ok and frame is not None:
                     break
                 # A full native timeout is a disconnect, not a transient empty frame.
@@ -326,6 +330,8 @@ class OpenCvFrameSource:
                     return None
                 # Cancellable, bounded wait under the existing read/close lock.
                 await self._sleeper(self._live_read_retry_delay)
+                if deadline is not None and self._monotonic_clock() >= deadline:
+                    return None
 
             pos_msec: float | None = None
             if not self.config.is_live:

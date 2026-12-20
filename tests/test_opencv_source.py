@@ -230,6 +230,38 @@ def test_connect_failure_releases_capture_and_masks_credentials(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("elapsed, buffered", [(2.95, False), (3.03, True)])
+async def test_rtsp_read_budget_covers_retry_delay_and_buffered_pixels(
+    monkeypatch, elapsed, buffered
+):
+    from smartsite_ai.ingestion.opencv_source import OpenCvFrameSource
+
+    clock = FakeMonotonic()
+
+    class TimedOutDecoder(FakeCapture):
+        def read(self):
+            clock.value += elapsed
+            return super().read()
+
+    capture = TimedOutDecoder(
+        frames=[make_bgr_frame(8, 8) if buffered else None, make_bgr_frame(8, 8)]
+    )
+    install_fake_cv2(monkeypatch, FakeCv2(lambda _: capture))
+    source = OpenCvFrameSource(
+        make_config().model_copy(update={"is_live": True}),
+        live_read_attempts=3,
+        monotonic_clock=clock,
+        sleeper=clock.sleep,
+    )
+    try:
+        await source.connect()
+        assert await source.read_frame() is None
+        assert capture.read_calls == 1
+    finally:
+        await source.close()
+
+
+@pytest.mark.anyio
 async def test_close_waits_for_an_in_flight_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

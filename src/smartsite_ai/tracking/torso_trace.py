@@ -1,6 +1,7 @@
 """Short, local visual continuity for isolated people during detector gaps. No new boxes."""
 
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 
 from smartsite_ai.inference.models import NormalizedBoundingBox
 from smartsite_ai.ingestion.envelope import FrameEnvelope
@@ -63,6 +64,43 @@ class TorsoTrace:
     bands: tuple[int, ...] = field(default=(), repr=False)
 
     medium: bool = False
+    drift: tuple[datetime, float] | None = None
+
+    @classmethod
+    def moving(
+        cls, frame: FrameEnvelope, history: tuple[tuple[datetime, NormalizedBoundingBox], ...]
+    ) -> "TorsoTrace | None":
+        """Short fallback for narrow silhouettes with poor background contrast."""
+        (ta, a), (tb, b), (tc, c) = history
+        dt = (tc - tb).total_seconds()
+        if not 0 < dt <= 0.05 or not 0.85 * dt <= (tb - ta).total_seconds() <= 1.15 * dt:
+            return None
+        w = round((c.x2 - c.x1) * frame.width)
+        h = round((c.y2 - c.y1) * frame.height)
+        if not 16 <= w <= 0.4 * h or not 64 <= h <= 0.15 * frame.height:
+            return None
+        if any(
+            not 0.75 * w <= (r.x2 - r.x1) * frame.width <= 1.25 * w
+            or abs(r.y1 - c.y1) * frame.height > 0.10 * h
+            for r in (a, b)
+        ):
+            return None
+        xa, xb, xc = [(r.x1 + r.x2) * frame.width / 2 for r in (a, b, c)]
+        step = (xc - xa) / 2
+        if not 0.1 * w <= abs(step) <= 0.3 * w or abs(xb - xa - step) > 0.05 * w:
+            return None
+        x, y = round(xc), round(c.y1 * frame.height)
+        bands = _bands(frame, x, y, w, h)
+        # A stripe continuing outside the target can be a wall or a railing.
+        if not w <= x < frame.width - w:
+            return None
+        for side in (-1, 1):
+            context = _bands(frame, x + side * (w // 2), y, w, h)
+            if sum(abs(a - b) for a, b in zip(context, bands, strict=True)) < 10 * len(bands):
+                return None
+        if not any(max(bands[k::3]) - min(bands[k::3]) >= 32 for k in range(3)):
+            return None
+        return cls(x, y, w, h, (), bands=bands, drift=(tc, step / dt))
 
     @classmethod
     def start(
@@ -89,6 +127,19 @@ class TorsoTrace:
         return cls(x, y, w, h, ref, bands=_bands(frame, x, y, w, h))
 
     def advance(self, frame: FrameEnvelope) -> "TorsoTrace | None":
+        if self.drift:
+            last, speed = self.drift
+            elapsed = (frame.captured_at - last).total_seconds()
+            x = round(self.x + elapsed * speed)
+            if (
+                not 0 < elapsed <= 0.05
+                or abs(x - self.x) > 0.35 * self.w
+                or not self.w <= x < frame.width - self.w
+            ):
+                return None
+            if not self._consistent_bands(frame, x, self.y, self.w, self.h):
+                return None
+            return replace(self, x=x, drift=(frame.captured_at, speed))
         # Match against the original signal on every sample to prevent gradual drift.
         if self.medium:
             return self if self._consistent_bands(frame, self.x, self.y, self.w, self.h) else None
@@ -125,6 +176,18 @@ class TorsoTrace:
     def _consistent_bands(self, frame: FrameEnvelope, x: int, y: int, w: int, h: int) -> bool:
         current = _bands(frame, x, y, w, h)
         errors = [abs(a - b) for a, b in zip(current, self.bands, strict=True)]
+        if self.drift:
+            # Contrast must survive across rows, even as brightness changes.
+            if max(errors) > 40 or sum(errors) > 22 * len(errors):
+                return False
+            for k in range(3):
+                old, new = self.bands[k::3], current[k::3]
+                if (
+                    max(old) - min(old) >= 32
+                    and new[old.index(max(old))] - new[old.index(min(old))] < 15
+                ):
+                    return False
+            return True
         if not self.medium:
             # The same average shirt colour can conceal reversed stripes.
             return max(errors) <= 40 and sum(errors) <= 20 * len(errors)
@@ -160,7 +223,7 @@ class TorsoTrace:
         )
 
     def near(self, frame: FrameEnvelope, box: NormalizedBoundingBox) -> bool:
-        if self.medium:
+        if self.medium or self.drift:
             # This trace samples only the central 40% of the body. Leave a
             # 15% margin on both sides for motion, never sample a neighbour.
             return (
@@ -189,7 +252,7 @@ class TorsoTrace:
         # Prefer the same row. If clipping shifted the silhouette, allow only
         # the measured detector top as an alternative, never a free row search.
         trace = self.advance(frame)
-        if trace is None and distant and top != self.y:
+        if trace is None and not self.drift and distant and top != self.y:
             trace = replace(self, y=top).advance(frame)
         if trace is None or abs((box.x1 + box.x2) * frame.width / 2 - trace.x) > 0.4 * self.w:
             return None
@@ -197,12 +260,16 @@ class TorsoTrace:
             w = round((box.x2 - box.x1) * frame.width)
             h = round((box.y2 - box.y1) * frame.height)
             x = round((box.x1 + box.x2) * frame.width / 2)
-            if self.medium and not (
+            if (self.medium or self.drift) and not (
                 0.8 * self.w <= w <= 1.2 * self.w and 0.85 * self.h <= h <= 1.15 * self.h
             ):
                 return None
             if not self._consistent_bands(frame, x, top, w, h):
                 return None
+            if self.drift:
+                if abs(x - trace.x) > 0.2 * self.w or abs(top - self.y) > 0.08 * self.h:
+                    return None
+                return replace(trace, x=x, y=top, w=w, h=h)
             if self.medium:
                 # Run the final neighbour veto at the detector's current
                 # position, after checking the old location independently.

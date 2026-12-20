@@ -946,6 +946,14 @@ class IoUPersonTracker:
                         and track.detection.confidence >= 0.5
                     ),
                 )
+                if (
+                    trace is None
+                    and visual_pairs
+                    and self._require_motion_after_dropout
+                    and track.detection.confidence >= 0.25
+                    and self._iou_threshold == 0.3
+                ):
+                    trace = TorsoTrace.moving(source_frame, track.history)
                 if trace and not any(
                     j != detection_index and trace.near(source_frame, d.bounding_box)
                     for j, d in enumerate(person_detections)
@@ -2113,6 +2121,8 @@ class IoUPersonTracker:
             elapsed = (frame.captured_at - track.history[-1][0]).total_seconds()
             # Restrict larger subjects to brief video-rate dropouts. The old
             # torso location and the returning crop must agree independently.
+            if previous.drift and (elapsed > 0.2 or track.missed_frames > 3):
+                continue
             if previous.medium and elapsed > 0.20:
                 continue
             if not 0 < elapsed <= (2.5 if distant else 1.5):
@@ -2126,6 +2136,8 @@ class IoUPersonTracker:
                     self._dormant += (
                         replace(track, trace=advanced, missed_frames=track.missed_frames + 1),
                     )
+                continue
+            if previous.drift and track.missed_frames < 2:
                 continue
             if len(nearby) != 1 or nearby[0] in assignments.values():
                 continue
@@ -2155,7 +2167,9 @@ class IoUPersonTracker:
             ):
                 continue
             if any(
-                trace.near(frame, t.detection.bounding_box) for t in self._tracks.values()
+                trace.near(frame, t.detection.bounding_box)
+                for tid, t in self._tracks.items()
+                if not previous.drift or tid not in assignments
             ) or any(
                 other is not track
                 and other.trace
@@ -2163,7 +2177,9 @@ class IoUPersonTracker:
                 for other in dormant
             ):
                 continue
-            self._tracks[track.track_id] = replace(track, trace=trace if distant else None)
+            self._tracks[track.track_id] = replace(
+                track, trace=trace if distant and not previous.drift else None
+            )
             assignments[track.track_id] = index
 
     def _resume_clipped(

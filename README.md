@@ -746,6 +746,14 @@ outside the sampled area need not block it. Only colour summaries are
 kept for this check. Smaller silhouettes also compare the row colours
 at return so reversed stripes cannot pass on average colour alone.
 
+For narrow, distant people with low background contrast, a steady
+horizontal path over three detections can guide a torso check for two
+or three missing detections at video rate (at most 200 ms). Each
+intervening frame must still support the same pattern. Reject flat
+backgrounds, stripes extending across both sides at initialization,
+competing detections and inconsistent motion. No person box is emitted
+during a miss. A returning display ID starts a new evidence segment.
+
 Two-sided torso checks require a box at least 40 pixels wide and 120
 pixels high. Use a one-pixel median radius below 64 pixels in width or
 140 in height to limit mixing between columns. Larger boxes keep their

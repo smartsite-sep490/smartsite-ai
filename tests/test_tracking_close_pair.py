@@ -1525,3 +1525,53 @@ def test_small_rear_torso_requires_continuous_contrast(gap, fault):
         if missing:
             assert owner not in result
     assert (result.get(owner) == rear[0][0]) == (fault is None)
+
+
+@pytest.mark.parametrize("gap", [2, 3])
+@pytest.mark.parametrize("fault", ["none", "blank", "reverse", "diverge", "late", "rival", "wall"])
+def test_moving_distant_stripe_needs_continuous_pixels_and_unique_return(gap, fault):
+    tracker = IoUPersonTracker(require_motion_after_dropout=True)
+    for k in range(gap + 4):
+        missing = 3 <= k < gap + 3
+        x = 210 + 5 * k
+        centre = x + (11 if fault == "diverge" and k == gap + 3 else 0)
+        bounds = ((centre - 12) / 640, 150 / 480, (centre + 12) / 640, 218 / 480)
+        peer = ((x + 14) / 640, 105 / 480, (x + 90) / 640, 300 / 480)
+        people = [detection("person", peer)]
+        if not missing:
+            people.append(detection("person", bounds, 0.37))
+        if fault == "rival" and k == 4:
+            people.append(detection("person", bounds))
+        stamp = batch(0).captured_at + timedelta(milliseconds=k * (100 if fault == "late" else 33))
+        b = batch(k, *people).model_copy(update={"captured_at": stamp})
+        pixels = bytearray(b"\x55" * 640 * 480 * 3)
+        if not (k == 3 and fault == "blank"):
+            for row in range(164, 183):
+                radius = 55 if fault == "wall" else 7
+                offset = (row * 640 + centre - radius) * 3
+                bright = (173 <= row < 177) != (fault == "reverse" and k == gap + 3)
+                length = (2 * radius + 1) * 3
+                pixels[offset : offset + length] = bytes([150 if bright else 75]) * length
+        frame = FrameEnvelope(
+            stream_id=b.stream_id,
+            session_id=b.session_id,
+            camera_external_id=b.camera_external_id,
+            captured_at=stamp,
+            width=640,
+            height=480,
+            sequence_number=k,
+            payload=bytes(pixels),
+        )
+        tracked = tracker.update(b, source_frame=frame)
+        ids = {p.track_id: p.bounding_box.x1 for p in tracked.persons}
+        if k == 2:
+            original = next(i for i, left in ids.items() if left == bounds[0])
+            segment = next(s.segment_id for s in tracked.subject_segments if s.track_id == original)
+        if missing and fault != "rival":
+            assert original not in ids
+    assert (ids.get(original) == bounds[0]) == (fault == "none")
+
+    if fault == "none":
+        returned = next(s for s in tracked.subject_segments if s.track_id == original)
+        assert returned.segment_id != segment
+        assert returned.previous_sequence_number is None

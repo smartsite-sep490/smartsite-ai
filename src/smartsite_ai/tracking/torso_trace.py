@@ -85,19 +85,31 @@ class TorsoTrace:
     core_motion: tuple[datetime, int] | None = None
 
     @classmethod
-    def narrow_pair(cls, frame: FrameEnvelope, box: NormalizedBoundingBox) -> "TorsoTrace | None":
+    def from_stable_boxes(
+        cls, frame: FrameEnvelope, box: NormalizedBoundingBox, *, allow_large: bool
+    ) -> "TorsoTrace | None":
         w = round((box.x2 - box.x1) * frame.width)
         h = round((box.y2 - box.y1) * frame.height)
         x = int((box.x1 + box.x2) * frame.width / 2)
         y = round(box.y1 * frame.height)
         if not (
-            0.15 * frame.height < h <= 0.25 * frame.height
-            and 24 <= w <= 0.35 * h
+            0.15 * frame.height < h <= (0.80 if allow_large else 0.25) * frame.height
+            and 24 <= w <= (0.55 if h > 0.25 * frame.height else 0.35) * h
             and w <= x < frame.width - w
         ):
             return None
         signature = _core_signature(frame, x, y, w, h)
         if not signature:
+            return None
+        # Repeated horizontal bands give no evidence for horizontal position.
+        if (
+            h > 0.25 * frame.height
+            and sum(
+                max(signature[i : i + 5]) - min(signature[i : i + 5])
+                for i in range(0, len(signature), 5)
+            )
+            < 1.0
+        ):
             return None
         return cls(x, y, w, h, (), contrast=signature, core_motion=(frame.captured_at, 0))
 
@@ -122,10 +134,14 @@ class TorsoTrace:
         if not scores:
             return None
         score, dx = max(scores)
-        if score < (0.75 if step else 0.90) or abs(dx) < 0.04 * self.w:
-            return None
-        if step and (dx * step <= 0 or abs(dx - step) > 0.07 * self.w):
-            return None
+        if self.h > 0.25 * frame.height:
+            if score < 0.86 or abs(dx - step) > 0.07 * self.w:
+                return None
+        else:
+            if score < (0.75 if step else 0.90) or abs(dx) < 0.04 * self.w:
+                return None
+            if step and (dx * step <= 0 or abs(dx - step) > 0.07 * self.w):
+                return None
         if any(
             abs(other - dx) > 0.12 * self.w and value >= score - 0.08 for value, other in scores
         ):

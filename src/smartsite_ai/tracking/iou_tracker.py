@@ -980,7 +980,16 @@ class IoUPersonTracker:
                 and 0 < (track.history[-1][0] - track.history[-2][0]).total_seconds() <= 0.05
                 and bounding_box_iou(track.history[-2][1], track.history[-1][1]) >= 0.8
             ):
-                core = TorsoTrace.narrow_pair(source_frame, track.detection.bounding_box)
+                core = TorsoTrace.from_stable_boxes(
+                    source_frame,
+                    track.detection.bounding_box,
+                    allow_large=(
+                        len(track.history) == 3
+                        and track.detection.confidence >= 0.6
+                        and 0 < (track.history[1][0] - track.history[0][0]).total_seconds() <= 0.05
+                        and bounding_box_iou(track.history[0][1], track.history[1][1]) >= 0.8
+                    ),
+                )
                 if core and not any(
                     j != detection_index
                     and core.near(
@@ -2200,7 +2209,9 @@ class IoUPersonTracker:
             if candidate.confidence < max(
                 self._new_track_confidence or 0.0,
                 0.5
-                if previous.medium or previous.single_sighting
+                if previous.medium
+                or previous.single_sighting
+                or (previous.core_motion and previous.h > 0.25 * frame.height)
                 else 0.4
                 if previous.core_motion
                 else 0.3,

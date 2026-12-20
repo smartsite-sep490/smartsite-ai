@@ -19,16 +19,18 @@ def _signature(frame: FrameEnvelope, box: Rect, side: int) -> tuple[int, ...]:
     return tuple(result)
 
 
-def _exposed(frame: FrameEnvelope, front: Rect, back: Rect, side: int) -> tuple[int, ...]:
+def _exposed(
+    frame: FrameEnvelope, front: Rect, back: Rect, side: int, *, outer: bool = False
+) -> tuple[int, ...]:
     # Sample a narrow strip strictly outside the foreground, even if most
     # of the rear detection is hidden. Never infer its colour from the cover.
     lo, hi = (back[0], front[0]) if side < 0 else (front[2] + 1, back[2])
-    if hi - lo < 6:
+    if hi - lo < (12 if outer else 6):
         return ()
     result = []
     for row in range(29, 48, 3):
         y = back[1] + round((back[3] - back[1]) * row / 100)
-        start = 3 * (y * frame.width + (hi - 5 if side < 0 else lo))
+        start = 3 * (y * frame.width + (hi - 5 if (side < 0) != outer else lo))
         strip = frame.payload[start : start + 15]
         result.extend(sum(strip[c::3]) // 5 for c in range(3))
     return tuple(result)
@@ -60,6 +62,7 @@ class PairTrace:
     side: int
     sample: tuple[int, ...]
     exposed: tuple[int, ...]
+    outer: tuple[int, ...]
     rear: Rect
     at: datetime
     sequence: int
@@ -97,6 +100,7 @@ class PairTrace:
             side,
             sample,
             exposed,
+            _exposed(frame, a, b, side, outer=True),
             b,
             frame.captured_at,
             frame.sequence_number,
@@ -125,12 +129,21 @@ class PairTrace:
             at=frame.captured_at,
             sequence=frame.sequence_number,
             box=a,
+            rear=(
+                self.rear[0] + a[0] - x,
+                self.rear[1] + a[1] - y,
+                self.rear[2] + a[0] - x,
+                self.rear[3] + a[1] - y,
+            ),
             missed=self.missed + 1,
         )
 
     def fits(self, frame: FrameEnvelope, b: Rect) -> bool:
         x, y, r, z = self.box
         w, h = r - x, z - y
+        outer = _exposed(frame, self.box, b, self.side, outer=True)
+        if outer and (not self.outer or _error(outer, self.outer) > 40):
+            return False
         exposed = _exposed(frame, self.box, b, self.side)
         if (
             not exposed

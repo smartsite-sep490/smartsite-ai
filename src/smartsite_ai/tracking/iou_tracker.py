@@ -580,6 +580,7 @@ class IoUTrackerState:
     dormant: tuple[_MutableTrack, ...] = ()
     clipped: _ClippedMotion | None = None
     hidden: tuple[_MutableTrack, ...] = ()
+    composite_ids: frozenset[int] = frozenset()
     pairs: tuple[PairTrace, ...] = ()
     strips: tuple[StripTrace, ...] = ()
 
@@ -645,6 +646,7 @@ class IoUPersonTracker:
         self._clipped: _ClippedMotion | None = None
         self._dormant: tuple[_MutableTrack, ...] = ()
         self._hidden: tuple[_MutableTrack, ...] = ()
+        self._composite_ids: frozenset[int] = frozenset()
         self._pairs: tuple[PairTrace, ...] = ()
         self._strips: tuple[StripTrace, ...] = ()
         self._segments = SegmentLifecycle(
@@ -664,6 +666,7 @@ class IoUPersonTracker:
             dormant=self._dormant,
             clipped=self._clipped,
             hidden=self._hidden,
+            composite_ids=self._composite_ids,
             pairs=self._pairs,
             strips=self._strips,
         )
@@ -678,6 +681,7 @@ class IoUPersonTracker:
         self._dormant = state.dormant
         self._clipped = state.clipped
         self._hidden = state.hidden
+        self._composite_ids = state.composite_ids
         self._pairs = state.pairs
         self._strips = state.strips
         self._segments.restore_state(state.segments)
@@ -1136,6 +1140,8 @@ class IoUPersonTracker:
                 )
                 track.confirmed = track.confirmation_streak >= self._confirmation_frames
 
+        display_only.update(self._composite_ids)
+        self._composite_ids = frozenset()
         recovered = {}
         if (
             source_frame
@@ -1147,7 +1153,13 @@ class IoUPersonTracker:
         ):
             recovered = self._recover_strips(source_frame, person_detections, assignments)
             self._recover_pairs(
-                source_frame, person_detections, assignments, recovered, display_only, prior_boxes
+                source_frame,
+                person_detections,
+                assignments,
+                recovered,
+                display_only,
+                prior_boxes,
+                (*hidden, *dormant),
             )
         else:
             self._strips = ()
@@ -1248,6 +1260,7 @@ class IoUPersonTracker:
         recovered: dict[int, int],
         display_only: set[int],
         prior_boxes: dict[int, NormalizedBoundingBox],
+        incoming: tuple[_MutableTrack, ...],
     ) -> None:
         boxes = [pixels(frame, p.bounding_box) for p in people]
 
@@ -1279,6 +1292,8 @@ class IoUPersonTracker:
                 # when ordinary IoU keeps the foreground ID. Bound its evidence
                 # to this sample, including when visual continuation fails.
                 display_only.add(trace.front)
+                # Even a failed trace must not carry this composite into the next sample.
+                self._composite_ids = self._composite_ids.union((trace.front,))
                 advanced = trace.advance(frame, boxes[i])
                 if advanced:
                     keep.append(advanced)
@@ -1302,7 +1317,7 @@ class IoUPersonTracker:
                     and not any(
                         track.track_id not in (trace.front, trace.back)
                         and j in overlaps(pixels(frame, track.detection.bounding_box))
-                        for track in (*self._hidden, *self._dormant)
+                        for track in (*incoming, *self._hidden, *self._dormant)
                     )
                     and not any(
                         other.owner not in (trace.front, trace.back) and j in overlaps(other.box)
@@ -3896,6 +3911,7 @@ class IoUPersonTracker:
     def _reset_for_source(self, source_key: tuple[str, UUID]) -> None:
         self._dormant = ()
         self._hidden = ()
+        self._composite_ids = frozenset()
         self._clipped = None
         self._strips = ()
         self._pairs = ()

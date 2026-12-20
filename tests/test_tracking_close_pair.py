@@ -2524,6 +2524,9 @@ def test_expanded_torso_preserves_short_proposal_when_a_rival_can_own_the_extens
         "rival",
         "shift",
         "flat_return",
+        "sliver",
+        "dormant_rival",
+        "hidden_rival",
     ],
 )
 def test_two_distinct_shirts_inside_one_box_do_not_share_evidence(gap, failure):
@@ -2531,6 +2534,10 @@ def test_two_distinct_shirts_inside_one_box_do_not_share_evidence(gap, failure):
     front = (0.4, 0.2, 0.56, 0.77)
     back = (0.355, 0.18, 0.465, 0.77)
     returned = (0.385, 0.18, 0.53, 0.77)
+    if failure == "sliver":
+        returned = (0.365, 0.18, 0.51, 0.77)
+    if failure in ("dormant_rival", "hidden_rival"):
+        returned = (225 / 640, 0.18, 325 / 640, 0.77)
     for k in range(4 + gap):
         boxes = [front, back] if k < 3 else [front]
         if failure == "rival" and k == 3:
@@ -2559,6 +2566,8 @@ def test_two_distinct_shirts_inside_one_box_do_not_share_evidence(gap, failure):
         for y in range(140, 265):
             i = (y * 640 + round(640 * front[0]) - 21) * 3
             image[i : i + 120 * 3] = (a if y < 200 else bytes(x // 2 for x in a)) * 44 + c * 76
+            if failure == "sliver" and k == 3 + gap:
+                image[i : i + 48] = b"\x03\xe0\xdf" * 16
             if failure == "flat_return" and k == 3 + gap:
                 image[i : i + 63] = bytes(3 * x // 4 for x in a) * 21
             if failure == "stranger":
@@ -2574,10 +2583,31 @@ def test_two_distinct_shirts_inside_one_box_do_not_share_evidence(gap, failure):
             sequence_number=k,
             payload=bytes(image),
         )
+        if k == 3 + gap and failure in ("dormant_rival", "hidden_rival"):
+            from dataclasses import replace
+
+            state = tracker.checkpoint_state()
+            rival = replace(
+                state.tracks[0],
+                track_id=state.next_track_id,
+                detection=detection("person", (134 / 640, 0.2, 226 / 640, 0.77), 0.8),
+                missed_frames=1,
+            )
+            tracker.restore_state(
+                replace(
+                    state,
+                    next_track_id=state.next_track_id + 1,
+                    **{failure.split("_")[0]: (rival,)},
+                )
+            )
         result = tracker.update(
             b, source_frame=env, view_revision=2 if k >= 3 and failure == "cut" else 1
         )
         ids = {p.bounding_box.x1: p.track_id for p in result.persons}
+        if failure == "missing_edge" and k == 3:
+            composite_segments = {seg.segment_id for seg in result.subject_segments}
+        if failure == "missing_edge" and k == 4:
+            assert composite_segments.isdisjoint(seg.segment_id for seg in result.subject_segments)
         if k == 2:
             old = ids
             previous_segments = {seg.segment_id for seg in result.subject_segments}

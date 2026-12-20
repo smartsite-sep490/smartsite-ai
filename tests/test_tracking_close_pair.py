@@ -1529,17 +1529,18 @@ def test_small_rear_torso_requires_continuous_contrast(gap, fault):
 
 @pytest.mark.parametrize("gap", [2, 3])
 @pytest.mark.parametrize("fault", ["none", "blank", "reverse", "diverge", "late", "rival", "wall"])
-def test_moving_distant_stripe_needs_continuous_pixels_and_unique_return(gap, fault):
+@pytest.mark.parametrize("initial", [False, True])
+def test_distant_stripe_needs_continuous_pixels_and_unique_return(gap, fault, initial):
     tracker = IoUPersonTracker(require_motion_after_dropout=True)
     for k in range(gap + 4):
         missing = 3 <= k < gap + 3
-        x = 210 + 5 * k
+        x = 210 if initial else 210 + 5 * k
         centre = x + (11 if fault == "diverge" and k == gap + 3 else 0)
         bounds = ((centre - 12) / 640, 150 / 480, (centre + 12) / 640, 218 / 480)
-        peer = ((x + 14) / 640, 105 / 480, (x + 90) / 640, 300 / 480)
+        peer = ((x + (18 if initial else 14)) / 640, 105 / 480, (x + 90) / 640, 300 / 480)
         people = [detection("person", peer)]
-        if not missing:
-            people.append(detection("person", bounds, 0.37))
+        if not missing and (not initial or k >= 2):
+            people.append(detection("person", bounds, 0.55 if initial and k > 2 else 0.37))
         if fault == "rival" and k == 4:
             people.append(detection("person", bounds))
         stamp = batch(0).captured_at + timedelta(milliseconds=k * (100 if fault == "late" else 33))
@@ -1547,11 +1548,13 @@ def test_moving_distant_stripe_needs_continuous_pixels_and_unique_return(gap, fa
         pixels = bytearray(b"\x55" * 640 * 480 * 3)
         if not (k == 3 and fault == "blank"):
             for row in range(164, 183):
-                radius = 55 if fault == "wall" else 7
+                radius = 55 if fault == "wall" else (6 if initial else 7)
                 offset = (row * 640 + centre - radius) * 3
                 bright = (173 <= row < 177) != (fault == "reverse" and k == gap + 3)
                 length = (2 * radius + 1) * 3
-                pixels[offset : offset + length] = bytes([150 if bright else 75]) * length
+                pixels[offset : offset + length] = (
+                    bytes([150 if bright else (45 if initial else 75)]) * length
+                )
         frame = FrameEnvelope(
             stream_id=b.stream_id,
             session_id=b.session_id,

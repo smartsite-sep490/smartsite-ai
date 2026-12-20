@@ -66,6 +66,11 @@ class TorsoTrace:
     medium: bool = False
     drift: tuple[datetime, float] | None = None
 
+    @property
+    def single_sighting(self) -> bool:
+        """Zero velocity denotes a fixed sample without an estimated trajectory."""
+        return self.drift is not None and self.drift[1] == 0
+
     @classmethod
     def moving(
         cls, frame: FrameEnvelope, history: tuple[tuple[datetime, NormalizedBoundingBox], ...]
@@ -89,8 +94,26 @@ class TorsoTrace:
         step = (xc - xa) / 2
         if not 0.1 * w <= abs(step) <= 0.3 * w or abs(xb - xa - step) > 0.05 * w:
             return None
-        x, y = round(xc), round(c.y1 * frame.height)
+        return cls._narrow(frame, c, w, h, step / dt)
+
+    @classmethod
+    def initial(cls, frame: FrameEnvelope, box: NormalizedBoundingBox) -> "TorsoTrace | None":
+        """One confirmed sighting supplies no velocity. Require stronger contrast."""
+        w = round((box.x2 - box.x1) * frame.width)
+        h = round((box.y2 - box.y1) * frame.height)
+        if not 16 <= w <= 0.4 * h or not 64 <= h <= 0.15 * frame.height:
+            return None
+        return cls._narrow(frame, box, w, h, 0.0)
+
+    @classmethod
+    def _narrow(
+        cls, frame: FrameEnvelope, c: NormalizedBoundingBox, w: int, h: int, speed: float
+    ) -> "TorsoTrace | None":
+        x, y = round((c.x1 + c.x2) * frame.width / 2), round(c.y1 * frame.height)
         bands = _bands(frame, x, y, w, h)
+        contrasts = [max(bands[k::3]) - min(bands[k::3]) for k in range(3)]
+        if max(contrasts) < 32 or (not speed and (max(contrasts) < 60 or min(contrasts) < 30)):
+            return None
         # A stripe continuing outside the target can be a wall or a railing.
         if not w <= x < frame.width - w:
             return None
@@ -98,9 +121,7 @@ class TorsoTrace:
             context = _bands(frame, x + side * (w // 2), y, w, h)
             if sum(abs(a - b) for a, b in zip(context, bands, strict=True)) < 10 * len(bands):
                 return None
-        if not any(max(bands[k::3]) - min(bands[k::3]) >= 32 for k in range(3)):
-            return None
-        return cls(x, y, w, h, (), bands=bands, drift=(tc, step / dt))
+        return cls(x, y, w, h, (), bands=bands, drift=(frame.captured_at, speed))
 
     @classmethod
     def start(
@@ -178,6 +199,8 @@ class TorsoTrace:
         errors = [abs(a - b) for a, b in zip(current, self.bands, strict=True)]
         if self.drift:
             # Contrast must survive across rows, even as brightness changes.
+            if self.single_sighting and (max(errors) > 35 or sum(errors) > 15 * len(errors)):
+                return False
             if max(errors) > 40 or sum(errors) > 22 * len(errors):
                 return False
             for k in range(3):
@@ -251,6 +274,22 @@ class TorsoTrace:
             return None
         # Prefer the same row. If clipping shifted the silhouette, allow only
         # the measured detector top as an alternative, never a free row search.
+        if self.drift and self.single_sighting:
+            # Check the measured return directly. The last missing sample
+            # already had to match at the original position without searching.
+            x = round((box.x1 + box.x2) * frame.width / 2)
+            w = round((box.x2 - box.x1) * frame.width)
+            h = round((box.y2 - box.y1) * frame.height)
+            if not (
+                0 < (frame.captured_at - self.drift[0]).total_seconds() <= 0.05
+                and abs(x - self.x) <= 0.35 * self.w
+                and abs(top - self.y) <= 0.08 * self.h
+                and 0.8 * self.w <= w <= 1.2 * self.w
+                and 0.85 * self.h <= h <= 1.15 * self.h
+                and self._consistent_bands(frame, x, top, w, h)
+            ):
+                return None
+            return replace(self, x=x, y=top, w=w, h=h)
         trace = self.advance(frame)
         if trace is None and not self.drift and distant and top != self.y:
             trace = replace(self, y=top).advance(frame)

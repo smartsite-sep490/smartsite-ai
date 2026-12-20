@@ -735,6 +735,16 @@ absence. Each return begins a new evidence segment. A numeric ID carries
 neither identity nor permission. Multi-frame admission still retires a
 track immediately on a miss.
 
+A newly confirmed narrow silhouette beside a matched track has no measured
+velocity. For two or three missed frames within 200 ms, the tracker can
+recover its display number only with continuous support at the original
+position. It checks four contrasting torso bands every 50 ms or sooner,
+rejects patterns continuing into the background, and requires a unique
+return with confidence at least 0.50 and compatible size, position and
+contrast. A blank view or an intervening detection at the sampled position
+ends that path. The tracker emits no predicted person during the gap.
+A display number cannot establish identity after complete occlusion.
+
 For source-backed tracking, a person taller than a quarter of the frame
 and up to 60% of its height can recover the display number after at most
 three misses within 200 ms. This requires a strong detection at each end,

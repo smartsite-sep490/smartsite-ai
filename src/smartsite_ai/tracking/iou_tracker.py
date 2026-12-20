@@ -989,6 +989,21 @@ class IoUPersonTracker:
                 confirmed=self._confirmation_frames == 1,
                 history=((batch.captured_at, detection.bounding_box),),
             )
+            if (
+                visual_pairs
+                and source_frame
+                and self._require_motion_after_dropout
+                and self._max_missed_frames == 2
+                and self._iou_threshold == 0.3
+                and detection.confidence >= 0.35
+                and assignments
+            ):
+                seed = TorsoTrace.initial(source_frame, detection.bounding_box)
+                if seed and not any(
+                    j != detection_index and seed.near(source_frame, d.bounding_box)
+                    for j, d in enumerate(person_detections)
+                ):
+                    self._tracks[track_id].trace = seed
             new_track_ids.add(track_id)
 
         # Discard both paths if two unseen silhouettes converge, even if
@@ -2145,7 +2160,8 @@ class IoUPersonTracker:
             candidate = detections[index]
 
             if candidate.confidence < max(
-                self._new_track_confidence or 0.0, 0.5 if previous.medium else 0.3
+                self._new_track_confidence or 0.0,
+                0.5 if previous.medium or previous.single_sighting else 0.3,
             ):
                 continue
             if previous.medium:

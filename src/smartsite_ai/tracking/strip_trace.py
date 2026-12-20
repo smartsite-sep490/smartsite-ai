@@ -191,20 +191,38 @@ class StripTrace:
                 ) / len(pairs)
                 if first > 70:
                     continue
-                xx = yy = xy = 0.0
-                count = len(pairs)
-                for c in range(3):
-                    xmean = sum(v[c] for v in pairs) / count
-                    ymean = sum(v[c + 6] for v in pairs) / count
-                    for v in pairs:
-                        x = v[c] - xmean
-                        y = v[c + 6] - ymean
-                        xx += x * x
-                        yy += y * y
-                        xy += x * y
-                if min(xx, yy) > count * 3 * 20**2 and xy >= 0.95 * (xx * yy) ** 0.5:
+                reference = _correlation(pairs, 0)
+                if reference >= 0.95:
+                    return self
+                # A moving foreground can leave only a narrow exposed strip.
+                # Require a shrinking footprint and two high-contrast matches
+                # within the tight colour budget, never a recent match alone.
+                if (
+                    self.missed == 3
+                    and len(pairs) < len(self.recent) < len(self.points)
+                    and first <= 40
+                    and reference >= 0.88
+                    and _correlation(pairs, 3) >= 0.82
+                ):
                     return self
         return None
+
+
+def _correlation(pairs: list[tuple[int, ...]], offset: int) -> float:
+    xx = yy = xy = 0.0
+    count = len(pairs)
+    for c in range(3):
+        xmean = sum(v[c + offset] for v in pairs) / count
+        ymean = sum(v[c + 6] for v in pairs) / count
+        for v in pairs:
+            x = v[c + offset] - xmean
+            y = v[c + 6] - ymean
+            xx += x * x
+            yy += y * y
+            xy += x * y
+    if min(xx, yy) <= count * 3 * 20**2:
+        return 0.0
+    return xy / (xx * yy) ** 0.5
 
 
 def _distinctive(matches: list[tuple[int, int, int, int, int, int]]) -> bool:

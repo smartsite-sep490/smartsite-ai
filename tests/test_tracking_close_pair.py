@@ -1907,3 +1907,52 @@ def test_simultaneous_crowd_dropout_requires_independent_support(missed, fault):
                 assert ids == original
             else:
                 assert set(original).isdisjoint(ids)
+
+
+@pytest.mark.parametrize("mismatch", [None, "recent", "reference", "uniform"])
+def test_partial_return_needs_contrast_and_agreement_with_both_samples(mismatch):
+    from smartsite_ai.tracking.strip_trace import StripTrace
+
+    b = batch(4)
+    pixels = bytearray(640 * 480 * 3)
+    original = []
+    recent = []
+    for j in range(72):
+        y = 120 + j * 3
+        shade = 100 + 30 * (-1 if j % 2 else 1)
+        noise = (21, 21, -21, -21, 0, 0, 0, 0)[j % 8]
+        first = shade + noise
+        last = shade - noise
+        if mismatch == "reference":
+            first = 200 - first
+        if mismatch == "recent":
+            last = 200 - last
+        if mismatch == "uniform":
+            first = last = shade = 100
+        original.append((130, y, first, first, first))
+        if j < 36:
+            recent.append((130, y, last, last, last))
+        i = 3 * (640 * y + 130)
+        pixels[i : i + 3] = bytes([shade] * 3)
+    f = FrameEnvelope(
+        stream_id=b.stream_id,
+        session_id=b.session_id,
+        camera_external_id=b.camera_external_id,
+        captured_at=b.captured_at,
+        width=640,
+        height=480,
+        sequence_number=4,
+        payload=bytes(pixels),
+    )
+    trace = StripTrace(
+        1,
+        (100, 100, 230, 380),
+        b.captured_at - timedelta(milliseconds=33),
+        frozenset({2}),
+        3,
+        (640, 480),
+        tuple(original),
+        tuple(recent),
+        missed=3,
+    )
+    assert (trace.follow(f, [(0, 174, 250, 400)], trace.box) is not None) == (mismatch is None)

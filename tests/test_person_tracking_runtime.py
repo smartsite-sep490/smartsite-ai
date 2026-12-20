@@ -139,6 +139,35 @@ def _batch(sequence_number: int, *detections: NormalizedDetection) -> DetectionB
     )
 
 
+@pytest.mark.parametrize(
+    "gap_ms, moving, same_id",
+    [(500, True, True), (501, True, False), (500, False, False), (501, False, False)],
+)
+def test_worker_overlap_does_not_bypass_motion_deadline(tmp_path: Path, gap_ms, moving, same_id):
+    _, worker = _assemble_single_camera_worker(tmp_path)
+    tracker = worker._pipeline._tracker
+
+    # In the moving cases the centre advances 0.02 per 200 ms. The return still overlaps the
+    # last box, but it is distinguishable from a stationary replacement.
+    def person(ms):
+        left = 0.1 + (ms / 10000 if moving else 0)
+        return _person((left, 0.2, left + 0.2, 0.8))
+
+    def observe(seq, ms, *people):
+        frame = _batch(seq, *people).model_copy(
+            update={"captured_at": BASE_TIME + timedelta(milliseconds=ms)}
+        )
+        return tracker.update(frame)
+
+    observe(1, 0, person(0))
+    observe(2, 200, person(200))
+    before = observe(3, 400, person(400))
+    assert not observe(4, 600).persons
+    after = observe(5, 400 + gap_ms, person(400 + gap_ms))
+    assert (before.persons[0].track_id == after.persons[0].track_id) is same_id
+    assert before.subject_segments[0].segment_id != after.subject_segments[0].segment_id
+
+
 def test_manifest_person_tracking_opt_in_wires_tracker_and_preserves_legacy_defaults(
     tmp_path: Path,
 ) -> None:

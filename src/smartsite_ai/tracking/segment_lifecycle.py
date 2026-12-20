@@ -93,7 +93,7 @@ class SegmentLifecycle:
         current_ids = {person.track_id for person in frame.persons}
         retired = []
         for track_id, subject in old.items():
-            if reason is not None or track_id not in current_ids:
+            if reason is not None or track_id not in current_ids or track_id in ambiguous_track_ids:
                 retired.append(
                     RetiredSegment(
                         subject.segment_id,
@@ -108,7 +108,12 @@ class SegmentLifecycle:
                 )
         subjects = []
         for person in frame.persons:
-            prior_subject = old.get(person.track_id) if reason is None else None
+            # A display number may survive a merge while evidence must start fresh.
+            prior_subject = (
+                old.get(person.track_id)
+                if reason is None and person.track_id not in ambiguous_track_ids
+                else None
+            )
             subjects.append(
                 SubjectSegment(
                     track_id=person.track_id,

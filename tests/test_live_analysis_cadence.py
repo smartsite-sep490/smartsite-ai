@@ -862,10 +862,19 @@ async def test_cancel_reconciles_shielded_enqueue_before_rolling_back_uncommitte
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("predecessor_wait_seconds", [1.10, 0.50])
+@pytest.mark.parametrize(
+    ("predecessor_wait_seconds", "seal_delay_seconds", "frame_count"),
+    [
+        pytest.param(1.10, 0.65, 4, id="1.1"),
+        pytest.param(0.50, 0.65, 4, id="0.5"),
+        pytest.param(0.35, 0.49, 5, id="0.35"),
+    ],
+)
 async def test_staging_timeout_rollback_and_queued_lease_bounded_by_credential(
     tmp_path: Path,
     predecessor_wait_seconds: float,
+    seal_delay_seconds: float,
+    frame_count: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     bundle, template, ctx, cred, scope, outbox, publisher = _tracked_setup(tmp_path, evidence=False)
@@ -912,9 +921,9 @@ async def test_staging_timeout_rollback_and_queued_lease_bounded_by_credential(
             sequence_number=i,
             payload=bytes([20, 40, 60]) * 640 * 480,
         )
-        for i in range(4)
+        for i in range(frame_count)
     ]
-    stream = _ScriptedLiveStream(frames)
+    stream = _ScriptedLiveStream(frames[:4])
     tracker = IoUPersonTracker()
     zones = RestrictedZonePipeline()
     pipeline = Mf05Mf06Pipeline(
@@ -960,26 +969,19 @@ async def test_staging_timeout_rollback_and_queued_lease_bounded_by_credential(
         == frozenset()
     )
 
-    # Three predecessor confirmations take longer than one pending lease. Leave room
-    # for OS timer granularity and SQLite scheduling within each individual lease.
-    # Explicit 140ms poll interval + initial delay avoids both the default 250ms poll
-    # quantization cliff near the 1.10s predecessor deadline and the 8 QPS rate-window
-    # lockout triggered by aggressive sub-125ms polling; outbox polling defaults are
-    # covered separately and are not under test here.
-    seal_delay_seconds = 0.65
+    # Keep both the real 350ms retry and the original 1.75s pending lease.
+    # A lease also covers the time the previous frame spent awaiting its own
+    # predecessor. Two 650ms seals plus polling and SQLite scheduling could
+    # exhaust it on CI. Spread the same cumulative delay across four waits.
     pending_seconds = 1.75
-    # The short wait expires before the seal, while the original lease is still valid.
-    assert 3 * seal_delay_seconds > pending_seconds
+    assert (len(frames) - 1) * seal_delay_seconds > pending_seconds
     outbox2 = SqliteEventOutbox(
         tmp_path / "lease_ok.sqlite",
         tracked_result_poll_interval=timedelta(milliseconds=140),
         tracked_initial_result_delay=timedelta(milliseconds=140),
     )
-    # Exercise the lease extension explicitly. The previous 350 + 700 ms
-    # window left little scheduling margin for SQLite and five 140 ms polls.
-    # The first wait still expires before the earliest possible receipt.
-    pending_probe = AsyncMock(wraps=outbox2.pending_predecessor_seconds)
-    monkeypatch.setattr(outbox2, "pending_predecessor_seconds", pending_probe)
+    lease_checks = AsyncMock(wraps=outbox2.pending_predecessor_seconds)
+    monkeypatch.setattr(outbox2, "pending_predecessor_seconds", lease_checks)
     seals2: dict[str, dict] = {}
     first_seen2: dict[str, float] = {}
 
@@ -1047,10 +1049,11 @@ async def test_staging_timeout_rollback_and_queued_lease_bounded_by_credential(
             ),
         )
         res = await asyncio.wait_for(worker2.run(), timeout=8.0)
-    assert res.frames_processed == 4
-    assert res.events_enqueued == 4
+    assert res.frames_processed == len(frames)
+    assert res.events_enqueued == len(frames)
+    assert len(seals2) == len(frames)
     if predecessor_wait_seconds < seal_delay_seconds:
-        pending_probe.assert_awaited()
+        lease_checks.assert_awaited()
     assert not await outbox2.has_pending_tracked_frame(cred)
 
 

@@ -66,6 +66,8 @@ class TrackingContinuityReport:
     track_subject_changes: int
     fragments_after_miss: int
     session_boundary_continuations: int
+    # Tuples contain (explicit missed frames, returns, changed display IDs).
+    short_gap_returns: tuple[tuple[int, int, int], ...]
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -79,6 +81,10 @@ class TrackingContinuityReport:
             "trackSubjectChanges": self.track_subject_changes,
             "fragmentsAfterMiss": self.fragments_after_miss,
             "sessionBoundaryContinuations": self.session_boundary_continuations,
+            "shortGapReturns": {
+                str(gap): {"returns": returns, "switches": switches}
+                for gap, returns, switches in self.short_gap_returns
+            },
         }
 
 
@@ -141,8 +147,10 @@ def evaluate_tracking_continuity(
 
     subjects: set[tuple[str, str, str]] = set()
     tracks: set[tuple[str, str, str, str]] = set()
-    last_person_match: dict[tuple[str, str, str, str], str] = {}
-    missed_since_match: set[tuple[str, str, str, str]] = set()
+    last_person_match: dict[tuple[str, str, str, str], tuple[str, int]] = {}
+    missed_since_match: dict[tuple[str, str, str, str], int] = {}
+    returns = {2: 0, 3: 0}
+    switches = {2: 0, 3: 0}
     last_track_subject: dict[tuple[str, str, str, str], str] = {}
     last_matched_session: dict[tuple[str, str, str], str] = {}
     matched_samples = identity_switches = subject_changes = fragments = continuations = 0
@@ -153,17 +161,23 @@ def evaluate_tracking_continuity(
         subjects.add(subject)
         if sample.track_id is None:
             if person_session in last_person_match:
-                missed_since_match.add(person_session)
+                missed_since_match[person_session] = missed_since_match.get(person_session, 0) + 1
             continue
 
         matched_samples += 1
-        previous_track = last_person_match.get(person_session)
-        if previous_track is not None and previous_track != sample.track_id:
-            identity_switches += 1
-        if person_session in missed_since_match:
-            fragments += 1
-            missed_since_match.remove(person_session)
-        last_person_match[person_session] = sample.track_id
+        previous = last_person_match.get(person_session)
+        if previous is not None:
+            previous_track, frame = previous
+            changed = previous_track != sample.track_id
+            identity_switches += int(changed)
+            misses = missed_since_match.pop(person_session, 0)
+            if misses:
+                fragments += 1
+                # Each ledger key is unique, so equality excludes unreviewed holes.
+                if misses in returns and sample.frame_index - frame == misses + 1:
+                    returns[misses] += 1
+                    switches[misses] += int(changed)
+        last_person_match[person_session] = (sample.track_id, sample.frame_index)
 
         track = (sample.camera_id, sample.clip_id, sample.session_id, sample.track_id)
         tracks.add(track)
@@ -187,4 +201,5 @@ def evaluate_tracking_continuity(
         track_subject_changes=subject_changes,
         fragments_after_miss=fragments,
         session_boundary_continuations=continuations,
+        short_gap_returns=tuple((gap, returns[gap], switches[gap]) for gap in returns),
     )

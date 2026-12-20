@@ -6,6 +6,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
+import pytest
+
 from smartsite_ai.inference.models import DetectionBatch
 from smartsite_ai.inference.protocol import DetectorProtocol
 from smartsite_ai.ingestion.envelope import FrameEnvelope
@@ -50,7 +52,14 @@ def test_detector_protocol_is_structural_and_async() -> None:
     assert result.detections == ()
 
 
-def test_importing_detector_protocol_does_not_load_provider_runtime() -> None:
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "import smartsite_ai.inference.protocol",
+        "from smartsite_ai.tracking import IoUPersonTracker; IoUPersonTracker()",
+    ],
+)
+def test_detector_and_tracker_can_load_first_without_provider_runtime(statement: str) -> None:
     environment = os.environ.copy()
     python_path = str(ROOT / "src")
     if existing := environment.get("PYTHONPATH"):
@@ -58,7 +67,7 @@ def test_importing_detector_protocol_does_not_load_provider_runtime() -> None:
     environment["PYTHONPATH"] = python_path
     code = (
         "import sys; "
-        "import smartsite_ai.inference.protocol; "
+        f"{statement}; "
         "loaded = {'ultralytics', 'torch', 'cv2'} & set(sys.modules); "
         "assert not loaded, loaded"
     )

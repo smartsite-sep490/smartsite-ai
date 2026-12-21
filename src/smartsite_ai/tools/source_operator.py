@@ -337,7 +337,6 @@ def build_operator_app(
             "APPDATA",
             "LOCALAPPDATA",
             "SMARTSITE_AI_PREVIEW_SERVICE_TOKEN",
-            "SMARTSITE_AI_DUAL_RTSP_ENDPOINT",
             "SMARTSITE_AI_BACKEND_SERVICE_TOKEN",
             "SMARTSITE_AI_BACKEND_INGESTION_URL",
             "SMARTSITE_AI_REALTIME_DEVICE",
@@ -647,7 +646,9 @@ async def run_operator_child(profile_path: Path, environ: Mapping[str, str] | No
     source = values["SMARTSITE_AI_SOURCE_RUNTIME_SOURCE"]
     if not source or len(source) > 4096:
         raise ValueError("Invalid selected source")
-    _require_live_source(source, host.source_policy())
+    _require_live_source(
+        source, host.source_policy(), (str(profile.site_id), profile.camera_external_id)
+    )
     effective_resource_id = resolve_physical_resource_id(source, capture.resource_id)
     raw = values["SMARTSITE_AI_SOURCE_RUNTIME_GENERATION"]
     if len(raw.encode("utf-8")) > 4096:

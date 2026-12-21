@@ -21,7 +21,12 @@ SOURCE_ENV = "SMARTSITE_AI_SOURCE_RUNTIME_SOURCE"
 GENERATION_ENV = "SMARTSITE_AI_SOURCE_RUNTIME_GENERATION"
 
 
-def _require_live_source(source: str, policy: SourcePolicy) -> None:
+def _require_live_source(
+    source: str, policy: SourcePolicy, scope: tuple[str, str] | None = None
+) -> None:
+    for reader in policy.shared_readers:
+        if (reader.site_id, reader.camera_external_id) == scope and reader.source() == source:
+            return
     for key in policy.webcams:
         if policy.resolve(SourceDraft(kind="WEBCAM", deviceId=key)) == source:
             return
@@ -146,7 +151,9 @@ def bind_source_control_child_memory(
         source, raw = environ[SOURCE_ENV], environ[GENERATION_ENV]
         if not source or len(source) > 4096 or len(raw.encode("utf-8")) > 4096:
             raise ValueError()
-        _require_live_source(source, policy)
+        _require_live_source(
+            source, policy, (str(entry.tracked_v17.site_id), entry.camera_external_id)
+        )
         generation = json.loads(raw, object_pairs_hook=_unique_fields)
         if (
             not isinstance(generation, dict)

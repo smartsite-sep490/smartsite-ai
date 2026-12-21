@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 from smartsite_ai.source_activation import SourceActivator
 from smartsite_ai.source_control_api import source_control_router
-from smartsite_ai.source_control_models import SourcePolicy
+from smartsite_ai.source_control_models import SharedReader, SourcePolicy
 from smartsite_ai.source_control_probe import capture_source
 
 GLOBAL_SITE_SCOPE: tuple[str, str] = ("*", "*")
@@ -85,6 +86,26 @@ class HostManifest(BaseModel):
     local_relay_endpoints: tuple[str, ...] = Field(default=(), max_length=16, repr=False)
     active_sources: list[ActiveSource] = Field(default_factory=list, max_length=16)
 
+    shared_readers: tuple[SharedReader, ...] = Field(default=(), max_length=128, repr=False)
+
+    @field_validator("shared_readers")
+    @classmethod
+    def validate_readers(cls, readers: tuple[SharedReader, ...]) -> tuple[SharedReader, ...]:
+        slots = set()
+        for reader in readers:
+            slot = (reader.site_id, reader.endpoint)
+            if (
+                not _is_canonical_uuid(reader.site_id)
+                or not _valid_external_id(reader.camera_external_id)
+                or reader.camera_external_id == "*"
+                or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", reader.password.get_secret_value())
+                or (urlsplit(reader.endpoint).port or 0) < 1024
+                or slot in slots
+            ):
+                raise ValueError("Invalid or duplicate shared camera binding")
+            slots.add(slot)
+        return readers
+
     def source_policy(self) -> SourcePolicy:
         return SourcePolicy(
             self.webcams,
@@ -92,6 +113,7 @@ class HostManifest(BaseModel):
             self.networks,
             self.local_relay_endpoints,
             self.rtsp_address_policy,
+            self.shared_readers,
         )
 
     @field_validator("scopes")

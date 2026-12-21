@@ -94,7 +94,6 @@ def _configured_rtsp(
         {
             name: os.environ[name]
             for name in (
-                "SMARTSITE_AI_DUAL_RTSP_ENDPOINT",
                 "SystemRoot",
                 "SYSTEMROOT",
                 "PATH",
@@ -346,12 +345,9 @@ async def test_two_permitted_rtsp_devices_run_concurrently_in_one_site_and_isola
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("dual_stream", [False, True])
 async def test_two_sites_concurrent_rtsp_restart_keeps_independent_leases_and_stopped_recovery(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dual_stream: bool
+    tmp_path: Path,
 ) -> None:
-    if dual_stream:
-        monkeypatch.setenv("SMARTSITE_AI_DUAL_RTSP_ENDPOINT", "192.168.1.43:554")
     app, owners, profile_path, doc, env = _configured_rtsp(
         tmp_path,
         host_scopes=[["*", "*"]],
@@ -362,8 +358,6 @@ async def test_two_sites_concurrent_rtsp_restart_keeps_independent_leases_and_st
     hdr_a = {"Authorization": f"Bearer {CONTROL_TOKEN}", "X-SmartSite-Camera-Id": cam_a}
     hdr_b = {"Authorization": f"Bearer {CONTROL_TOKEN}", "X-SmartSite-Camera-Id": cam_b}
     ep_a, ep_b = "rtsp://127.0.0.1:18554/live", "rtsp://127.0.0.1:18555/live"
-    if dual_stream:
-        ep_a, ep_b = "rtsp://192.168.1.43/stream1", "rtsp://192.168.1.43/stream2"
     base_res = owners.capture.resource_id
     r1 = resolve_physical_resource_id(ep_a, base_res)
     r2 = resolve_physical_resource_id(ep_b, base_res)
@@ -1303,25 +1297,82 @@ async def test_pre_prepared_commit_resume_and_post_close_probe_fail_closed(
         assert not (post_enrolled / post_cam).exists()
 
 
-def test_secondary_stream_requires_explicit_host_approval(monkeypatch: pytest.MonkeyPatch) -> None:
-    base = uuid4()
-    key = "SMARTSITE_AI_DUAL_RTSP_ENDPOINT"
-    monkeypatch.delenv(key, raising=False)
-    primary = "rtsp://192.0.2.10/stream1"
-    secondary = "rtsp://192.0.2.10/stream2"
-    original = resolve_physical_resource_id(primary, base)
-    assert resolve_physical_resource_id(secondary, base) == original
-    monkeypatch.setenv(key, "192.0.2.10:554")
-    second = resolve_physical_resource_id(secondary, base)
-    assert second != original
-    assert resolve_physical_resource_id(primary, base) == original
-    assert resolve_physical_resource_id("rtsp://a:b@192.0.2.10:554/stream2", base) == second
-    assert resolve_physical_resource_id(secondary + "?id=1", base) == second
-    for path in ["/stream3", "/stream20", "/h264"]:
-        assert resolve_physical_resource_id("rtsp://192.0.2.10" + path, base) == original
-    for endpoint in ["192.0.2.11:554", "192.0.2.10:8554"]:
-        assert resolve_physical_resource_id(
-            f"rtsp://{endpoint}/stream2", base
-        ) == resolve_physical_resource_id(f"rtsp://{endpoint}/stream1", base)
-    monkeypatch.setenv(key, "*")
-    assert resolve_physical_resource_id(secondary, base) == original
+@pytest.mark.anyio
+async def test_three_sites_one_shared_endpoint_with_independent_workers(tmp_path: Path) -> None:
+    ports = _free_ports(4)
+    path, doc, env = _operator_bundle(
+        tmp_path,
+        preview_port=ports[0],
+        capture_port=ports[0],
+        profile_overrides={"enrollmentPreviewPorts": ports[1:]},
+    )
+    env.update(
+        {
+            k: v
+            for k, v in os.environ.items()
+            if k.upper() in {"SYSTEMROOT", "PATH", "USERPROFILE", "APPDATA", "LOCALAPPDATA"}
+        }
+    )
+    host_path = Path(str(doc["hostManifest"]))
+    host = json.loads(host_path.read_text())
+    sites = [str(uuid4()) for _ in range(3)]
+    alias = "rtsp://127.0.0.1:18554/ssfan-demo"
+    host.update(
+        scopes=[["*", "*"]],
+        shared_readers=[
+            {
+                "site_id": site,
+                "camera_external_id": f"cam-{i}",
+                "endpoint": alias,
+                "password": str(uuid4()),
+            }
+            for i, site in enumerate(sites)
+        ],
+    )
+    host_path.write_text(json.dumps(host))
+    app, owners = _op().build_operator_app(path, env)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            draft = {"kind": "RTSP", "endpoint": alias}
+            for i, site in enumerate(sites):
+                headers = {
+                    "Authorization": f"Bearer {CONTROL_TOKEN}",
+                    "X-SmartSite-Camera-Id": str(uuid4()),
+                }
+                base = f"/v1/source-control/{site}/cam-{i}"
+                wrong = await client.post(
+                    f"/v1/source-control/{uuid4()}/cam-{i}/probe", headers=headers, json=draft
+                )
+                assert wrong.status_code == 400
+                probe = await client.post(base + "/probe", headers=headers, json=draft)
+                assert probe.status_code == 200
+                _use_synthetic_child(owners.drivers[f"cam-{i}"])
+                cmd = str(uuid4())
+                prepared = await client.post(
+                    base + "/prepare",
+                    headers=headers,
+                    json={
+                        "commandId": cmd,
+                        "receiptId": probe.json()["receiptId"],
+                        "expectedRevision": 0,
+                    },
+                )
+                assert prepared.status_code == 200
+                committed = await client.post(
+                    base + "/commit",
+                    headers=headers,
+                    json={"commandId": cmd, "generation": _generation()},
+                )
+                assert committed.status_code == 200 and committed.json()["state"] == "RUNNING"
+                assert (
+                    host["shared_readers"][i]["password"]
+                    not in probe.text + prepared.text + committed.text
+                )
+            drivers = [owners.drivers[f"cam-{i}"] for i in range(3)]
+            assert len({d.active_lease_resource_id() for d in drivers}) == 3
+            await drivers[1].stop((sites[1], "cam-1"))
+            assert all(d.process.returncode is None for d in (drivers[0], drivers[2]))
+    finally:
+        await owners.close()

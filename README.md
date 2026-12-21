@@ -1669,20 +1669,62 @@ A visible hook gives no evidence that it is attached. No missing classes,
 permissions or violation decisions are added. Qualify latency and false
 positives before connecting this option to a shared camera runtime.
 
-### Two RTSP channels for one approved camera (MF05/MF06)
+## M1 shared RTSP camera on a single AI host
 
-The host normally owns one capture lease per numeric address and port. For a
-device verified to support two simultaneous streams, stop its workers, set
-`SMARTSITE_AI_DUAL_RTSP_ENDPOINT=192.0.2.10:554` on the host (example IPv4
-address only), then start the host. Pin the address to the intended device.
-Only the exact RTSP path `/stream2` at that endpoint gets a second lease.
-`/stream1` retains the original lease. No wildcard, DNS name, user-entered
-site ID, query string or alternate credential can allocate extra slots.
+Use one MediaMTX pull for a scene explicitly approved for more than one Site.
+Each Site keeps its own camera UUID, unique external ID, worker generation,
+preview, Zone geometry, PPE policy, outbox and Safety recipients. The relay
+shares compressed video only. Decoding and inference still cost resources per
+worker. Check free preview ports, GPU and RAM before adding Sites.
 
-Register a separate camera in each authorized Site with distinct external IDs.
-Use the first channel in one Site and the second in the other. Test each
-source independently and confirm each view before using Zone alerts.
-Only share a scene when both Sites are permitted to view it. Each worker uses
-its own generation, configuration, inference capacity and evidence scope.
-A third reader of either channel remains busy. To roll back, stop both
-workers, remove the setting, restart and resume only one camera.
+1. Register a camera in each authorized Site. The display code can be the same.
+   Record each Site UUID and camera external ID. The external ID is distinct
+   from both the camera UUID and the display code.
+2. In a **private runtime copy** of the operator host manifest, add a
+   `shared_readers` array. Use one row per approved Site with the same
+   loopback endpoint, a unique random 32–128 character URL-safe password
+   per row, and the exact camera external ID. No wildcard reader is supported.
+   Keep the manifest private to the host account, outside source control.
+   The following is a synthetic example only.
+
+```json
+{
+  "shared_readers": [
+    {"site_id":"11111111-1111-4111-8111-111111111111","camera_external_id":"demo-a","endpoint":"rtsp://127.0.0.1:18554/ssfan-demo","password":"EXAMPLE_ONLY_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+    {"site_id":"22222222-2222-4222-8222-222222222222","camera_external_id":"demo-b","endpoint":"rtsp://127.0.0.1:18554/ssfan-demo","password":"EXAMPLE_ONLY_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+    {"site_id":"33333333-3333-4333-8333-333333333333","camera_external_id":"demo-c","endpoint":"rtsp://127.0.0.1:18554/ssfan-demo","password":"EXAMPLE_ONLY_cccccccccccccccccccccccccccccccc"}
+  ]
+}
+```
+
+3. Use a dedicated loopback TCP port per physical camera. Install the
+   operator-reviewed MediaMTX binary separately (tested with 1.22.1 on Windows).
+   Stop any existing direct reader **during a maintenance window**. Use the
+   same operator profile, capture resource UUID and private lock directory
+   for the relay and AI operator. Supply the canonical, credentialed RTSP URL
+   via the relay process environment `SMARTSITE_AI_RELAY_UPSTREAM` from
+   protected storage. Never put it in command arguments or in the website.
+   The literal IP must satisfy the host network policy. Start the relay under
+   process supervision together with the operator. Keep the relay running.
+
+```powershell
+python -I -m smartsite_ai.tools.shared_rtsp --profile D:\runtime\operator.json --endpoint rtsp://127.0.0.1:18554/ssfan-demo --mediamtx D:\tools\mediamtx.exe
+```
+
+4. In each Manager session select the Site and its registered camera. Choose
+   RTSP on that AI host. Enter the same local alias above without username
+   or password. Test, apply, and check fresh frames. Set each Site's own
+   Zone and PPE rules. Confirm the view separately for each camera. Check
+   that only its Safety recipients get the corresponding alerts.
+5. One authenticated reader can stop without affecting the others. The
+   upstream closes five seconds after the last consumer leaves. The relay
+   retains the physical lease until it exits. For revocation, stop the affected
+   worker, remove its grant, rotate credentials, and restart both the relay
+   and operator. Re-probe affected registrations. Editing the file alone
+   does not revoke a running session. To roll back, stop the readers and
+   relay before reconnecting a single camera directly.
+
+If the relay cannot acquire the physical lock, check for an existing direct
+worker. Never delete lock files to force ownership. The shared endpoint is
+reserved for this feature. Existing direct LAN sources retain one lock per
+canonical IP and port even when their paths differ.

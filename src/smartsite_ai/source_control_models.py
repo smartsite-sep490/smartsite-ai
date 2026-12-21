@@ -1,5 +1,6 @@
 """Source setup boundary: host-approved devices, videos and literal RTSP targets."""
 
+import os
 import re
 from dataclasses import dataclass
 from ipaddress import ip_address, ip_network
@@ -168,4 +169,15 @@ def resolve_physical_resource_id(source: str, base_resource_id: UUID) -> UUID:
         address.ipv4_mapped if address.version == 6 and address.ipv4_mapped is not None else address
     )
     effective_port = port if port is not None else (322 if scheme == "rtsps" else 554)
-    return uuid5(base_resource_id, f"rtsp-endpoint:{canonical_address}:{effective_port}")
+    endpoint = f"{canonical_address}:{effective_port}"
+    # Keep the existing lease for the primary and all unconfigured cameras.
+    # Only the host operator can enable a second physical channel. Never key
+    # ownership on arbitrary paths, query strings, credentials or site IDs.
+    secondary = (
+        scheme == "rtsp"
+        and canonical_address.version == 4
+        and url.path == "/stream2"
+        and os.environ.get("SMARTSITE_AI_DUAL_RTSP_ENDPOINT") == endpoint
+    )
+    suffix = ":secondary" if secondary else ""
+    return uuid5(base_resource_id, f"rtsp-endpoint:{endpoint}{suffix}")

@@ -1668,3 +1668,21 @@ smaller one and has at least twice its area. This may hide overlapping hooks.
 A visible hook gives no evidence that it is attached. No missing classes,
 permissions or violation decisions are added. Qualify latency and false
 positives before connecting this option to a shared camera runtime.
+
+### Two RTSP channels for one approved camera (MF05/MF06)
+
+The host normally owns one capture lease per numeric address and port. For a
+device verified to support two simultaneous streams, stop its workers, set
+`SMARTSITE_AI_DUAL_RTSP_ENDPOINT=192.0.2.10:554` on the host (example IPv4
+address only), then start the host. Pin the address to the intended device.
+Only the exact RTSP path `/stream2` at that endpoint gets a second lease.
+`/stream1` retains the original lease. No wildcard, DNS name, user-entered
+site ID, query string or alternate credential can allocate extra slots.
+
+Register a separate camera in each authorized Site with distinct external IDs.
+Use the first channel in one Site and the second in the other. Test each
+source independently and confirm each view before using Zone alerts.
+Only share a scene when both Sites are permitted to view it. Each worker uses
+its own generation, configuration, inference capacity and evidence scope.
+A third reader of either channel remains busy. To roll back, stop both
+workers, remove the setting, restart and resume only one camera.

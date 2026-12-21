@@ -337,6 +337,7 @@ def build_operator_app(
             "APPDATA",
             "LOCALAPPDATA",
             "SMARTSITE_AI_PREVIEW_SERVICE_TOKEN",
+            "SMARTSITE_AI_DUAL_RTSP_ENDPOINT",
             "SMARTSITE_AI_BACKEND_SERVICE_TOKEN",
             "SMARTSITE_AI_BACKEND_INGESTION_URL",
             "SMARTSITE_AI_REALTIME_DEVICE",

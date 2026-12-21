@@ -94,6 +94,7 @@ def _configured_rtsp(
         {
             name: os.environ[name]
             for name in (
+                "SMARTSITE_AI_DUAL_RTSP_ENDPOINT",
                 "SystemRoot",
                 "SYSTEMROOT",
                 "PATH",
@@ -345,9 +346,12 @@ async def test_two_permitted_rtsp_devices_run_concurrently_in_one_site_and_isola
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("dual_stream", [False, True])
 async def test_two_sites_concurrent_rtsp_restart_keeps_independent_leases_and_stopped_recovery(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dual_stream: bool
 ) -> None:
+    if dual_stream:
+        monkeypatch.setenv("SMARTSITE_AI_DUAL_RTSP_ENDPOINT", "192.168.1.43:554")
     app, owners, profile_path, doc, env = _configured_rtsp(
         tmp_path,
         host_scopes=[["*", "*"]],
@@ -358,6 +362,8 @@ async def test_two_sites_concurrent_rtsp_restart_keeps_independent_leases_and_st
     hdr_a = {"Authorization": f"Bearer {CONTROL_TOKEN}", "X-SmartSite-Camera-Id": cam_a}
     hdr_b = {"Authorization": f"Bearer {CONTROL_TOKEN}", "X-SmartSite-Camera-Id": cam_b}
     ep_a, ep_b = "rtsp://127.0.0.1:18554/live", "rtsp://127.0.0.1:18555/live"
+    if dual_stream:
+        ep_a, ep_b = "rtsp://192.168.1.43/stream1", "rtsp://192.168.1.43/stream2"
     base_res = owners.capture.resource_id
     r1 = resolve_physical_resource_id(ep_a, base_res)
     r2 = resolve_physical_resource_id(ep_b, base_res)
@@ -1295,3 +1301,27 @@ async def test_pre_prepared_commit_resume_and_post_close_probe_fail_closed(
         assert stopped_probe.status_code == 503
         assert stopped_probe.json() == {"code": "SOURCE_HOST_STOPPED"}
         assert not (post_enrolled / post_cam).exists()
+
+
+def test_secondary_stream_requires_explicit_host_approval(monkeypatch: pytest.MonkeyPatch) -> None:
+    base = uuid4()
+    key = "SMARTSITE_AI_DUAL_RTSP_ENDPOINT"
+    monkeypatch.delenv(key, raising=False)
+    primary = "rtsp://192.0.2.10/stream1"
+    secondary = "rtsp://192.0.2.10/stream2"
+    original = resolve_physical_resource_id(primary, base)
+    assert resolve_physical_resource_id(secondary, base) == original
+    monkeypatch.setenv(key, "192.0.2.10:554")
+    second = resolve_physical_resource_id(secondary, base)
+    assert second != original
+    assert resolve_physical_resource_id(primary, base) == original
+    assert resolve_physical_resource_id("rtsp://a:b@192.0.2.10:554/stream2", base) == second
+    assert resolve_physical_resource_id(secondary + "?id=1", base) == second
+    for path in ["/stream3", "/stream20", "/h264"]:
+        assert resolve_physical_resource_id("rtsp://192.0.2.10" + path, base) == original
+    for endpoint in ["192.0.2.11:554", "192.0.2.10:8554"]:
+        assert resolve_physical_resource_id(
+            f"rtsp://{endpoint}/stream2", base
+        ) == resolve_physical_resource_id(f"rtsp://{endpoint}/stream1", base)
+    monkeypatch.setenv(key, "*")
+    assert resolve_physical_resource_id(secondary, base) == original

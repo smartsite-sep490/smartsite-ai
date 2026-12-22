@@ -1684,6 +1684,8 @@ worker. Check free preview ports, GPU and RAM before adding Sites.
    `shared_readers` array. Use one row per approved Site with the same
    loopback endpoint, a unique random 32–128 character URL-safe password
    per row, and the exact camera external ID. No wildcard reader is supported.
+   A port may serve only one alias. The operator rejects reused reader passwords,
+   conflicting aliases and out-of-scope readers before accepting any requests.
    Keep the manifest private to the host account, outside source control.
    The following is a synthetic example only.
 

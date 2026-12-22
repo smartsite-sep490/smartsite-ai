@@ -132,3 +132,19 @@ def test_host_refuses_parallel_direct_camera_and_releases_after_failure(tmp_path
     assert calls == [1]
     other.acquire()
     other.release()
+
+
+@pytest.mark.parametrize("conflict", ["password", "port", "scope"])
+def test_shared_reader_conflicts_rejected_before_operator_start(conflict: str) -> None:
+    host = host_for([str(uuid4()) for _ in range(2)])
+    doc = host.model_dump()
+    first, second = doc["shared_readers"]
+    if conflict == "password":
+        second["password"] = first["password"]
+    elif conflict == "port":
+        second["endpoint"] = ALIAS + "-other"
+    else:
+        doc["scopes"] = [(first["site_id"], first["camera_external_id"])]
+    with pytest.raises(ValidationError) as exc:
+        HostManifest.model_validate(doc)
+    assert first["password"].get_secret_value() not in str(exc.value)

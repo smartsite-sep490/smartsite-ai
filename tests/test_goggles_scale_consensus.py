@@ -181,3 +181,32 @@ def test_projection_requires_ninety_percent_source_coverage(left, kept):
     assert bool(result) is kept
     if kept:
         assert result[0].bounding_box.x1 == 0.0
+
+
+@pytest.mark.parametrize("existing", [det(), det(7, "no_goggle")])
+def test_other_person_can_recover_eyewear_without_contradicting_direct_evidence(existing):
+    a = det(5, "Person", (0.1, 0.05, 0.51, 0.98))
+    b = det(5, "Person", (0.55, 0.05, 0.95, 0.99))
+    right = det(bounds=(0.62, 0.10, 0.84, 0.22))
+    guesses = [det(), right, det(bounds=(0.65, 0.64, 0.8, 0.74))]
+    raw = ScriptedDetector(
+        [(a, b, existing), *(tuple(padded(g, factor) for g in guesses) for factor in (4, 6))]
+    )
+    result = asyncio.run(GogglesScaleConsensusDetector(raw).detect(frame()))
+    assert all(d in result.detections for d in (a, b, existing))
+    assert len(result.detections) == 4
+    extra = [d for d in result.detections if d not in (a, b, existing)]
+    assert extra[0].class_id == 4 and extra[0].bounding_box.x1 == pytest.approx(0.62)
+
+
+def test_ambiguous_eye_region_never_overrides_direct_evidence():
+    a = det(5, "Person", (0.1, 0.05, 0.65, 0.98))
+    b = det(5, "Person", (0.44, 0.05, 0.95, 0.99))
+    ambiguous = det(bounds=(0.5, 0.1, 0.62, 0.22))
+    direct = det(7, "no_goggle")
+    raw = ScriptedDetector([(a, b, direct), (padded(ambiguous, 4),), (padded(ambiguous, 6),)])
+    assert asyncio.run(GogglesScaleConsensusDetector(raw).detect(frame())).detections == (
+        a,
+        b,
+        direct,
+    )

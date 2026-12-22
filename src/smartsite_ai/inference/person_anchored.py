@@ -20,6 +20,7 @@ from smartsite_ai.inference.ppe_profiles import (
 )
 from smartsite_ai.inference.protocol import DetectorProtocol
 from smartsite_ai.ingestion.envelope import FrameEnvelope
+from smartsite_ai.tracking.iou_tracker import bounding_box_iou
 
 
 class PersonAnchoredPpeDetector:
@@ -397,7 +398,10 @@ class PresentOnlyObjectSupplementDetector:
             raw.model_sha256,
         ):
             raise ValueError("Detail model changed within a frame")
-        has_harness = 1 not in missing or any(d.class_id == 1 for d in batch.detections)
+        # Compare gear and clipped proposals in the same coordinate system.
+        # A harness on a different worker cannot validate a fragment at a tile edge.
+        tile_harnesses = [d.bounding_box for d in batch.detections if d.class_id == 1]
+        full_harnesses = [d.bounding_box for d in raw.detections if d.class_id == 1]
         for d in batch.detections:
             if d.class_id not in missing:
                 continue
@@ -406,10 +410,17 @@ class PresentOnlyObjectSupplementDetector:
             if not _eligible_proposal(d):
                 continue
             b = d.bounding_box
+            box = NormalizedBoundingBox(
+                x1=(x + tw * b.x1) / w,
+                x2=(x + tw * b.x2) / w,
+                y1=(y + th * b.y1) / h,
+                y2=(y + th * b.y2) / h,
+            )
             # A tile can cut a wheel into a hook shape. Only guard artificial edges.
             if (
                 d.class_id == 2
-                and not has_harness
+                and not any(bounding_box_iou(b, hbox) > 0 for hbox in tile_harnesses)
+                and not any(bounding_box_iou(box, hbox) > 0 for hbox in full_harnesses)
                 and (
                     (x > 0 and b.x1 * tw <= 1)
                     or (y > 0 and b.y1 * th <= 1)
@@ -418,12 +429,6 @@ class PresentOnlyObjectSupplementDetector:
                 )
             ):
                 continue
-            box = NormalizedBoundingBox(
-                x1=(x + tw * b.x1) / w,
-                x2=(x + tw * b.x2) / w,
-                y1=(y + th * b.y1) / h,
-                y2=(y + th * b.y2) / h,
-            )
             candidates.append(d.model_copy(update={"bounding_box": box}))
         kept: list[NormalizedDetection] = []
         for d in sorted(candidates, key=lambda row: -row.confidence):
@@ -482,7 +487,7 @@ class PresentOnlyObjectSupplementDetector:
             "source": [raw.model_artifact_id, raw.model_version, raw.model_sha256],
         }
         if self._fall_gear_detail:
-            provenance["fallGearDetail"] = "rotating-corner-625-v4"
+            provenance["fallGearDetail"] = "rotating-corner-625-v5"
             # A hook plus its tether may enclose a second, tighter box on the hook.
             hooks = [row.bounding_box for row in mapped_detections if row.class_id == 14]
             mapped_detections = [

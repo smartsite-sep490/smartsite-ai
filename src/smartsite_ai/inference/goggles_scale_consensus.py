@@ -17,6 +17,16 @@ _CANVAS_SIZE = 640
 _FACTORS = (4, 6)
 
 
+def _eye_owners(box: NormalizedBoundingBox, people: tuple[NormalizedBoundingBox, ...]) -> set[int]:
+    x = (box.x1 + box.x2) / 2
+    y = (box.y1 + box.y2) / 2
+    return {
+        i
+        for i, p in enumerate(people)
+        if p.x1 <= x <= p.x2 and p.y1 <= y <= p.y1 + 0.4 * (p.y2 - p.y1)
+    }
+
+
 class GogglesScaleConsensusDetector:
     """Preserve direct evidence; recover only positive boxes agreed at both scales.
 
@@ -30,7 +40,10 @@ class GogglesScaleConsensusDetector:
     async def detect(self, frame: FrameEnvelope) -> DetectionBatch:
         original = await self._detector.detect(frame)
         _require_batch(original, frame)
-        if any(d.class_id in (4, 7) for d in original.detections):
+        direct = tuple(d.bounding_box for d in original.detections if d.class_id in (4, 7))
+        people = tuple(d.bounding_box for d in original.detections if d.class_id == 5)
+        covered = {i for box in direct for i in _eye_owners(box, people)}
+        if direct and (len(people) < 2 or len(covered) == len(people)):
             return self._result(frame, original, original.detections)
 
         scales: list[tuple[NormalizedDetection, ...]] = []
@@ -64,6 +77,19 @@ class GogglesScaleConsensusDetector:
                 != 1
             ):
                 continue
+            if direct:
+                owners = _eye_owners(first.bounding_box, people)
+                if (
+                    len(owners) != 1
+                    or owners & covered
+                    or owners != _eye_owners(second.bounding_box, people)
+                    or any(
+                        bounding_box_iou(candidate.bounding_box, existing) > 0
+                        for candidate in (first, second)
+                        for existing in direct
+                    )
+                ):
+                    continue
             recovered.append(
                 first.model_copy(update={"confidence": min(first.confidence, second.confidence)})
             )
@@ -76,7 +102,7 @@ class GogglesScaleConsensusDetector:
         detections: tuple[NormalizedDetection, ...],
     ) -> DetectionBatch:
         provenance = {
-            "adapter": "nov26-goggles-scale-consensus-v1",
+            "adapter": "nov26-goggles-scale-consensus-v2",
             "factors": _FACTORS,
             "agreementIou": 0.5,
             "sourceCoverage": 0.9,

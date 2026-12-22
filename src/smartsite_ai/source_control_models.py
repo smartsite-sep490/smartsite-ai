@@ -1,11 +1,14 @@
 """Source setup boundary: host-approved devices, videos and literal RTSP targets."""
 
+import hmac
+import json
 import re
+import secrets
 from dataclasses import dataclass
 from ipaddress import ip_address, ip_network
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Literal
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from uuid import UUID, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
@@ -56,6 +59,57 @@ class SharedReader(BaseModel):
         return self.endpoint.replace("rtsp://", f"rtsp://{auth}@", 1)
 
 
+class AutomaticRelay(BaseModel):
+    """Bind one approved upstream to scoped loopback readers without storing its URL."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+    endpoint: str = Field(pattern=r"^rtsp://127\.0\.0\.1:[1-9][0-9]{0,4}/ssfan-[a-z0-9-]{1,48}$")
+    device: UUID
+    key: SecretStr = Field(min_length=64, max_length=64, repr=False)
+    tag: str = Field(pattern=r"^[a-f0-9]{64}$", repr=False)
+
+    @staticmethod
+    def fingerprint(key: SecretStr, source: str) -> str:
+        url = urlsplit(source)
+        if not url.username or not url.password or ip_address(url.hostname or "").is_loopback:
+            raise SourceRejected()
+        data = json.dumps(
+            [
+                "origin-v1",
+                url.scheme,
+                str(resolve_physical_resource_id(source, UUID(int=0))),
+                url.path,
+                url.query,
+                unquote(url.username, errors="strict"),
+                unquote(url.password, errors="strict"),
+            ]
+        )
+        return hmac.digest(key.get_secret_value().encode(), data.encode(), "sha256").hex()
+
+    @classmethod
+    def create(cls, endpoint: str, source: str) -> "AutomaticRelay":
+        key = SecretStr(secrets.token_hex(32))
+        return cls(
+            endpoint=endpoint,
+            device=resolve_physical_resource_id(source, UUID(int=0)),
+            key=key,
+            tag=cls.fingerprint(key, source),
+        )
+
+    def matches(self, source: str) -> bool:
+        return self.device == resolve_physical_resource_id(
+            source, UUID(int=0)
+        ) and hmac.compare_digest(self.tag, self.fingerprint(self.key, source))
+
+    def password(self, user: str) -> str:
+        payload = json.dumps(["reader-v1", self.endpoint, self.tag, user]).encode()
+        return hmac.digest(self.key.get_secret_value().encode(), payload, "sha256").hex()
+
+    def reader_url(self, scope: tuple[str, str]) -> str:
+        user = "ss_" + uuid5(self.device, json.dumps(scope)).hex
+        return self.endpoint.replace("rtsp://", f"rtsp://{user}:{self.password(user)}@", 1)
+
+
 @dataclass(frozen=True)
 class SourcePolicy:
     webcams: dict[str, int]
@@ -66,6 +120,22 @@ class SourcePolicy:
     rtsp_address_policy: Literal["APPROVED_NETWORKS", "UNICAST"] = "APPROVED_NETWORKS"
 
     shared_readers: tuple[SharedReader, ...] = ()
+
+    automatic_relays: tuple[AutomaticRelay, ...] = ()
+    scopes: tuple[tuple[str, str], ...] = ()
+
+    def scoped_reader(self, relay: AutomaticRelay, scope: tuple[str, str] | None) -> str:
+        from smartsite_ai.tools.run_source_control import scope_allows_camera
+
+        if not scope or not scope_allows_camera(self.scopes, *scope):
+            raise SourceRejected()
+        for reader in self.shared_readers:
+            if (
+                reader.endpoint == relay.endpoint
+                and (reader.site_id, reader.camera_external_id) == scope
+            ):
+                return reader.source()
+        return relay.reader_url(scope)
 
     def resolve(self, draft: SourceDraft, scope: tuple[str, str] | None = None) -> str:
         if draft.kind == "RTSP" and draft.endpoint is not None:
@@ -157,7 +227,15 @@ class SourcePolicy:
             credentials = quote(user, safe="") + ":" + quote(password, safe="") + "@"
         host = "[" + str(address) + "]" if address.version == 6 else str(address)
         port = ":" + str(url.port) if url.port is not None else ""
-        return urlunsplit((url.scheme, credentials + host + port, url.path, url.query, ""))
+        source = urlunsplit((url.scheme, credentials + host + port, url.path, url.query, ""))
+        if self.automatic_relays:
+            device = resolve_physical_resource_id(source, UUID(int=0))
+            for relay in self.automatic_relays:
+                if device == relay.device:
+                    if not relay.matches(source):
+                        raise SourceRejected()
+                    return self.scoped_reader(relay, scope)
+        return source
 
 
 def resolve_physical_resource_id(source: str, base_resource_id: UUID) -> UUID:

@@ -24,6 +24,9 @@ GENERATION_ENV = "SMARTSITE_AI_SOURCE_RUNTIME_GENERATION"
 def _require_live_source(
     source: str, policy: SourcePolicy, scope: tuple[str, str] | None = None
 ) -> None:
+    for relay in policy.automatic_relays:
+        if scope and policy.scoped_reader(relay, scope) == source:
+            return
     for reader in policy.shared_readers:
         if (reader.site_id, reader.camera_external_id) == scope and reader.source() == source:
             return

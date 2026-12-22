@@ -310,13 +310,13 @@ def _driver_owns_resource(driver: SourceProcessDriver | None, resource_id: UUID)
 
 
 def _command(
-    operation: str, raw: bytes, policy: SourcePolicy
+    operation: str, raw: bytes, policy: SourcePolicy, scope: tuple[str, str] | None = None
 ) -> tuple[str | None, dict[str, object]]:
     value = json.loads(raw, object_pairs_hook=_unique_object)
     if not isinstance(value, dict):
         raise ValueError()
     if operation == "probe":
-        return policy.resolve(SourceDraft.model_validate_json(raw)), value
+        return policy.resolve(SourceDraft.model_validate_json(raw), scope), value
     elif operation == "runtime-status":
         RuntimeStatusRequest.model_validate_json(raw)
     elif operation == "prepare-resume":
@@ -432,7 +432,7 @@ def build_site_operator_app(
                         if len(data) > 12_000:
                             raise ValueError()
                 raw = bytes(data)
-                resolved_source, payload = _command(operation, raw, policy)
+                resolved_source, payload = _command(operation, raw, policy, (site, external))
             except (ValueError, TypeError, KeyError):
                 return _error(400, "INVALID_SOURCE_COMMAND")
             except TimeoutError:

@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,11 +14,11 @@ from uuid import UUID
 import httpx
 import uvicorn
 from fastapi import FastAPI
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationInfo, field_validator
 
 from smartsite_ai.source_activation import SourceActivator
 from smartsite_ai.source_control_api import source_control_router
-from smartsite_ai.source_control_models import SourcePolicy
+from smartsite_ai.source_control_models import SharedReader, SourcePolicy
 from smartsite_ai.source_control_probe import capture_source
 
 GLOBAL_SITE_SCOPE: tuple[str, str] = ("*", "*")
@@ -74,7 +75,7 @@ class ActiveSource(BaseModel):
 
 
 class HostManifest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
     host_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,128}$")
     label: str = Field(min_length=1, max_length=128)
     scopes: list[tuple[str, str]] = Field(min_length=1, max_length=128)
@@ -85,6 +86,37 @@ class HostManifest(BaseModel):
     local_relay_endpoints: tuple[str, ...] = Field(default=(), max_length=16, repr=False)
     active_sources: list[ActiveSource] = Field(default_factory=list, max_length=16)
 
+    shared_readers: tuple[SharedReader, ...] = Field(default=(), max_length=128, repr=False)
+
+    @field_validator("shared_readers")
+    @classmethod
+    def validate_readers(
+        cls, readers: tuple[SharedReader, ...], info: ValidationInfo
+    ) -> tuple[SharedReader, ...]:
+        slots = set()
+        passwords: set[SecretStr] = set()
+        endpoints: dict[int, str] = {}
+        scopes = info.data.get("scopes", ())
+        for reader in readers:
+            slot = (reader.site_id, reader.endpoint)
+            port = urlsplit(reader.endpoint).port or 0
+            if (
+                not _is_canonical_uuid(reader.site_id)
+                or not _valid_external_id(reader.camera_external_id)
+                or reader.camera_external_id == "*"
+                or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", reader.password.get_secret_value())
+                or port < 1024
+                or reader.password in passwords
+                or endpoints.get(port, reader.endpoint) != reader.endpoint
+                or not scope_allows_camera(scopes, reader.site_id, reader.camera_external_id)
+                or slot in slots
+            ):
+                raise ValueError("Invalid or duplicate shared camera binding")
+            slots.add(slot)
+            passwords.add(reader.password)
+            endpoints[port] = reader.endpoint
+        return readers
+
     def source_policy(self) -> SourcePolicy:
         return SourcePolicy(
             self.webcams,
@@ -92,6 +124,7 @@ class HostManifest(BaseModel):
             self.networks,
             self.local_relay_endpoints,
             self.rtsp_address_policy,
+            self.shared_readers,
         )
 
     @field_validator("scopes")

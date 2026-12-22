@@ -117,6 +117,10 @@ def source_control_router(
                             bool(
                                 policy.networks
                                 or policy.local_relay_endpoints
+                                or any(
+                                    (r.site_id, r.camera_external_id) == (site_id, camera_id)
+                                    for r in policy.shared_readers
+                                )
                                 or policy.rtsp_address_policy == "UNICAST"
                             ),
                         ),
@@ -170,7 +174,7 @@ def source_control_router(
             return error(408, "SOURCE_BODY_TIMEOUT")
         try:
             draft = SourceDraft.model_validate_json(bytes(data))
-            source = policy.resolve(draft)
+            source = policy.resolve(draft, (site_id, camera_id))
         except (ValueError, SourceRejected):
             return error(400, "SOURCE_NOT_ALLOWED")
         if lock.locked():

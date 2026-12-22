@@ -42,7 +42,45 @@ def _expected_legacy_nov26_sha(
 
 
 def test_goggles_supplement_profile_constant_is_pinned() -> None:
-    assert GOGGLES_SUPPLEMENT_PROFILES == ("nov26-goggles-only", "nov26-goggles-two-scale")
+    assert GOGGLES_SUPPLEMENT_PROFILES == (
+        "nov26-goggles-only",
+        "nov26-goggles-two-scale",
+        "nov26-goggles-hand-refine",
+        "nov26-goggles-two-scale-hand-refine",
+    )
+
+
+@pytest.mark.parametrize("cid", [1, 8])
+def test_hand_refinement_only_moves_unique_agreeing_primary_boxes(cid):
+    rows = _nov26_all_detections()
+    hand = rows[cid]
+    other = rows[8 if cid == 1 else 1]
+    hint = hand.model_copy(
+        update={"bounding_box": hand.bounding_box.model_copy(update={"x1": 0.22})}
+    )
+
+    def run(primary, hints, enabled=True):
+        detector = CompositeSupplementalDetector(
+            (
+                Nov26SupplementDetector(
+                    FakeDetector(primary), include_goggles=False, emit_negatives=True
+                ),
+                Nov26GogglesOnlySupplementDetector(FakeDetector(hints), emit_negatives=True),
+            ),
+            refine_hands=enabled,
+        )
+        return asyncio.run(detector.detect(frame()))
+
+    original = run((hand,), (hint,), False)
+    improved = run((hand,), (hint,))
+    assert improved.model_sha256 != original.model_sha256
+    assert len(improved.detections) == 1
+    assert improved.detections[0].bounding_box.x1 == pytest.approx(0.21)
+    assert improved.detections[0].confidence == hand.confidence
+    assert run((), (hint,)).detections == ()
+    for hints in [(other,), (hint, hint), (hint, other)]:
+        assert run((hand,), hints).detections == original.detections
+    assert run((hand, hand), (hint,)).detections == run((hand, hand), (), False).detections
 
 
 @pytest.mark.parametrize("emit_negatives", [False, True])
@@ -610,7 +648,7 @@ def test_camera_runtime_runner_lifecycle_five_vs_six_models_and_failure_cleanup(
             )
 
             assert isinstance(detector, GogglesScaleConsensusDetector) == (
-                profile == "nov26-goggles-two-scale"
+                profile in ("nov26-goggles-two-scale", "nov26-goggles-two-scale-hand-refine")
             )
             nonlocal goggles_only_init_count
             goggles_only_init_count += 1
@@ -717,6 +755,8 @@ def test_camera_runtime_runner_lifecycle_five_vs_six_models_and_failure_cleanup(
         "load_present_only_artifact_spec",
         lambda *_a, **_kw: SimpleNamespace(
             fall_gear_detail=False,
+            paired_hook_detail=False,
+            early_hook_detail=False,
             artifact=SimpleNamespace(class_map=prompts_3),
             prompt_embedding_path=pe_path,
             prompt_embedding_sha256=pe_sha,

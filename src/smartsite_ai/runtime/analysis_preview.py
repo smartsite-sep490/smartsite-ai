@@ -21,6 +21,7 @@ from smartsite_ai.pipelines._geometry import (
     OwnerBoxKey,
     box_center,
     box_contains_point,
+    conflicts_with_face,
     fits_boots_foot_region,
     fits_gloves_hand_region,
     fits_goggles_eye_region,
@@ -161,10 +162,24 @@ def _extract_tracked_person_boxes(
     return boxes
 
 
+def _matching_owners(
+    boxes: list[NormalizedBoundingBox] | tuple[NormalizedBoundingBox, ...],
+    box: NormalizedBoundingBox,
+    center: tuple[float, float],
+) -> list[NormalizedBoundingBox]:
+    return [
+        person
+        for person in boxes
+        if intersection_over_second(person, box) >= PPE_OWNER_MIN_COVERAGE
+        and box_contains_point(person, center)
+    ]
+
+
 def _filter_preview_ppe_objects(
     candidates: list[tuple[NormalizedDetection, str, dict[str, Any]]],
     *,
     owner_person_boxes: list[NormalizedBoundingBox],
+    pending_boxes: tuple[NormalizedBoundingBox, ...] = (),
     face_landmarks_by_owner: Mapping[OwnerBoxKey, FaceEyeMouthLandmarks] | None = None,
 ) -> list[tuple[NormalizedDetection, str, dict[str, Any]]]:
     """Bound Mask size and drop impossible person-owned PPE in guarded previews."""
@@ -178,21 +193,49 @@ def _filter_preview_ppe_objects(
         # A missing Person must not bypass the oversized-Mask guard shown on a live view.
         if is_mask and not fits_mask_region(frame_bounds, det.bounding_box):
             continue
-        if not is_goggles and not is_gloves and not is_boots and not is_mask:
+        is_fall_gear = det.class_id in (13, 14)
+        if not (
+            is_goggles
+            or is_gloves
+            or is_boots
+            or is_mask
+            or (is_fall_gear and face_landmarks_by_owner)
+        ):
             guarded.append((det, name, box))
             continue
         center = box_center(det.bounding_box)
-        owners = [
-            person_box
-            for person_box in owner_person_boxes
-            if intersection_over_second(person_box, det.bounding_box) >= PPE_OWNER_MIN_COVERAGE
-            and box_contains_point(person_box, center)
-        ]
+        # Before track admission a second person must still pass spatial checks.
+        # Never let a pending duplicate override a tracked owner.
+        owners = _matching_owners(owner_person_boxes, det.bounding_box, center)
+        pending = not owners and (is_goggles or is_gloves or is_fall_gear)
+        if pending:
+            owners = _matching_owners(pending_boxes, det.bounding_box, center)
         # Preserve detached-object semantics when no valid person owns the box.
         # When one or more valid owners match, use same-frame eye/nose/mouth landmarks
         # when available for Goggles, else fall back to coarse spatial region checks.
         if owners:
-            if is_goggles:
+            if (is_gloves or is_fall_gear) and any(
+                conflicts_with_face(
+                    lookup_face_landmarks(face_landmarks_by_owner, owner),
+                    det.bounding_box,
+                    harness=det.class_id == 13,
+                )
+                for owner in owners
+            ):
+                continue
+            if is_goggles and pending:
+                # Pending boxes can locate a person without reliably sizing
+                # the head. Reject gear wholly below the nose and both eyes.
+                fits_any_owner = any(
+                    fits_goggles_eye_region(owner, det.bounding_box, center)
+                    and (
+                        (face := lookup_face_landmarks(face_landmarks_by_owner, owner)) is None
+                        or det.bounding_box.y1
+                        <= max(face.nose[1], face.eye_mid[1] + abs(face.eye_rise) / 2)
+                    )
+                    for owner in owners
+                )
+            elif is_goggles:
                 fits_any_owner = any(
                     fits_goggles_face_landmarks(face, det.bounding_box, center)
                     if (face := lookup_face_landmarks(face_landmarks_by_owner, owner)) is not None
@@ -209,6 +252,8 @@ def _filter_preview_ppe_objects(
                 fits_any_owner = any(
                     fits_gloves_hand_region(owner, det.bounding_box, center) for owner in owners
                 )
+            elif is_fall_gear:
+                fits_any_owner = True
             else:
                 fits_any_owner = any(
                     fits_boots_foot_region(owner, det.bounding_box, center) for owner in owners
@@ -262,29 +307,27 @@ def _validated_model_objects(
         )
     if item.enforce_ppe_spatial_guards:
         tracked_boxes = _extract_tracked_person_boxes(item)
-        if tracked_boxes:
-            owner_person_boxes = tracked_boxes
-        else:
-            effective_min_conf = (
-                person_min_confidence
-                if person_min_confidence is not None
-                else (
-                    _validate_optional_unit_interval(
-                        item.person_min_confidence, "person_min_confidence"
-                    )
-                    if isinstance(item, AnalysisFrame)
-                    else None
+        effective_min_conf = (
+            person_min_confidence
+            if person_min_confidence is not None
+            else (
+                _validate_optional_unit_interval(
+                    item.person_min_confidence, "person_min_confidence"
                 )
+                if isinstance(item, AnalysisFrame)
+                else None
             )
-            owner_person_boxes = [
-                det.bounding_box
-                for det, _name, _box in filtered
-                if det.class_id == 0
-                and (effective_min_conf is None or float(det.confidence) >= effective_min_conf)
-            ]
+        )
+        owner_person_boxes = [
+            det.bounding_box
+            for det, _name, _box in filtered
+            if det.class_id == 0
+            and (effective_min_conf is None or float(det.confidence) >= effective_min_conf)
+        ]
         filtered = _filter_preview_ppe_objects(
             filtered,
-            owner_person_boxes=owner_person_boxes,
+            owner_person_boxes=tracked_boxes or owner_person_boxes,
+            pending_boxes=tuple(owner_person_boxes) if tracked_boxes else (),
             face_landmarks_by_owner=(
                 dict(item.face_landmarks_by_owner) if item.face_landmarks_by_owner else None
             ),

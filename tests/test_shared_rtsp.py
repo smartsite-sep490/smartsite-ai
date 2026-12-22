@@ -148,3 +148,71 @@ def test_shared_reader_conflicts_rejected_before_operator_start(conflict: str) -
     with pytest.raises(ValidationError) as exc:
         HostManifest.model_validate(doc)
     assert first["password"].get_secret_value() not in str(exc.value)
+
+
+def test_auto_share_three_sites_with_same_credentials_and_separate_leases():
+    from urllib.parse import urlsplit
+
+    import httpx
+
+    from smartsite_ai.source_control_models import AutomaticRelay
+    from smartsite_ai.tools.shared_rtsp import relay_auth
+
+    sites = [str(uuid4()) for _ in range(3)]
+    origin = "rtsp://operator:p%40ss@192.0.2.9/stream1"
+    relay = AutomaticRelay.create(ALIAS, origin)
+    doc = host_for(sites[:2]).model_dump()
+    doc["automatic_relays"] = [relay]
+    host = HostManifest.model_validate(doc)
+    policy = host.source_policy()
+    draft = SourceDraft(
+        kind="RTSP",
+        endpoint=SecretStr("rtsp://192.0.2.9:554/stream1"),
+        username=SecretStr("operator"),
+        password=SecretStr("p@ss"),
+    )
+    scopes = [(site, f"cam-{i}") for i, site in enumerate(sites)]
+    urls = [policy.resolve(draft, scope) for scope in scopes]
+    base = uuid4()
+    assert len({resolve_physical_resource_id(u, base) for u in urls}) == 3
+    assert urls[:2] == [r.source() for r in host.shared_readers]
+    assert policy.resolve(draft, scopes[2]) == urls[2]
+    config = relay_settings(host, ALIAS)
+    with relay_auth(host, ALIAS, origin, config), httpx.Client(trust_env=False) as client:
+        for scope, url in zip(scopes, urls, strict=True):
+            assert "192.0.2.9" not in url
+            _require_live_source(url, policy, scope)
+            with pytest.raises(SourceRejected):
+                _require_live_source(url, policy, (scope[0], "another"))
+            parsed = urlsplit(url)
+            payload = dict(
+                user=parsed.username,
+                password=parsed.password,
+                protocol="rtsp",
+                ip="127.0.0.1",
+                action="read",
+                path="ssfan-demo",
+            )
+            assert client.post(config["authHTTPAddress"], json=payload).is_success
+            for change in [
+                dict(password="bad"),
+                dict(path="other"),
+                dict(action="publish"),
+                dict(ip="192.0.2.9"),
+            ]:
+                assert not client.post(config["authHTTPAddress"], json=payload | change).is_success
+    with pytest.raises(ValueError), relay_auth(host, ALIAS, origin + "2", config):
+        pytest.fail()
+    for change in [
+        dict(password=SecretStr("wrong")),
+        dict(endpoint=SecretStr("rtsp://192.0.2.9/stream2")),
+    ]:
+        with pytest.raises(SourceRejected):
+            policy.resolve(draft.model_copy(update=change), scopes[2])
+    with pytest.raises(SourceRejected):
+        policy.resolve(draft)
+    limited = HostManifest.model_validate(doc | {"scopes": scopes[:2]})
+    with pytest.raises(SourceRejected):
+        limited.source_policy().resolve(draft, scopes[2])
+    with pytest.raises(SourceRejected):
+        _require_live_source(urls[2], limited.source_policy(), scopes[2])

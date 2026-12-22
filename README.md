@@ -1677,6 +1677,47 @@ preview, Zone geometry, PPE policy, outbox and Safety recipients. The relay
 shares compressed video only. Decoding and inference still cost resources per
 worker. Check free preview ports, GPU and RAM before adding Sites.
 
+### Automatic joining with the original RTSP address
+
+For a host-approved camera, the Manager chooses the authorized AI host and
+enters the physical RTSP endpoint plus camera username and password in
+the separate credential fields. Probe and apply normally. No per-Site
+manifest entry, alias, or restart is needed for additional registrations.
+Existing explicit readers keep their credentials and leases. A new registration
+gets its own internal reader keyed by Site and camera external ID.
+
+Provision once per approved device in the protected host installer before
+starting the operator and relay. Keep existing host scopes unchanged. Only
+enable this on a host where possession of the matching camera credentials
+is sufficient for any authorized camera within those scopes to join.
+Use the same private manifest for the relay and the operator.
+
+```python
+from smartsite_ai.source_control_models import AutomaticRelay
+from smartsite_ai.tools.run_source_control import HostManifest
+
+# host_doc is the private host document. upstream comes from protected storage.
+binding = AutomaticRelay.create(endpoint, upstream)
+host_doc.setdefault("automatic_relays", []).append(
+    dict(binding.model_dump(mode="json"), key=binding.key.get_secret_value())
+)
+HostManifest.model_validate(host_doc)
+```
+
+Save once in restricted storage. Never print this document. Recreating
+the binding rotates its key and invalidates derived readers. The origin
+must match the literal IP, effective port, scheme, path, query and both
+credentials. Unsupported variants on that device fail closed. The relay
+checks the upstream binding at startup and authenticates loopback TCP
+readers through its own ephemeral HTTP listener. Only RTSP read access
+on the configured path is permitted. No external auth port is required.
+Use step 3 below to launch. Moving an existing static-only deployment to
+this mode requires a coordinated operator and relay restart. For rollback
+restore the earlier manifest and release together. Re-probe new cameras
+after a key change or revocation.
+
+### Explicit readers using aliases
+
 1. Register a camera in each authorized Site. The display code can be the same.
    Record each Site UUID and camera external ID. The external ID is distinct
    from both the camera UUID and the display code.

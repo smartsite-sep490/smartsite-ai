@@ -1298,7 +1298,12 @@ async def test_pre_prepared_commit_resume_and_post_close_probe_fail_closed(
 
 
 @pytest.mark.anyio
-async def test_three_sites_one_shared_endpoint_with_independent_workers(tmp_path: Path) -> None:
+@pytest.mark.parametrize("automatic", [False, True])
+async def test_three_sites_one_shared_endpoint_with_independent_workers(
+    tmp_path: Path, automatic: bool
+) -> None:
+    from smartsite_ai.source_control_models import AutomaticRelay
+
     ports = _free_ports(4)
     path, doc, env = _operator_bundle(
         tmp_path,
@@ -1329,13 +1334,23 @@ async def test_three_sites_one_shared_endpoint_with_independent_workers(tmp_path
             for i, site in enumerate(sites)
         ],
     )
+    draft = {"kind": "RTSP", "endpoint": alias}
+    if automatic:
+        relay = AutomaticRelay.create(alias, "rtsp://demo:test-secret@192.0.2.2/stream1")
+        host.update(
+            shared_readers=[],
+            networks=["192.0.2.0/24"],
+            automatic_relays=[
+                dict(relay.model_dump(mode="json"), key=relay.key.get_secret_value())
+            ],
+        )
+        draft.update(endpoint="rtsp://192.0.2.2/stream1", username="demo", password="test-secret")
     host_path.write_text(json.dumps(host))
     app, owners = _op().build_operator_app(path, env)
     try:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
-            draft = {"kind": "RTSP", "endpoint": alias}
             for i, site in enumerate(sites):
                 headers = {
                     "Authorization": f"Bearer {CONTROL_TOKEN}",
@@ -1343,7 +1358,9 @@ async def test_three_sites_one_shared_endpoint_with_independent_workers(tmp_path
                 }
                 base = f"/v1/source-control/{site}/cam-{i}"
                 wrong = await client.post(
-                    f"/v1/source-control/{uuid4()}/cam-{i}/probe", headers=headers, json=draft
+                    f"/v1/source-control/{uuid4()}/cam-{i}/probe",
+                    headers=headers,
+                    json={"kind": "RTSP", "endpoint": alias},
                 )
                 assert wrong.status_code == 400
                 probe = await client.post(base + "/probe", headers=headers, json=draft)
@@ -1367,9 +1384,8 @@ async def test_three_sites_one_shared_endpoint_with_independent_workers(tmp_path
                 )
                 assert committed.status_code == 200 and committed.json()["state"] == "RUNNING"
                 assert (
-                    host["shared_readers"][i]["password"]
-                    not in probe.text + prepared.text + committed.text
-                )
+                    "test-secret" if automatic else host["shared_readers"][i]["password"]
+                ) not in probe.text + prepared.text + committed.text
             drivers = [owners.drivers[f"cam-{i}"] for i in range(3)]
             assert len({d.active_lease_resource_id() for d in drivers}) == 3
             await drivers[1].stop((sites[1], "cam-1"))

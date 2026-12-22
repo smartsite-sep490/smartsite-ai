@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationInfo, fi
 
 from smartsite_ai.source_activation import SourceActivator
 from smartsite_ai.source_control_api import source_control_router
-from smartsite_ai.source_control_models import SharedReader, SourcePolicy
+from smartsite_ai.source_control_models import AutomaticRelay, SharedReader, SourcePolicy
 from smartsite_ai.source_control_probe import capture_source
 
 GLOBAL_SITE_SCOPE: tuple[str, str] = ("*", "*")
@@ -88,6 +88,31 @@ class HostManifest(BaseModel):
 
     shared_readers: tuple[SharedReader, ...] = Field(default=(), max_length=128, repr=False)
 
+    automatic_relays: tuple[AutomaticRelay, ...] = Field(default=(), max_length=16, repr=False)
+
+    @field_validator("automatic_relays")
+    @classmethod
+    def validate_relays(
+        cls, relays: tuple[AutomaticRelay, ...], info: ValidationInfo
+    ) -> tuple[AutomaticRelay, ...]:
+        existing = {
+            urlsplit(r.endpoint).port: r.endpoint for r in info.data.get("shared_readers", ())
+        }
+        ports = set()
+        devices = set()
+        for relay in relays:
+            port = urlsplit(relay.endpoint).port or 0
+            if (
+                port < 1024
+                or port in ports
+                or relay.device in devices
+                or existing.get(port, relay.endpoint) != relay.endpoint
+            ):
+                raise ValueError("Invalid or duplicate automatic relay")
+            ports.add(port)
+            devices.add(relay.device)
+        return relays
+
     @field_validator("shared_readers")
     @classmethod
     def validate_readers(
@@ -125,6 +150,8 @@ class HostManifest(BaseModel):
             self.local_relay_endpoints,
             self.rtsp_address_policy,
             self.shared_readers,
+            self.automatic_relays,
+            tuple(self.scopes),
         )
 
     @field_validator("scopes")

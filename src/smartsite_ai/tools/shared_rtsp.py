@@ -3,11 +3,17 @@
 import argparse
 import base64
 import hashlib
+import hmac
 import json
 import os
+import re
 import subprocess
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -20,7 +26,7 @@ from smartsite_ai.tools.source_operator import _read_document, load_operator_pro
 
 def relay_settings(host: HostManifest, endpoint: str) -> dict[str, object]:
     readers = [r for r in host.shared_readers if r.endpoint == endpoint]
-    if not readers or any(
+    if (not readers and not any(r.endpoint == endpoint for r in host.automatic_relays)) or any(
         not scope_allows_camera(host.scopes, r.site_id, r.camera_external_id) for r in readers
     ):
         raise ValueError("No matching authorized relay group")
@@ -57,6 +63,75 @@ def relay_settings(host: HostManifest, endpoint: str) -> dict[str, object]:
     }
 
 
+@contextmanager
+def relay_auth(
+    host: HostManifest, endpoint: str, upstream: str, config: dict[str, object]
+) -> Iterator[None]:
+    relay = next((r for r in host.automatic_relays if r.endpoint == endpoint), None)
+    if relay is None:
+        yield
+        return
+    if not relay.matches(upstream):
+        raise ValueError("Relay upstream mismatch")
+    static = {r.user: r.password for r in host.shared_readers if r.endpoint == endpoint}
+    path = urlsplit(endpoint).path[1:]
+
+    class Handler(BaseHTTPRequestHandler):
+        timeout = 2
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+        def authorized(self) -> bool:
+            length = int(self.headers.get("Content-Length", "0"))
+            if self.path != "/auth" or not 0 < length <= 8192:
+                return False
+            data = json.loads(self.rfile.read(length))
+            if not isinstance(data, dict) or any(
+                data.get(k) != v
+                for k, v in {
+                    "ip": "127.0.0.1",
+                    "protocol": "rtsp",
+                    "action": "read",
+                    "path": path,
+                }.items()
+            ):
+                return False
+            user, password = data.get("user"), data.get("password")
+            if (
+                not isinstance(user, str)
+                or not isinstance(password, str)
+                or not re.fullmatch("ss_[a-f0-9]{32}", user)
+            ):
+                return False
+            expected = static[user].get_secret_value() if user in static else relay.password(user)
+            return hmac.compare_digest(expected.encode(), password.encode())
+
+        def do_POST(self) -> None:
+            try:
+                allowed = self.authorized()
+            except (ValueError, OSError, RecursionError):
+                allowed = False
+            self.send_response(204 if allowed else 403)
+            self.end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        config.pop("authInternalUsers", None)
+        config.update(
+            authMethod="http",
+            authHTTPAddress=f"http://127.0.0.1:{server.server_port}/auth",
+            authHTTPExclude=[],
+            rtspAuthMethods=["basic"],
+        )
+        thread = Thread(target=server.serve_forever, args=(0.1,), daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 def run_relay(binary: Path, host: HostManifest, endpoint: str, upstream: str) -> int:
     config = relay_settings(host, endpoint)
     if not upstream.startswith(("rtsp://", "rtsps://")):
@@ -72,7 +147,10 @@ def run_relay(binary: Path, host: HostManifest, endpoint: str, upstream: str) ->
     }
     path = urlsplit(endpoint).path[1:]
     env[f"MTX_PATHS_{path.upper()}_SOURCE"] = upstream
-    with tempfile.TemporaryDirectory(prefix="smartsite-relay-") as directory:
+    with (
+        relay_auth(host, endpoint, upstream, config),
+        tempfile.TemporaryDirectory(prefix="smartsite-relay-") as directory,
+    ):
         config_path = Path(directory) / "mediamtx.yml"
         config_path.write_text(json.dumps(config), encoding="utf-8")
         # Do not forward native errors containing source URLs to the console.

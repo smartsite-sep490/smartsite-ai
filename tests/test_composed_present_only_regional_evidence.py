@@ -2161,8 +2161,8 @@ async def test_detail_can_complete_local_pair_after_cross_scale_deduplication(mo
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("left", [True, False])
-@pytest.mark.parametrize("early", [True, False])
-async def test_inner_seam_hook_recheck_contains_observed_connector(left, early):
+@pytest.mark.parametrize(("early", "arrival"), [(True, 1), (True, 4), (False, 1)])
+async def test_inner_seam_hook_recheck_contains_observed_connector(left, early, arrival):
     # Store source x in B/G so only a crop actually covering the connector can detect it.
     row = b"".join(bytes([x % 256, x // 256, 0]) for x in range(400))
     frame = _frame(1, datetime(2026, 12, 6, tzinfo=UTC)).model_copy(
@@ -2182,9 +2182,9 @@ async def test_inner_seam_hook_recheck_contains_observed_connector(left, early):
         async def detect(self, source):
             origin = int.from_bytes(source.payload[:2], "little")
             width = source.width
-            rows = (belt,) if width == 400 else ()
+            rows = (belt,) if width == 400 and source.sequence_number >= arrival else ()
             if (
-                source.sequence_number == (1 if early else 11)
+                source.sequence_number == (arrival if early else 11)
                 and width < 400
                 and origin < edge
                 and edge + 24 < origin + width
@@ -2211,7 +2211,7 @@ async def test_inner_seam_hook_recheck_contains_observed_connector(left, early):
         paired_hook_detail=True,
         early_hook_detail=early,
     )
-    for seq in range(1, 2 if early else 12):
+    for seq in range(1, arrival + 1 if early else 12):
         result = await detector.detect(frame.model_copy(update={"sequence_number": seq}))
     assert [d.bounding_box.x1 for d in result.detections if d.class_id == 14] == pytest.approx(
         [edge / 400]

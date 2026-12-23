@@ -38,7 +38,7 @@ class DistanceDetailDetector:
         digest = hashlib.sha256(
             json.dumps(
                 [
-                    "nov26-distance-v13",
+                    "nov26-distance-v14",
                     sorted(self._negative),
                     raw.model_artifact_id,
                     raw.model_version,
@@ -57,6 +57,7 @@ class DistanceDetailDetector:
             schedule[key] = (frame.sequence_number, index)
             if len(schedule) > 64:
                 schedule.popitem(last=False)
+            people = tuple(d.bounding_box for d in raw.detections if d.class_id == 5)
             first_tile = self._tile(frame, raw, index, 0.5)
             first = await self._zoom(frame, raw, first_tile)
             recovered_view = False
@@ -88,6 +89,12 @@ class DistanceDetailDetector:
                     paired = _matching(d, recovery_second)
                     if len(paired) != 1 or len(_matching(paired[0], recovery_first)) != 1:
                         continue
+                    if d.class_id == 1 and len(people) > 1:
+                        owners = _body_candidates(d.bounding_box, people)
+                        if len(owners) != 1 or owners != _body_candidates(
+                            paired[0].bounding_box, people
+                        ):
+                            continue
                     # No direct observation or opposing proposal can be replaced.
                     opposite = self._negative[d.class_id]
                     if any(
@@ -189,7 +196,7 @@ class DistanceDetailDetector:
         return DetectionBatch.from_frame(
             frame,
             model_artifact_id="nov26-distance",
-            model_version="v13",
+            model_version="v14",
             model_sha256=digest,
             detections=tuple(rows),
         )
@@ -390,6 +397,17 @@ def _matching(
         if r.class_id == target.class_id
         and bounding_box_iou(r.bounding_box, target.bounding_box) >= 0.5
     ]
+
+
+def _body_candidates(
+    box: NormalizedBoundingBox, people: tuple[NormalizedBoundingBox, ...]
+) -> set[int]:
+    x, y = (box.x1 + box.x2) / 2, (box.y1 + box.y2) / 2
+    return {
+        index
+        for index, person in enumerate(people)
+        if person.x1 <= x <= person.x2 and person.y1 <= y <= person.y2
+    }
 
 
 def _head_candidates(

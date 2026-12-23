@@ -583,3 +583,22 @@ def test_two_scale_agreement_does_not_assign_eyewear_between_overlapping_heads()
     result = asyncio.run(GogglesScaleConsensusDetector(raw).detect(frame()))
     assert not any(d.class_id == 4 for d in result.detections)
     assert all(person in result.detections for person in people)
+
+
+@pytest.mark.parametrize("overlap", [True, False])
+def test_distant_glove_must_have_one_consistent_owner_in_crowd(overlap):
+    from smartsite_ai.inference.goggles_scale_consensus import DistanceDetailDetector
+
+    source = frame().model_copy(
+        update={"width": 640, "height": 640, "payload": bytes(640 * 640 * 3)}
+    )
+    people = (
+        det(5, "Person", (0.1, 0.1, 0.65, 0.9)),
+        det(5, "Person", (0.4 if overlap else 0.7, 0.1, 0.9, 0.9)),
+    )
+    first = det(1, "gloves", (0.4, 0.4, 0.6, 0.6), 0.8)
+    second = det(1, "gloves", (0.42, 0.42, 0.58, 0.58), 0.9)
+    raw = ScriptedDetector([people, (first,), (second,)])
+    rows = asyncio.run(DistanceDetailDetector(raw).detect(source)).detections
+    assert all(person in rows for person in people)
+    assert len(rows) == (2 if overlap else 3)

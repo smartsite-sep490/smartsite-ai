@@ -350,6 +350,7 @@ class _DetailSweep:
     side_hint: NormalizedBoundingBox | None = None
     seam_turn: bool = False
     revisits_left: int = 0
+    early_available: bool = True
 
     def advance(self, sequence: int, *, paired: bool, unmatched_belt: bool) -> int:
         if self.sequence != sequence:
@@ -447,15 +448,22 @@ class PresentOnlyObjectSupplementDetector:
         )
         schedule = self._corners[int(preliminary_inference.get())]
         sweep = schedule.pop(key, None) or _DetailSweep()
-        # Only the first analyzed frame may prioritize a seam recheck. The
-        # normal sweep remains independent for each stream and preview lane.
-        if self._early_hook_detail and sweep.sequence < 0:
+        # Spend the early crop budget on the first actionable belt, not on
+        # empty startup frames. Re-arm only after a full ordinary sweep so
+        # intermittent misses cannot starve the other detail crops.
+        unmatched = len(anchors) == 1 and 2 in missing
+        new_frame = frame.sequence_number != sweep.sequence
+        if self._early_hook_detail and new_frame and unmatched and sweep.early_available:
             sweep.revisits_left = 2
+            sweep.early_available = False
+        previous_step = sweep.step
         step = sweep.advance(
             frame.sequence_number,
             paired=self._paired_hook_detail,
-            unmatched_belt=len(anchors) == 1 and 2 in missing,
+            unmatched_belt=unmatched,
         )
+        if new_frame and previous_step == 9 and step == 0 and not unmatched:
+            sweep.early_available = True
         side_hint = sweep.side_hint
         # A visible harness must not permanently disable the center pass for
         # another worker. Reserve one turn after a sweep of the visible anchors.
@@ -1043,7 +1051,7 @@ class PresentOnlyObjectSupplementDetector:
         }
         if self._fall_gear_detail:
             if self._early_hook_detail:
-                provenance["earlyHookDetail"] = "corner-hanging-275-v23"
+                provenance["earlyHookDetail"] = "first-unmatched-belt-v24"
             provenance["fallGearDetail"] = (
                 "paired-corners-625-500-sides-330-center-625-375-seam-v19"
                 if self._paired_hook_detail

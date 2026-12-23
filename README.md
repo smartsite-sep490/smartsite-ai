@@ -1731,6 +1731,14 @@ a single complete harness scoring 0.40 to below 0.50 can be corroborated
 by a 50% crop. Require one complete belt at score ≥ 0.40 and source IoU
 ≥ 0.75, retain the lower score and never infer attachment.
 
+Distance detail v14 requires both crops of a recovered glove to point to the
+same unique person when several people appear in the source. Direct evidence
+is unchanged. This guard does not establish that the glove is worn.
+
+Early detail v24 reserves the first connector recheck for a single unmatched
+harness, even after empty startup frames. Normal detail passes continue between
+rechecks. A fresh budget requires wrapping the sweep without an unmatched belt.
+
 In paired detail v17, a corner harness must score at least 0.25 even
 when fully visible. The second seam crop shifts horizontally if the edge
 view cannot contain the proposed hook. For offline trials only, adding

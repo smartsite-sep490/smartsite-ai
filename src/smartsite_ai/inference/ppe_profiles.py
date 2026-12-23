@@ -4,11 +4,21 @@ from dataclasses import dataclass
 from typing import Literal
 
 ExperimentalPpeProfile = Literal["native-ppe-10", "unified-ppe-15"]
-SupplementalPpeProfile = Literal["nov26-12", "gloves-boots-four-class"]
-SUPPLEMENTAL_PPE_PROFILES = ("nov26-12", "gloves-boots-four-class")
+SupplementalPpeProfile = Literal["nov26-12", "nov26-distance", "gloves-boots-four-class"]
+SUPPLEMENTAL_PPE_PROFILES = ("nov26-12", "nov26-distance", "gloves-boots-four-class")
 GLOVES_BOOTS_FOUR_CLASS_MAP = ((0, "Gloves"), (1, "NO-Gloves"), (2, "Boots"), (3, "NO-Boots"))
-GogglesSupplementProfile = Literal["nov26-goggles-only", "nov26-goggles-two-scale"]
-GOGGLES_SUPPLEMENT_PROFILES = ("nov26-goggles-only", "nov26-goggles-two-scale")
+GogglesSupplementProfile = Literal[
+    "nov26-goggles-only",
+    "nov26-goggles-two-scale",
+    "nov26-goggles-hand-refine",
+    "nov26-goggles-two-scale-hand-refine",
+]
+GOGGLES_SUPPLEMENT_PROFILES = (
+    "nov26-goggles-only",
+    "nov26-goggles-two-scale",
+    "nov26-goggles-hand-refine",
+    "nov26-goggles-two-scale-hand-refine",
+)
 PresentOnlyObjectProfile = Literal["yoloe-present-mhh-3"]
 MaskSupplementProfile = Literal["unified15-mask-only", "mask-two-class"]
 MASK_SUPPLEMENT_PROFILES = ("unified15-mask-only", "mask-two-class")

@@ -15,7 +15,10 @@ from uuid import UUID
 from smartsite_ai.browser_push_ingest_api import BrowserPushIngestBinding
 from smartsite_ai.config import Settings
 from smartsite_ai.inference.execution import inference_execution
-from smartsite_ai.inference.goggles_scale_consensus import GogglesScaleConsensusDetector
+from smartsite_ai.inference.goggles_scale_consensus import (
+    DistanceDetailDetector,
+    GogglesScaleConsensusDetector,
+)
 from smartsite_ai.inference.loading import (
     PresentOnlyArtifactSpec,
     load_present_only_artifact_spec,
@@ -507,7 +510,12 @@ async def _run_manifest_report(
                     )
                     if supplement_profile == "gloves-boots-four-class"
                     else Nov26SupplementDetector(
-                        raw_supplement,
+                        DistanceDetailDetector(
+                            raw_supplement,
+                            include_goggles=bound.goggles_supplement_model_spec is None,
+                        )
+                        if supplement_profile == "nov26-distance"
+                        else raw_supplement,
                         emit_negatives=bound.manifest.supplement_emit_negatives,
                         include_goggles=(bound.goggles_supplement_model_spec is None),
                     )
@@ -535,7 +543,7 @@ async def _run_manifest_report(
                     Nov26GogglesOnlySupplementDetector(
                         GogglesScaleConsensusDetector(raw_goggles)
                         if bound.manifest.goggles_supplement_model_profile
-                        == "nov26-goggles-two-scale"
+                        in ("nov26-goggles-two-scale", "nov26-goggles-two-scale-hand-refine")
                         else raw_goggles,
                         emit_negatives=bound.manifest.supplement_emit_negatives,
                     )
@@ -585,6 +593,8 @@ async def _run_manifest_report(
                         raw_present,
                         prompt_class_map=present_spec.artifact.class_map,
                         fall_gear_detail=present_spec.fall_gear_detail,
+                        paired_hook_detail=present_spec.paired_hook_detail,
+                        early_hook_detail=present_spec.early_hook_detail,
                         prompt_embedding_sha256=present_spec.prompt_embedding_sha256,
                         include_mask=(getattr(bound, "mask_supplement_model_spec", None) is None),
                     )
@@ -594,7 +604,11 @@ async def _run_manifest_report(
             elif len(supplements) > 1:
                 detector = SupplementalPpeDetector(
                     core=detector,
-                    supplement=CompositeSupplementalDetector(tuple(supplements)),
+                    supplement=CompositeSupplementalDetector(
+                        tuple(supplements),
+                        refine_hands=bound.manifest.goggles_supplement_model_profile
+                        in ("nov26-goggles-hand-refine", "nov26-goggles-two-scale-hand-refine"),
+                    ),
                 )
             if bound.person_model_spec is not None:
                 persons, loaded_person_runner, _, _ = load_yolo11_person_detector(

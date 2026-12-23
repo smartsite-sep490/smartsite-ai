@@ -842,6 +842,8 @@ def test_browser_worker_and_run_camera_runtime_preserve_and_cleanup_composed_sup
         lambda *_a, **_kw: SimpleNamespace(
             artifact=SimpleNamespace(class_map=_PROMPTS_3),
             fall_gear_detail=True,
+            paired_hook_detail=False,
+            early_hook_detail=False,
             prompt_embedding_path=tmp_path / "pe.npy",
             prompt_embedding_sha256="c" * 64,
         ),
@@ -1158,6 +1160,14 @@ def test_prompt_embedding_verification_hardening_parity_in_loading_and_runner(
 
 
 def test_fall_gear_detail_requires_explicit_boolean(tmp_path: Path) -> None:
+    for enabled, paired in [(False, True), (True, 1), (True, "true")]:
+        path, *_ = _write_valid_yoloe_spec(
+            tmp_path, fallGearDetail=enabled, pairedHookDetail=paired
+        )
+        with pytest.raises(ArtifactValidationError):
+            load_present_only_artifact_spec(path)
+    path, *_ = _write_valid_yoloe_spec(tmp_path, fallGearDetail=True, pairedHookDetail=True)
+    assert load_present_only_artifact_spec(path).paired_hook_detail is True
     path, *_ = _write_valid_yoloe_spec(tmp_path)
     assert load_present_only_artifact_spec(path).fall_gear_detail is False
     path, *_ = _write_valid_yoloe_spec(tmp_path, fallGearDetail=True)
@@ -1166,3 +1176,20 @@ def test_fall_gear_detail_requires_explicit_boolean(tmp_path: Path) -> None:
         path, *_ = _write_valid_yoloe_spec(tmp_path, fallGearDetail=invalid)
         with pytest.raises(ArtifactValidationError):
             load_present_only_artifact_spec(path)
+
+
+def test_early_hook_detail_is_opt_in_and_requires_paired_verification(tmp_path: Path) -> None:
+    for paired, early in [(False, True), (True, 1), (True, "true")]:
+        path, *_ = _write_valid_yoloe_spec(
+            tmp_path, fallGearDetail=True, pairedHookDetail=paired, earlyHookDetail=early
+        )
+        with pytest.raises(ArtifactValidationError):
+            load_present_only_artifact_spec(path)
+    for early in [False, True]:
+        path, *_ = _write_valid_yoloe_spec(
+            tmp_path,
+            fallGearDetail=True,
+            pairedHookDetail=True,
+            **({"earlyHookDetail": True} if early else {}),
+        )
+        assert load_present_only_artifact_spec(path).early_hook_detail is early

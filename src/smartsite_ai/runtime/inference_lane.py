@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from collections.abc import Callable
 from typing import Literal
 
 from smartsite_ai.inference.models import DetectionBatch
-from smartsite_ai.inference.protocol import DetectorProtocol
+from smartsite_ai.inference.protocol import DetectorProtocol, preliminary_inference
 from smartsite_ai.ingestion.envelope import FrameEnvelope
 
 
@@ -106,7 +107,12 @@ class PriorityDetectorLane:
         """Fulfill DetectorProtocol directly using the high-priority durable lane."""
         return await self.detect_durable(frame)
 
-    async def try_detect_preliminary(self, frame: FrameEnvelope) -> DetectionBatch | None:
+    async def try_detect_preliminary(
+        self,
+        frame: FrameEnvelope,
+        *,
+        select_frame: Callable[[], FrameEnvelope | None] | None = None,
+    ) -> DetectionBatch | None:
         """Execute preliminary preview detection if GPU is free of durable demand."""
         if self.has_durable_demand():
             return None
@@ -128,9 +134,18 @@ class PriorityDetectorLane:
                 return None
         else:
             self._active_kind = "preliminary"
+        token = preliminary_inference.set(True)
         try:
+            # Other cameras can occupy the lane beyond the preview deadline.
+            # Check after admission, under the same release guard as inference.
+            if select_frame is not None:
+                selected = select_frame()
+                if selected is None:
+                    return None
+                frame = selected
             return await self._detector.detect(frame)
         finally:
+            preliminary_inference.reset(token)
             self._release()
 
 

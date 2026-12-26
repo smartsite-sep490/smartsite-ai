@@ -17,6 +17,179 @@ from smartsite_ai.tracking.models import TrackedFrame, TrackedPerson
 from smartsite_ai.tracking.segment_lifecycle import SegmentLifecycle, SegmentLifecycleState
 
 _DEFAULT_PERSON_CLASS_NAMES: Final[frozenset[str]] = frozenset({"person"})
+_NEAR_CAMERA_MIN_WIDTH: Final[float] = 0.55
+_NEAR_CAMERA_MIN_HEIGHT: Final[float] = 0.60
+_NEAR_CAMERA_MIN_AREA: Final[float] = 0.40
+_NEAR_CAMERA_MIN_BOTTOM: Final[float] = 0.92
+_NEAR_CAMERA_MIN_IOU: Final[float] = 0.55
+_NEAR_CAMERA_MIN_IOMIN: Final[float] = 0.75
+_NEAR_CAMERA_MIN_VERTICAL_IOU: Final[float] = 0.85
+_NEAR_CAMERA_MIN_HEIGHT_RATIO: Final[float] = 0.85
+_NEAR_CAMERA_MIN_WIDTH_RATIO: Final[float] = 0.75
+_NEAR_CAMERA_MAX_TOP_DIFF_RATIO: Final[float] = 0.10
+_NEAR_CAMERA_MAX_BOTTOM_DIFF_RATIO: Final[float] = 0.06
+_NEAR_CAMERA_MAX_CENTER_X_DIFF_RATIO: Final[float] = 0.30
+_NEAR_CAMERA_MAX_CENTER_Y_DIFF_RATIO: Final[float] = 0.10
+_NEAR_CAMERA_OWNER_MIN_IOU: Final[float] = 0.50
+_DISTINCT_ANCHOR_MAX_IOU: Final[float] = 0.15
+_DISTINCT_ANCHOR_MIN_SEP_RATIO: Final[float] = 0.75
+_DISTINCT_HELMET_CLASS_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "hard_hat",
+        "hard hat",
+        "hardhat",
+        "helmet",
+        "safety helmet",
+        "no-hardhat",
+        "no hardhat",
+        "no_hardhat",
+        "no helmet",
+    }
+)
+_DISTINCT_MASK_CLASS_NAMES: Final[frozenset[str]] = frozenset(
+    {"mask", "no-mask", "no_mask", "no mask"}
+)
+_DISTINCT_GOGGLES_CLASS_NAMES: Final[frozenset[str]] = frozenset(
+    {"goggles", "no-goggles", "no_goggles", "no_goggle", "no goggle", "no goggles"}
+)
+_DISTINCT_VEST_CLASS_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "safety_vest",
+        "safety vest",
+        "high visibility vest",
+        "vest",
+        "no-safety vest",
+        "no safety vest",
+        "no_safety_vest",
+        "no vest",
+    }
+)
+_DISTINCT_ANCHOR_FAMILIES: Final[tuple[frozenset[str], ...]] = (
+    _DISTINCT_HELMET_CLASS_NAMES,
+    _DISTINCT_MASK_CLASS_NAMES,
+    _DISTINCT_GOGGLES_CLASS_NAMES,
+    _DISTINCT_VEST_CLASS_NAMES,
+)
+
+
+def _box_area(box: NormalizedBoundingBox) -> float:
+    return (box.x2 - box.x1) * (box.y2 - box.y1)
+
+
+def _is_near_camera_box(box: NormalizedBoundingBox) -> bool:
+    width = box.x2 - box.x1
+    height = box.y2 - box.y1
+    return (
+        width >= _NEAR_CAMERA_MIN_WIDTH
+        and height >= _NEAR_CAMERA_MIN_HEIGHT
+        and width * height >= _NEAR_CAMERA_MIN_AREA
+        and box.y2 >= _NEAR_CAMERA_MIN_BOTTOM
+    )
+
+
+def _vertical_iou(first: NormalizedBoundingBox, second: NormalizedBoundingBox) -> float:
+    intersection = max(0.0, min(first.y2, second.y2) - max(first.y1, second.y1))
+    if intersection == 0.0:
+        return 0.0
+    union = max(first.y2, second.y2) - min(first.y1, second.y1)
+    return intersection / union
+
+
+def _box_contains_center(container: NormalizedBoundingBox, other: NormalizedBoundingBox) -> bool:
+    cx = (other.x1 + other.x2) / 2.0
+    cy = (other.y1 + other.y2) / 2.0
+    return container.x1 <= cx <= container.x2 and container.y1 <= cy <= container.y2
+
+
+def _is_near_camera_duplicate_pair(
+    first: NormalizedBoundingBox, second: NormalizedBoundingBox
+) -> bool:
+    if not (_is_near_camera_box(first) and _is_near_camera_box(second)):
+        return False
+
+    first_w = first.x2 - first.x1
+    first_h = first.y2 - first.y1
+    second_w = second.x2 - second.x1
+    second_h = second.y2 - second.y1
+    first_area = first_w * first_h
+    second_area = second_w * second_h
+
+    inter_w = max(0.0, min(first.x2, second.x2) - max(first.x1, second.x1))
+    inter_h = max(0.0, min(first.y2, second.y2) - max(first.y1, second.y1))
+    intersection = inter_w * inter_h
+    if intersection == 0.0:
+        return False
+
+    min_area = min(first_area, second_area)
+    if intersection / (first_area + second_area - intersection) < _NEAR_CAMERA_MIN_IOU:
+        return False
+    if intersection / min_area < _NEAR_CAMERA_MIN_IOMIN:
+        return False
+    if _vertical_iou(first, second) < _NEAR_CAMERA_MIN_VERTICAL_IOU:
+        return False
+
+    min_h = min(first_h, second_h)
+    max_h = max(first_h, second_h)
+    min_w = min(first_w, second_w)
+    max_w = max(first_w, second_w)
+    if (
+        min_h / max_h < _NEAR_CAMERA_MIN_HEIGHT_RATIO
+        or min_w / max_w < _NEAR_CAMERA_MIN_WIDTH_RATIO
+    ):
+        return False
+    if abs(first.y1 - second.y1) / max_h > _NEAR_CAMERA_MAX_TOP_DIFF_RATIO:
+        return False
+    if abs(first.y2 - second.y2) / max_h > _NEAR_CAMERA_MAX_BOTTOM_DIFF_RATIO:
+        return False
+
+    first_cx = (first.x1 + first.x2) / 2.0
+    first_cy = (first.y1 + first.y2) / 2.0
+    second_cx = (second.x1 + second.x2) / 2.0
+    second_cy = (second.y1 + second.y2) / 2.0
+    if abs(first_cx - second_cx) / min_w > _NEAR_CAMERA_MAX_CENTER_X_DIFF_RATIO:
+        return False
+    if abs(first_cy - second_cy) / min_h > _NEAR_CAMERA_MAX_CENTER_Y_DIFF_RATIO:
+        return False
+    return _box_contains_center(first, second) and _box_contains_center(second, first)
+
+
+def _has_distinct_anchor_evidence(
+    first: NormalizedBoundingBox,
+    second: NormalizedBoundingBox,
+    non_person_detections: tuple[NormalizedDetection, ...],
+) -> bool:
+    for family in _DISTINCT_ANCHOR_FAMILIES:
+        anchors: list[tuple[NormalizedBoundingBox, bool, bool]] = []
+        for detection in non_person_detections:
+            if detection.class_name.casefold() not in family:
+                continue
+            box = detection.bounding_box
+            cx = (box.x1 + box.x2) / 2.0
+            cy = (box.y1 + box.y2) / 2.0
+            in_first = first.x1 <= cx <= first.x2 and first.y1 <= cy <= first.y2
+            in_second = second.x1 <= cx <= second.x2 and second.y1 <= cy <= second.y2
+            if in_first or in_second:
+                anchors.append((box, in_first, in_second))
+        for i, (box_a, a_first, a_second) in enumerate(anchors):
+            a_cx = (box_a.x1 + box_a.x2) / 2.0
+            a_cy = (box_a.y1 + box_a.y2) / 2.0
+            a_w = box_a.x2 - box_a.x1
+            a_h = box_a.y2 - box_a.y1
+            for box_b, b_first, b_second in anchors[i + 1 :]:
+                if (a_first and not a_second and b_second and not b_first) or (
+                    b_first and not b_second and a_second and not a_first
+                ):
+                    return True
+                b_cx = (box_b.x1 + box_b.x2) / 2.0
+                b_cy = (box_b.y1 + box_b.y2) / 2.0
+                min_w = min(a_w, box_b.x2 - box_b.x1)
+                min_h = min(a_h, box_b.y2 - box_b.y1)
+                if bounding_box_iou(box_a, box_b) < _DISTINCT_ANCHOR_MAX_IOU and (
+                    abs(a_cx - b_cx) >= _DISTINCT_ANCHOR_MIN_SEP_RATIO * min_w
+                    or abs(a_cy - b_cy) >= _DISTINCT_ANCHOR_MIN_SEP_RATIO * min_h
+                ):
+                    return True
+    return False
 
 
 def bounding_box_iou(first: NormalizedBoundingBox, second: NormalizedBoundingBox) -> float:
@@ -185,6 +358,9 @@ class IoUPersonTracker:
             for detection in batch.detections
             if detection.class_name.casefold() in self._person_class_names
         )
+        person_detections = self._deduplicate_near_camera_persons(
+            person_detections, batch.detections
+        )
         assignments, retired_track_ids = self._associate(person_detections)
         for track_id in retired_track_ids:
             del self._tracks[track_id]
@@ -248,6 +424,82 @@ class IoUPersonTracker:
             view_revision=view_revision,
             ambiguous_track_ids=retired_track_ids,
         )
+
+    def _single_supporting_stable_track(
+        self, first: NormalizedBoundingBox, second: NormalizedBoundingBox
+    ) -> _MutableTrack | None:
+        overlapping = [
+            track
+            for track in self._tracks.values()
+            if bounding_box_iou(track.detection.bounding_box, first) > 0.0
+            or bounding_box_iou(track.detection.bounding_box, second) > 0.0
+        ]
+        if len(overlapping) != 1:
+            return None
+        owner = overlapping[0]
+        if not owner.confirmed or owner.missed_frames != 0:
+            return None
+        if not _is_near_camera_box(owner.detection.bounding_box):
+            return None
+        min_owner_iou = max(self._iou_threshold, _NEAR_CAMERA_OWNER_MIN_IOU)
+        if (
+            bounding_box_iou(owner.detection.bounding_box, first) < min_owner_iou
+            or bounding_box_iou(owner.detection.bounding_box, second) < min_owner_iou
+        ):
+            return None
+        return owner
+
+    def _deduplicate_near_camera_persons(
+        self,
+        person_detections: tuple[NormalizedDetection, ...],
+        all_detections: tuple[NormalizedDetection, ...],
+    ) -> tuple[NormalizedDetection, ...]:
+        if len(person_detections) < 2 or not self._tracks:
+            return person_detections
+
+        non_person_detections = tuple(
+            detection
+            for detection in all_detections
+            if detection.class_name.casefold() not in self._person_class_names
+        )
+
+        def stable_track_iou(detection: NormalizedDetection) -> float:
+            return max(
+                (
+                    bounding_box_iou(track.detection.bounding_box, detection.bounding_box)
+                    for track in self._tracks.values()
+                    if track.confirmed and track.missed_frames == 0
+                ),
+                default=0.0,
+            )
+
+        ranked = sorted(
+            range(len(person_detections)),
+            key=lambda idx: (
+                -stable_track_iou(person_detections[idx]),
+                -person_detections[idx].confidence,
+                -_box_area(person_detections[idx].bounding_box),
+                idx,
+            ),
+        )
+        kept_indexes: list[int] = []
+        for idx in ranked:
+            candidate = person_detections[idx].bounding_box
+            is_duplicate = False
+            for kept_idx in kept_indexes:
+                kept_box = person_detections[kept_idx].bounding_box
+                if (
+                    _is_near_camera_duplicate_pair(candidate, kept_box)
+                    and self._single_supporting_stable_track(candidate, kept_box) is not None
+                    and not _has_distinct_anchor_evidence(
+                        candidate, kept_box, non_person_detections
+                    )
+                ):
+                    is_duplicate = True
+                    break
+            if not is_duplicate:
+                kept_indexes.append(idx)
+        return tuple(person_detections[idx] for idx in sorted(kept_indexes))
 
     def _associate(
         self, detections: tuple[NormalizedDetection, ...]

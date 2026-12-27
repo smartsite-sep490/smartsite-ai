@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     # Explicit opt-in only. The public InsightFace model pack is restricted to
     # non-commercial research; application startup never downloads a model.
     identity_demo_mode: bool = False
+    identity_fast_cpu: bool = False
     identity_model_root: Path | None = None
     identity_template_encryption_key: SecretStr | None = None
     identity_match_threshold: float = Field(default=0.45, ge=0.0, le=1.0)

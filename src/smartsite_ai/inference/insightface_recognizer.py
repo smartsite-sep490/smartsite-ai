@@ -78,8 +78,11 @@ class InsightFaceDemoRecognizer:
         "Model loads lazily; no liveness detection or production authorization claim."
     )
 
-    def __init__(self, model_root: Path, cipher: TemplateCipher, threshold: float) -> None:
+    def __init__(
+        self, model_root: Path, cipher: TemplateCipher, threshold: float, *, fast_cpu: bool = False
+    ) -> None:
         self._model_root = model_root
+        self._fast_cpu = fast_cpu
         self._cipher = cipher
         self._threshold = threshold
         self._analysis: Any | None = None
@@ -269,7 +272,9 @@ class InsightFaceDemoRecognizer:
             if not all((model_directory / item).is_file() for item in _MODEL_FILES):
                 raise RuntimeError("required InsightFace model artifacts are not installed")
             try:
-                loaded = await asyncio.to_thread(_load_analysis, self._model_root)
+                loaded = await asyncio.to_thread(
+                    _load_analysis, self._model_root, fast_cpu=self._fast_cpu
+                )
             except asyncio.CancelledError:
                 raise
             except RuntimeError:
@@ -304,18 +309,25 @@ class _BoundedFaceAnalysis:
         return faces
 
 
-def _build_onnx_session_options(ort: Any) -> Any:
+def _build_onnx_session_options(ort: Any, *, fast_cpu: bool) -> Any:
     options = ort.SessionOptions()
-    options.intra_op_num_threads = 1
+    options.intra_op_num_threads = 3 if fast_cpu else 1
     options.inter_op_num_threads = 1
     options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     options.enable_cpu_mem_arena = False
     options.enable_mem_pattern = False
-    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    options.graph_optimization_level = (
+        ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        if fast_cpu
+        else ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    )
+    if fast_cpu:
+        # Keep detector and recognizer threads asleep between camera samples.
+        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
     return options
 
 
-def _load_analysis(model_root: Path) -> Any:
+def _load_analysis(model_root: Path, *, fast_cpu: bool) -> Any:
     import onnxruntime as ort
     from insightface.app.common import Face
     from insightface.model_zoo.arcface_onnx import ArcFaceONNX
@@ -326,7 +338,7 @@ def _load_analysis(model_root: Path) -> Any:
     det_path = model_directory / _MODEL_FILES[0]
     rec_path = model_directory / _MODEL_FILES[1]
 
-    session_options = _build_onnx_session_options(ort)
+    session_options = _build_onnx_session_options(ort, fast_cpu=fast_cpu)
     providers = ["CPUExecutionProvider"]
 
     # Open only det_10g and w600k_r50 with low-memory CPU SessionOptions; FaceAnalysis.__init__
@@ -385,5 +397,8 @@ def build_face_recognizer(settings: Settings) -> FaceRecognizerProtocol:
     except (ValueError, UnicodeEncodeError):
         return UnavailableFaceRecognizer()
     return InsightFaceDemoRecognizer(
-        settings.identity_model_root, cipher, settings.identity_match_threshold
+        settings.identity_model_root,
+        cipher,
+        settings.identity_match_threshold,
+        fast_cpu=settings.identity_fast_cpu,
     )

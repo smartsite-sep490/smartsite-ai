@@ -1303,6 +1303,15 @@ template over the authenticated service endpoint; the Backend persists it in Pos
 with an explicit account/worker link. The AI runtime retains the encryption key, not DB credentials.
 `SMARTSITE_AI_IDENTITY_TEMPLATE_STORE_PATH` is no longer used.
 
+On a multicore demo host, set `SMARTSITE_AI_IDENTITY_FAST_CPU=true` for the
+Face process before startup to reduce the time between live identity samples.
+This enables ONNX Runtime graph optimization and three intra-op threads with
+idle spinning disabled. Both modes keep sequential execution, the same two
+models, image geometry and match thresholds. Compare local memory use and
+match latency under camera load before enabling it. Set the flag to false and
+restart Face to return to the default single-thread, low-memory configuration.
+The flag does not enable enrollment, grant access or extend live name expiry.
+
 The existing verification endpoint also accepts authenticated JSON containing `jpegBase64` and
 `templates` (`profileReferenceHash`, `encryptedTemplate`). The Backend selects active, site-scoped
 account profiles from PostgreSQL. AI decrypts them transiently and returns only technical match

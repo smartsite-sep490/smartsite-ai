@@ -223,13 +223,12 @@ def _create_fake_buffalo_dir(model_root: Path) -> Path:
     return model_dir
 
 
-def test_load_analysis_configures_low_memory_onnx_session_options_and_skips_unused_models(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("fast_cpu", [False, True])
+def test_load_analysis_configures_bounded_cpu_and_skips_unused_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fast_cpu: bool
 ) -> None:
     import sys
     import types
-
-    from smartsite_ai.inference import insightface_recognizer as mod
 
     model_dir = _create_fake_buffalo_dir(tmp_path)
 
@@ -249,6 +248,10 @@ def test_load_analysis_configures_low_memory_onnx_session_options_and_skips_unus
             self.enable_cpu_mem_arena = True
             self.enable_mem_pattern = True
             self.graph_optimization_level = _FakeGraphOptimizationLevel.ORT_ENABLE_ALL
+            self.config: dict[str, str] = {}
+
+        def add_session_config_entry(self, key: str, value: str) -> None:
+            self.config[key] = value
 
     created_sessions: list[tuple[str, Any, list[str]]] = []
     severity_calls: list[int] = []
@@ -333,7 +336,21 @@ def test_load_analysis_configures_low_memory_onnx_session_options_and_skips_unus
     monkeypatch.setitem(sys.modules, "insightface.model_zoo.retinaface", fake_retina)
     monkeypatch.setitem(sys.modules, "insightface.model_zoo.arcface_onnx", fake_arc)
 
-    analysis = mod._load_analysis(tmp_path)
+    if fast_cpu:
+        monkeypatch.setenv("SMARTSITE_AI_IDENTITY_FAST_CPU", "true")
+    else:
+        monkeypatch.delenv("SMARTSITE_AI_IDENTITY_FAST_CPU", raising=False)
+    recognizer = build_face_recognizer(
+        Settings(
+            identity_demo_mode=True,
+            identity_model_root=tmp_path,
+            identity_template_encryption_key=Fernet.generate_key().decode("ascii"),
+            _env_file=None,
+        )
+    )
+    assert isinstance(recognizer, InsightFaceDemoRecognizer)
+    assert not created_sessions
+    analysis = asyncio.run(recognizer._analysis_instance())
 
     assert severity_calls == [3]
     # Only det_10g.onnx and w600k_r50.onnx are opened — never unused buffalo_l models
@@ -348,12 +365,17 @@ def test_load_analysis_configures_low_memory_onnx_session_options_and_skips_unus
     for _path, opts, providers in created_sessions:
         assert providers == ["CPUExecutionProvider"]
         assert opts is not None
-        assert opts.intra_op_num_threads == 1
+        assert opts.intra_op_num_threads == (3 if fast_cpu else 1)
+        assert opts.config == ({"session.intra_op.allow_spinning": "0"} if fast_cpu else {})
         assert opts.inter_op_num_threads == 1
         assert opts.execution_mode == _FakeExecutionMode.ORT_SEQUENTIAL
         assert opts.enable_cpu_mem_arena is False
         assert opts.enable_mem_pattern is False
-        assert opts.graph_optimization_level == _FakeGraphOptimizationLevel.ORT_DISABLE_ALL
+        assert opts.graph_optimization_level == (
+            _FakeGraphOptimizationLevel.ORT_ENABLE_ALL
+            if fast_cpu
+            else _FakeGraphOptimizationLevel.ORT_DISABLE_ALL
+        )
 
     # Keeps det_size=(640, 640) and det_thresh=0.5 without triggering set_providers re-init
     assert det_prepare_calls == [(0, {"input_size": (640, 640), "det_thresh": 0.5})]
@@ -378,7 +400,7 @@ def test_non_runtime_error_from_onnx_loader_returns_ai_unavailable_without_http_
     _create_fake_buffalo_dir(tmp_path)
     load_calls = 0
 
-    def _failing_loader(_model_root: Path) -> Any:
+    def _failing_loader(_model_root: Path, *, fast_cpu: bool) -> Any:
         nonlocal load_calls
         load_calls += 1
         raise _FakeOnnxRuntimeException("bad allocation while loading recognition model")
@@ -478,7 +500,7 @@ def test_non_runtime_error_from_onnx_loader_returns_ai_unavailable_without_http_
     # Cancellation MUST propagate (never swallowed as AI_UNAVAILABLE)
     recognizer._analysis = None
 
-    def _cancelled_loader(_model_root: Path) -> Any:
+    def _cancelled_loader(_model_root: Path, *, fast_cpu: bool) -> Any:
         raise asyncio.CancelledError()
 
     monkeypatch.setattr(mod, "_load_analysis", _cancelled_loader)

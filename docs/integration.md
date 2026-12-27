@@ -361,7 +361,9 @@ The observer-only routes use the server Bearer token and accept exactly one came
   not the capture owner. When opt-in `metadataVersion=2` is active on a stream, any fresh pending
   `TRACKED_ANALYSIS` or `PRELIMINARY_OBJECT_PREVIEW` slot whose matching raw frame is still
   retained in the bounded recent-encoded ring is flushed as `[media-frame(T), overlay-metadata(T)]`
-  before jumping to a newer raw frame; if raw `T` was never emitted on that viewer stream (or was
+  before jumping to a newer raw frame. When opening with no tracked result pending, skip a preliminary-only
+  historical pair more than 250 ms behind the latest capture to avoid delaying the live image.
+  Tracked pairs keep their exact JPEG even at opening. If raw `T` was never emitted on that viewer stream (or was
   evicted), unpaired tracked metadata is suppressed for that viewer without invalidating the shared
   observer slot while known-raw `capturedAt` mismatches still fail closed.
 - `/v1/realtime/configuration-image`: the same capture observer provides a fresh image with purpose

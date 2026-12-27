@@ -1499,7 +1499,8 @@ async def test_assembled_worker_preliminary_v2_preserves_durable_state(tmp_path:
 
 
 @pytest.mark.anyio
-async def test_v2_ready_preliminary_emits_paired_raw_and_prelim_before_newer_raw() -> None:
+@pytest.mark.parametrize("lag_ms", [66, 250, 650])
+async def test_v2_opening_prioritizes_live_media_over_old_preliminary_only(lag_ms: int) -> None:
     now = datetime.now(UTC)
     cfg = _configuration()
     queue = PreviewFrameQueue()
@@ -1534,20 +1535,24 @@ async def test_v2_ready_preliminary_emits_paired_raw_and_prelim_before_newer_raw
         # Encode raw(1), raw(2), raw(3) so observer.latest() jumps to seq=3,
         # while PRELIMINARY_OBJECT_PREVIEW(1) is ALREADY ready before stream connects.
         f1 = make_test_frame(
-            "live", 1, camera_external_id="CAM-GATE-01", captured_at=now, session_id=SESSION_A
+            "live",
+            1,
+            camera_external_id="CAM-GATE-01",
+            captured_at=now - timedelta(milliseconds=lag_ms),
+            session_id=SESSION_A,
         )
         f2 = make_test_frame(
             "live",
             2,
             camera_external_id="CAM-GATE-01",
-            captured_at=now + timedelta(milliseconds=33),
+            captured_at=now - timedelta(milliseconds=33),
             session_id=SESSION_A,
         )
         f3 = make_test_frame(
             "live",
             3,
             camera_external_id="CAM-GATE-01",
-            captured_at=now + timedelta(milliseconds=66),
+            captured_at=now,
             session_id=SESSION_A,
         )
         for idx, frame in enumerate((f1, f2, f3), start=1):
@@ -1575,6 +1580,9 @@ async def test_v2_ready_preliminary_emits_paired_raw_and_prelim_before_newer_raw
             )
             for p in packets
         ]
+        if lag_ms > 250:
+            assert summary == [("media-frame", str(SESSION_A), "3", None, None)]
+            return
         # P1-1 invariant: NEVER [raw(1), raw(3), PRELIMINARY(1)]; must emit
         # [raw(1), PRELIMINARY(1), raw(3)] so deliveredRawSequence never passes P first.
         assert summary == [

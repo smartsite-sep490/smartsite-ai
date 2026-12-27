@@ -8,7 +8,7 @@ import secrets
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import suppress
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Any, Never
 from uuid import UUID
 
@@ -22,6 +22,7 @@ from smartsite_ai.runtime.media_preview import CameraPreviewObserver
 
 _LOGGER = logging.getLogger(__name__)
 _OVERLAY_BUDGET_SECONDS = 0.025
+_OPENING_PREVIEW_LEAD = timedelta(milliseconds=250)
 _HEADERS = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
@@ -435,6 +436,16 @@ def camera_media_router(
                                     return
                                 paired_raw = observer.encoded_frame_for(media_session, target_seq)
                                 if paired_raw is not None:
+                                    # Avoid starting a new viewer behind a historical object
+                                    # preview. A tracked person always retains its exact JPEG.
+                                    if (
+                                        eff_last_seq == -1
+                                        and pending_tracked_id is None
+                                        and datetime.fromisoformat(frame["capturedAt"])
+                                        - datetime.fromisoformat(paired_raw["capturedAt"])
+                                        > _OPENING_PREVIEW_LEAD
+                                    ):
+                                        continue
                                     paired_line = prepare_media_v2(paired_raw)
                                     if paired_line is not None:
                                         yield paired_line
